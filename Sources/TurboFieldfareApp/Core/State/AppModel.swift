@@ -41,8 +41,18 @@ public final class AppModel {
     public private(set) var liveMemoryBytes: UInt64?
     public private(set) var isCancellationPending: Bool = false
 
+    /// Models offered by the model picker, in display order.
+    public let availableModels: [AppModelInstallDescriptor]
+    /// Ids of `availableModels` with a complete installation at their
+    /// default location. Refreshed at launch, on model switches, and after an
+    /// install completes.
+    public private(set) var installedModelIDs: Set<String> = []
+
     private let client: any AppInferenceClient
-    private let installer: any AppModelInstallerClient
+    private var installer: any AppModelInstallerClient
+    private let makeInstaller: @Sendable (AppModelInstallDescriptor) -> any AppModelInstallerClient
+    private let modelDirectoryForDescriptor: @Sendable (AppModelInstallDescriptor) -> URL
+    private let selectionStore: AppModelSelectionStore?
     private var runTask: Task<Void, Never>?
     private var loadTask: Task<Void, Never>?
     private var installTask: Task<Void, Never>?
@@ -63,8 +73,15 @@ public final class AppModel {
                 client: any AppInferenceClient = RealInferenceClient(),
                 installer: any AppModelInstallerClient = RepackModelInstallerClient(descriptor: .selected),
                 memorySampler: AppMemorySampler = AppMemorySampler(),
-                settingsPersistenceEnabled: Bool = false) {
-        let directory = (modelDirectory ?? AppModelLocation.defaultURL()).standardizedFileURL
+                settingsPersistenceEnabled: Bool = false,
+                availableModels: [AppModelInstallDescriptor] = AppModelInstallDescriptor.all,
+                makeInstaller: (@Sendable (AppModelInstallDescriptor) -> any AppModelInstallerClient)? = nil,
+                modelDirectoryForDescriptor: (@Sendable (AppModelInstallDescriptor) -> URL)? = nil,
+                selectionStore: AppModelSelectionStore? = nil) {
+        let directoryResolver = modelDirectoryForDescriptor
+            ?? { AppModelLocation.defaultURL(descriptor: $0) }
+        let directory = (modelDirectory ?? directoryResolver(installer.descriptor))
+            .standardizedFileURL
         let installETAClock = SuspendingClock()
         let settings = settingsPersistenceEnabled
             ? MacAppSettingsFileStore.loadOrCreate(forModelDirectory: directory)
@@ -82,11 +99,18 @@ public final class AppModel {
         self.installationStatus = AppModelInstallationProbe.status(at: directory)
         self.client = client
         self.installer = installer
+        self.availableModels = availableModels
+        self.makeInstaller = makeInstaller
+            ?? { RepackModelInstallerClient(descriptor: $0) }
+        self.modelDirectoryForDescriptor = directoryResolver
+        self.selectionStore = selectionStore
+            ?? (settingsPersistenceEnabled ? .standard : nil)
         self.memorySampler = memorySampler
         self.settingsPersistenceEnabled = settingsPersistenceEnabled
         self.installETAClock = installETAClock
         self.installETAOrigin = installETAClock.now
         refreshInstallReadiness()
+        refreshInstalledModels()
     }
 
     public var isRunning: Bool { runState == .running }
@@ -120,6 +144,42 @@ public final class AppModel {
     public var requiresModelInstallation: Bool { !isModelInstalled }
 
     public var installDescriptor: AppModelInstallDescriptor { installer.descriptor }
+
+    /// Switching models is blocked while a generation, a model load/unload,
+    /// or a download is in flight.
+    public var canChangeModel: Bool {
+        !isRunning && !loadState.isLoading && !isInstallingModel
+    }
+
+    public func isModelInstalled(_ descriptor: AppModelInstallDescriptor) -> Bool {
+        installedModelIDs.contains(descriptor.id)
+    }
+
+    /// Make `descriptor` the active model: unload the current one, point the
+    /// installer and model directory at the new model's default location,
+    /// and persist the choice for the next launch.
+    public func selectModel(_ descriptor: AppModelInstallDescriptor) {
+        guard canChangeModel, descriptor != installer.descriptor else { return }
+        installer.cancel()
+        installer = makeInstaller(descriptor)
+        selectionStore?.save(descriptor)
+        let directory = modelDirectoryForDescriptor(descriptor).standardizedFileURL
+        if directory.path == modelPathText {
+            installState = .idle
+            refreshInstallReadiness()
+        } else {
+            setModelURL(directory)
+        }
+        refreshInstalledModels()
+    }
+
+    private func refreshInstalledModels() {
+        installedModelIDs = Set(availableModels.compactMap { descriptor in
+            let directory = modelDirectoryForDescriptor(descriptor).standardizedFileURL
+            let status = AppModelInstallationProbe.status(at: directory, descriptor: descriptor)
+            return status == .complete ? descriptor.id : nil
+        })
+    }
 
     public var installRequirement: AppModelInstallRequirement? {
         installReadiness.requirement
@@ -544,6 +604,7 @@ public final class AppModel {
             installTask = nil
             modelPathText = directory.path
             loadState = .notLoaded
+            refreshInstalledModels()
         }
     }
 

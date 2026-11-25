@@ -2,7 +2,11 @@ import Foundation
 import TurboFieldfare
 import TurboFieldfareRepackCore
 
-public struct AppModelInstallDescriptor: Equatable, Sendable {
+public struct AppModelInstallDescriptor: Equatable, Sendable, Identifiable {
+    /// Stable selector, shared with the installer's `--model <name>` values
+    /// (`gemma4`, `qwen36`). Persisted as the app's model selection and used
+    /// as the basename of the installed `.gturbo` directory.
+    public let id: String
     public let displayName: String
     public let repoID: String
     public let revision: String
@@ -12,7 +16,10 @@ public struct AppModelInstallDescriptor: Equatable, Sendable {
     public let rangeStagingBytes: UInt64
     public let reserveBytes: UInt64
 
-    public init(displayName: String,
+    /// `id` defaults to a filesystem-safe form of `repoID` for ad-hoc
+    /// descriptors; the shipped descriptors set it explicitly.
+    public init(id: String? = nil,
+                displayName: String,
                 repoID: String,
                 revision: String,
                 sourceIndexSHA256: String,
@@ -20,6 +27,7 @@ public struct AppModelInstallDescriptor: Equatable, Sendable {
                 installedBytes: UInt64,
                 rangeStagingBytes: UInt64,
                 reserveBytes: UInt64) {
+        self.id = id ?? repoID.replacingOccurrences(of: "/", with: "--")
         self.displayName = displayName
         self.repoID = repoID
         self.revision = revision
@@ -35,6 +43,7 @@ public struct AppModelInstallDescriptor: Equatable, Sendable {
     }
 
     public static let `default` = AppModelInstallDescriptor(
+        id: "gemma4",
         displayName: "Gemma 4 26B-A4B IT 4-bit",
         repoID: "mlx-community/gemma-4-26b-a4b-it-4bit",
         revision: "0d77464eeb233a2da68ebf9d7dc4edaac7db956d",
@@ -45,6 +54,7 @@ public struct AppModelInstallDescriptor: Equatable, Sendable {
         reserveBytes: 1_073_741_824)
 
     public static let qwen36 = AppModelInstallDescriptor(
+        id: "qwen36",
         displayName: "Qwen3.6 35B-A3B 4-bit",
         repoID: "mlx-community/Qwen3.6-35B-A3B-4bit",
         revision: "38740b847e4cb78f352aba30aa41c76e08e6eb46",
@@ -62,23 +72,65 @@ public struct AppModelInstallDescriptor: Equatable, Sendable {
         }
     }
 
-    /// Basename of the installed `.gturbo` directory for this descriptor.
-    public var installDirectoryName: String {
-        self == .qwen36 ? "qwen36.gturbo" : "gemma4.gturbo"
+    /// Every model the app can install and select, in picker order.
+    public static let all: [AppModelInstallDescriptor] = [.default, .qwen36]
+
+    /// The shipped descriptor with the given selector, if any.
+    public static func descriptor(id: String) -> AppModelInstallDescriptor? {
+        all.first { $0.id == id }
     }
 
+    /// Basename of the installed `.gturbo` directory for this descriptor.
+    public var installDirectoryName: String { "\(id).gturbo" }
+
     /// The descriptor the app products select at launch. Defaults to Gemma 4.
-    /// `TURBO_FIELDFARE_MODEL=qwen36` in the environment wins; otherwise the
-    /// persisted preference (`defaults write TurboFieldfare model qwen36`)
-    /// applies, so GUI launches without an environment also select Qwen.
+    /// See `AppModelSelectionStore` for the precedence of the sources.
     public static var selected: AppModelInstallDescriptor {
-        let environmentValue = ProcessInfo.processInfo.environment["TURBO_FIELDFARE_MODEL"]
-        let preferenceValue = UserDefaults(suiteName: "TurboFieldfare")?
-            .string(forKey: "model")
-        switch environmentValue ?? preferenceValue {
-        case "qwen36": return .qwen36
-        default: return .default
+        AppModelSelectionStore.standard.load()
+    }
+}
+
+/// Persists the app's model choice across launches.
+///
+/// Precedence at launch: `TURBO_FIELDFARE_MODEL=<id>` in the environment, then
+/// the stored preference (`defaults write TurboFieldfare model <id>`, written
+/// by the model picker), then Gemma 4. Unknown ids fall through to the next
+/// source.
+public struct AppModelSelectionStore: Sendable {
+    public static let environmentKey = "TURBO_FIELDFARE_MODEL"
+    public static let defaultsSuiteName = "TurboFieldfare"
+    public static let defaultsKey = "model"
+
+    public static let standard = AppModelSelectionStore(
+        environment: { ProcessInfo.processInfo.environment },
+        read: { UserDefaults(suiteName: defaultsSuiteName)?.string(forKey: defaultsKey) },
+        write: { UserDefaults(suiteName: defaultsSuiteName)?.set($0, forKey: defaultsKey) })
+
+    private let environment: @Sendable () -> [String: String]
+    private let read: @Sendable () -> String?
+    private let write: @Sendable (String) -> Void
+
+    public init(environment: @escaping @Sendable () -> [String: String],
+                read: @escaping @Sendable () -> String?,
+                write: @escaping @Sendable (String) -> Void) {
+        self.environment = environment
+        self.read = read
+        self.write = write
+    }
+
+    public func load(
+        from candidates: [AppModelInstallDescriptor] = AppModelInstallDescriptor.all
+    ) -> AppModelInstallDescriptor {
+        for value in [environment()[Self.environmentKey], read()] {
+            if let value, let match = candidates.first(where: { $0.id == value }) {
+                return match
+            }
         }
+        return candidates.first ?? .default
+    }
+
+    public func save(_ descriptor: AppModelInstallDescriptor) {
+        write(descriptor.id)
     }
 }
 
