@@ -368,8 +368,9 @@ public enum OpenAIRequestValidator {
                     }
                     for (key, definition) in definitions {
                         // Gemma's tool-call DSL cannot round-trip arbitrary
-                        // parameter names; ChatML tool calls are free-form.
-                        guard dialect == .chatml
+                        // parameter names; ChatML and Inkling (JSON) tool
+                        // calls are free-form.
+                        guard dialect != .gemma
                                 || GemmaToolCallParser.isRepresentableObjectKey(key) else {
                             throw invalid(
                                 "tool parameter names may contain only letters, numbers, _, -, ., and $",
@@ -428,7 +429,7 @@ public enum OpenAIRequestValidator {
                     throw invalid("historical tool arguments must be a JSON object",
                                   "messages", "invalid_tool_arguments")
                 }
-                guard dialect == .chatml
+                guard dialect != .gemma
                         || (try? arguments.gemmaToolArgumentBody()) != nil,
                       (try? arguments.jinjaSendableValue()) != nil else {
                     throw invalid(

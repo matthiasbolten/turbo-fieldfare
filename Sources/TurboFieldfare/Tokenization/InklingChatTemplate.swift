@@ -1,0 +1,282 @@
+import Foundation
+
+/// Special-token IDs of the Inkling 2 tokenizer.
+///
+/// A turn is `<|message_ROLE|>[name]<|content_KIND|>…<|end_message|>`; an
+/// assistant turn may hold several such sections (thinking, text, tool calls)
+/// and ends with `<|content_model_end_sampling|>`, the EOS token.
+public struct InklingSpecialTokens: Sendable, Equatable {
+    public let messageUser: Int32
+    public let messageModel: Int32
+    public let messageSystem: Int32
+    public let messageTool: Int32
+    public let contentText: Int32
+    public let contentThinking: Int32
+    public let contentImage: Int32
+    public let contentToolError: Int32
+    public let contentXML: Int32
+    public let contentInvokeToolJSON: Int32
+    public let contentInvokeToolText: Int32
+    public let endMessage: Int32
+    public let endSampling: Int32
+    public let endOfText: Int32
+
+    static let messageUserMark = "<|message_user|>"
+    static let messageModelMark = "<|message_model|>"
+    static let messageSystemMark = "<|message_system|>"
+    static let messageToolMark = "<|message_tool|>"
+    static let contentTextMark = "<|content_text|>"
+    static let contentThinkingMark = "<|content_thinking|>"
+    static let contentImageMark = "<|content_image|>"
+    static let contentToolErrorMark = "<|content_tool_error|>"
+    static let contentXMLMark = "<|content_xml|>"
+    static let contentInvokeToolJSONMark = "<|content_invoke_tool_json|>"
+    static let contentInvokeToolTextMark = "<|content_invoke_tool_text|>"
+    static let endMessageMark = "<|end_message|>"
+    static let endSamplingMark = "<|content_model_end_sampling|>"
+    static let endOfTextMark = "<|endoftext|>"
+}
+
+/// Inkling 2's "Thinking effort level" system entry. Mirrors the
+/// `effort_map` of the model's `chat_template.jinja`; the template default
+/// (no `reasoning_effort` given) is 0.9, i.e. `.high`. The lowest setting
+/// reduces but does not switch off thinking.
+public enum ReasoningEffort: Sendable, Equatable {
+    case none, minimal, low, medium, high, xhigh, max
+    /// Explicit level in `0.0...0.99`.
+    case level(Double)
+
+    public static let `default` = ReasoningEffort.high
+
+    public static let namedLevels: [(name: String, effort: ReasoningEffort)] = [
+        ("none", .none), ("minimal", .minimal), ("low", .low), ("medium", .medium),
+        ("high", .high), ("xhigh", .xhigh), ("max", .max),
+    ]
+
+    /// Accepts the template's names or a number in `0.0...0.99`.
+    public init?(parsing text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespaces)
+        if let named = Self.namedLevels.first(where: { $0.name == trimmed }) {
+            self = named.effort
+        } else if let value = Double(trimmed), (0...0.99).contains(value) {
+            self = .level(value)
+        } else {
+            return nil
+        }
+    }
+
+    public var value: Double {
+        switch self {
+        case .none: 0.0
+        case .minimal: 0.1
+        case .low: 0.2
+        case .medium: 0.7
+        case .high: 0.9
+        case .xhigh, .max: 0.99
+        case .level(let value): value
+        }
+    }
+
+    /// The number as the Jinja template prints it: `0` for zero, otherwise
+    /// Python's shortest float repr (which Swift's `description` matches).
+    func renderedValue() throws -> String {
+        let value = self.value
+        guard value.isFinite, (0...0.99).contains(value) else {
+            throw GFTokenizerError.invalidChatTemplate("reasoning effort must be in [0.0, 0.99]")
+        }
+        return value == 0 ? "0" : String(value)
+    }
+}
+
+/// Swift rendering of the pinned Inkling 2 `chat_template.jinja` for text,
+/// tool declarations, historical tool calls and tool results (no images).
+/// The template ends right after the last message: it has no generation
+/// prompt, and the model opens its own `<|message_model|>` turn.
+enum InklingChatTemplate {
+    typealias Marks = InklingSpecialTokens
+
+    static func render(messages: [GFTokenizer.Message],
+                       tools: [GFTokenizer.FunctionDefinition],
+                       reasoningEffort: ReasoningEffort) throws -> String {
+        var out = ""
+        if !tools.isEmpty {
+            let specs: [JSONValue] = tools.map { tool in
+                .object([
+                    "description": .string(tool.description),
+                    "name": .string(tool.name),
+                    "parameters": tool.parameters == .null ? .object([:]) : tool.parameters,
+                    "type": .string("function"),
+                ])
+            }
+            out += Marks.messageSystemMark + "tool_declare" + Marks.contentXMLMark
+            out += try InklingJSON.string(.array(specs))
+            out += Marks.endMessageMark
+        }
+
+        let effort = Marks.messageSystemMark + Marks.contentTextMark
+            + "Thinking effort level: " + (try reasoningEffort.renderedValue())
+            + Marks.endMessageMark
+        var effortEmitted = false
+        var sawConversation = false
+        for message in messages {
+            let isSystem = message.role == .system || message.role == .developer
+            if isSystem && sawConversation {
+                throw GFTokenizerError.invalidChatTemplate(
+                    "system messages must precede the conversation")
+            }
+            if !isSystem {
+                sawConversation = true
+                if !effortEmitted {
+                    out += effort
+                    effortEmitted = true
+                }
+            }
+            out += try renderMessage(message, history: messages)
+        }
+        if !effortEmitted { out += effort }
+        return out
+    }
+
+    private static func renderMessage(_ message: GFTokenizer.Message,
+                                      history: [GFTokenizer.Message]) throws -> String {
+        switch message.role {
+        case .system, .developer:
+            return Marks.messageSystemMark + (try textSection(message))
+        case .user:
+            return Marks.messageUserMark + (try textSection(message))
+        case .tool:
+            var header = Marks.messageToolMark
+            if let name = message.name, !name.isEmpty {
+                header += name
+            } else if let id = message.toolCallID, !id.isEmpty {
+                // As the template: the name of the earlier call with this id.
+                for previous in history where previous.role == .assistant {
+                    for call in previous.toolCalls where call.id == id {
+                        header += call.name
+                    }
+                }
+            }
+            return header + (try textSection(message))
+        case .assistant:
+            return try renderAssistant(message)
+        }
+    }
+
+    private static func textSection(_ message: GFTokenizer.Message) throws -> String {
+        guard let content = message.content else {
+            throw GFTokenizerError.invalidChatTemplate("\(message.role.rawValue) messages require content")
+        }
+        return Marks.contentTextMark + content + Marks.endMessageMark
+    }
+
+    private static func renderAssistant(_ message: GFTokenizer.Message) throws -> String {
+        let header = Marks.messageModelMark + (message.name ?? "")
+        var out = ""
+        if let content = message.content, !content.isEmpty || message.toolCalls.isEmpty {
+            out += header + Marks.contentTextMark + content + Marks.endMessageMark
+        }
+        for call in message.toolCalls {
+            if let name = message.name, !name.isEmpty, name != call.name {
+                throw GFTokenizerError.invalidChatTemplate(
+                    "assistant name \(name) does not match its tool call \(call.name)")
+            }
+            out += try renderToolCall(name: call.name, arguments: call.arguments)
+        }
+        return out + Marks.endSamplingMark
+    }
+
+    /// `<|message_model|>NAME<|content_invoke_tool_json|>{"name":…,"args":{…}}<|end_message|>`,
+    /// with argument keys in case-sensitive sorted order.
+    static func renderToolCall(name: String, arguments: JSONValue) throws -> String {
+        let args: [String: JSONValue]
+        switch arguments {
+        case .object(let object): args = object
+        case .null: args = [:]
+        default:
+            throw GFTokenizerError.invalidChatTemplate("tool call arguments must be an object")
+        }
+        let body = try InklingJSON.sortedKeys(args).map { key in
+            try InklingJSON.string(.string(key)) + ":" + InklingJSON.string(args[key]!)
+        }.joined(separator: ",")
+        return Marks.messageModelMark + name + Marks.contentInvokeToolJSONMark
+            + "{\"name\":" + (try InklingJSON.string(.string(name))) + ",\"args\":{" + body + "}}"
+            + Marks.endMessageMark
+    }
+}
+
+/// Compact JSON as the template's `tojson` filter writes it in Hugging Face
+/// chat templating: Python `json.dumps(ensure_ascii=False,
+/// separators=(",", ":"), sort_keys=True)`. Non-ASCII text stays literal;
+/// control characters use Python's escapes. Keys are always sorted: the tool
+/// declaration sorts them, and for nested call arguments (unsorted in the
+/// template) a Swift dictionary has no insertion order to preserve.
+enum InklingJSON {
+    static func string(_ value: JSONValue) throws -> String {
+        var out = ""
+        try write(value, into: &out)
+        return out
+    }
+
+    /// Python sorts keys by code point.
+    static func sortedKeys(_ object: [String: JSONValue]) -> [String] {
+        object.keys.sorted { $0.unicodeScalars.lexicographicallyPrecedes($1.unicodeScalars) }
+    }
+
+    private static func write(_ value: JSONValue, into out: inout String) throws {
+        switch value {
+        case .object(let object):
+            out += "{"
+            for (index, key) in sortedKeys(object).enumerated() {
+                if index > 0 { out += "," }
+                writeString(key, into: &out)
+                out += ":"
+                try write(object[key]!, into: &out)
+            }
+            out += "}"
+        case .array(let values):
+            out += "["
+            for (index, element) in values.enumerated() {
+                if index > 0 { out += "," }
+                try write(element, into: &out)
+            }
+            out += "]"
+        case .string(let text):
+            writeString(text, into: &out)
+        case .integer(let value):
+            out += String(value)
+        case .unsignedInteger(let value):
+            out += String(value)
+        case .decimal(let value):
+            out += NSDecimalNumber(decimal: value).stringValue
+        case .number(let value):
+            guard value.isFinite else { throw ToolCallParserError.malformed }
+            out += String(value)
+        case .bool(let value):
+            out += value ? "true" : "false"
+        case .null:
+            out += "null"
+        }
+    }
+
+    private static func writeString(_ text: String, into out: inout String) {
+        out += "\""
+        for scalar in text.unicodeScalars {
+            switch scalar {
+            case "\"": out += "\\\""
+            case "\\": out += "\\\\"
+            case "\n": out += "\\n"
+            case "\r": out += "\\r"
+            case "\t": out += "\\t"
+            case "\u{08}": out += "\\b"
+            case "\u{0C}": out += "\\f"
+            default:
+                if scalar.value < 0x20 {
+                    out += String(format: "\\u%04x", scalar.value)
+                } else {
+                    out.unicodeScalars.append(scalar)
+                }
+            }
+        }
+        out += "\""
+    }
+}

@@ -20,6 +20,9 @@ public final class StructuredAssistantDecoder: @unchecked Sendable {
     private var toolTokens: [Int32]?
     private var emittedCalls = 0
     private var failed = false
+    private var inklingChannels: InklingChannelTracker?
+    private var headerTokens: [Int32] = []
+    private var toolHeader: String?
 
     public init(tokenizer: GFTokenizer,
                 allowedTools: Set<String>,
@@ -29,12 +32,16 @@ public final class StructuredAssistantDecoder: @unchecked Sendable {
         self.tokenizer = tokenizer
         self.allowedTools = allowedTools
         self.idGenerator = idGenerator
+        self.inklingChannels = tokenizer.makeChannelTracker()
     }
 
     public func consume(tokenID: Int32, delta: String) throws -> [StructuredAssistantEvent] {
         guard !failed else { throw ToolCallParserError.malformed }
         if tokenizer.dialect == .chatml {
             return try consumeChatML(tokenID: tokenID, delta: delta)
+        }
+        if tokenizer.dialect == .inkling {
+            return try consumeInkling(tokenID: tokenID, delta: delta)
         }
         if tokenID == tokenizer.channelStartID {
             label = ""
@@ -154,6 +161,73 @@ public final class StructuredAssistantDecoder: @unchecked Sendable {
         }
         guard channel != .thought else { return [] }
         return delta.isEmpty ? [] : [.content(delta)]
+    }
+
+    /// Inkling sections: `<|content_invoke_tool_json|>` … `<|end_message|>`
+    /// buffers tool-call JSON, whose header name (after `<|message_model|>`)
+    /// must match; thinking and headers are dropped. `delta` arrives already
+    /// filtered to answer text by the generation loop.
+    private func consumeInkling(tokenID: Int32, delta: String) throws -> [StructuredAssistantEvent] {
+        guard var channels = inklingChannels, let marks = tokenizer.inklingTokens else {
+            failed = true
+            throw ToolCallParserError.malformed
+        }
+        let previous = channels.current
+        let channel = channels.classify(tokenID)
+        inklingChannels = channels
+
+        if tokenID == marks.messageModel {
+            headerTokens = []
+            return []
+        }
+        if tokenID == marks.contentInvokeToolJSON {
+            guard toolTokens == nil else {
+                failed = true
+                throw ToolCallParserError.malformed
+            }
+            toolHeader = tokenizer.decode(headerTokens, skipSpecialTokens: true)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            toolTokens = []
+            return []
+        }
+        if channel == .control {
+            guard previous == .toolCall, let tokens = toolTokens else { return [] }
+            toolTokens = nil
+            guard tokenID == marks.endMessage else {
+                failed = true
+                throw ToolCallParserError.malformed
+            }
+            do {
+                let call = try InklingToolCallParser().parse(
+                    tokenizer.decode(tokens, skipSpecialTokens: false),
+                    allowedTools: allowedTools,
+                    id: idGenerator(),
+                    headerName: toolHeader)
+                emittedCalls += 1
+                return [.toolCall(call)]
+            } catch {
+                failed = true
+                throw error
+            }
+        }
+        switch channel {
+        case .header:
+            headerTokens.append(tokenID)
+            return []
+        case .toolCall:
+            guard var tokens = toolTokens else { return [] }
+            tokens.append(tokenID)
+            guard tokens.count * MemoryLayout<Int32>.size <= InklingToolCallParser.maximumBytes else {
+                failed = true
+                throw ToolCallParserError.oversized
+            }
+            toolTokens = tokens
+            return []
+        case .content, .unframed:
+            return delta.isEmpty ? [] : [.content(delta)]
+        case .reasoning, .control:
+            return []
+        }
     }
 
     public func finish() throws {

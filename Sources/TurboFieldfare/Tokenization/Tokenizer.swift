@@ -21,11 +21,13 @@ public enum GFTokenizerError: Error, CustomStringConvertible {
 
 /// Chat framing dialect, resolved from the loaded tokenizer's special tokens.
 ///
-/// `.chatml` is detected by the presence of the `<|im_end|>` special token
-/// (Qwen-style ChatML); everything else uses the Gemma 4 contract.
+/// `.inkling` is detected by `<|content_model_end_sampling|>` (Inkling 2),
+/// `.chatml` by `<|im_end|>` (Qwen-style ChatML); everything else uses the
+/// Gemma 4 contract.
 public enum ChatDialect: String, Sendable {
     case gemma
     case chatml
+    case inkling
 }
 
 /// Tokenizer wrapper for the supported model families (Gemma 4 and ChatML/Qwen).
@@ -64,6 +66,11 @@ public struct GFTokenizer: @unchecked Sendable {
     public let thinkEndID: Int32?
     public let stopTokenIDs: Set<Int32>
     public let vocabSize: Int
+    /// Inkling 2 section markers; nil for other dialects. The shared fields
+    /// alias them: EOS and end-of-turn are `<|content_model_end_sampling|>`,
+    /// tool calls open with `<|content_invoke_tool_json|>` and every section
+    /// closes with `<|end_message|>`.
+    public let inklingTokens: InklingSpecialTokens?
 
     /// BOS actually prepended by `encode(_:addBOS:)`; nil for dialects that
     /// never use a BOS prefix (ChatML).
@@ -122,11 +129,20 @@ public struct GFTokenizer: @unchecked Sendable {
     public init(tokenizer: any Tokenizer) throws {
         self.tokenizer = tokenizer
 
-        let dialect: ChatDialect =
-            Self.specialTokenID(tokenizer, Self.imEndMark) != nil ? .chatml : .gemma
-        let resolved = dialect == .chatml
-            ? try Self.resolveChatMLTokens(tokenizer)
-            : try Self.resolveGemmaTokens(tokenizer)
+        let dialect: ChatDialect
+        if Self.specialTokenID(tokenizer, InklingSpecialTokens.endSamplingMark) != nil {
+            dialect = .inkling
+        } else if Self.specialTokenID(tokenizer, Self.imEndMark) != nil {
+            dialect = .chatml
+        } else {
+            dialect = .gemma
+        }
+        let resolved: ResolvedSpecialTokens
+        switch dialect {
+        case .gemma: resolved = try Self.resolveGemmaTokens(tokenizer)
+        case .chatml: resolved = try Self.resolveChatMLTokens(tokenizer)
+        case .inkling: resolved = try Self.resolveInklingTokens(tokenizer)
+        }
 
         self.dialect = dialect
         self.bosID = resolved.bosID
@@ -144,6 +160,7 @@ public struct GFTokenizer: @unchecked Sendable {
         self.thinkEndID = resolved.thinkEndID
         self.stopTokenIDs = resolved.stopTokenIDs
         self.vocabSize = resolved.vocabSize
+        self.inklingTokens = resolved.inkling
     }
 
     private struct ResolvedSpecialTokens {
@@ -162,6 +179,7 @@ public struct GFTokenizer: @unchecked Sendable {
         let thinkEndID: Int32?
         let stopTokenIDs: Set<Int32>
         let vocabSize: Int
+        var inkling: InklingSpecialTokens? = nil
     }
 
     private static func resolveGemmaTokens(
@@ -255,6 +273,60 @@ public struct GFTokenizer: @unchecked Sendable {
             vocabSize: 248_320)
     }
 
+    private static func resolveInklingTokens(
+        _ tokenizer: any Tokenizer
+    ) throws -> ResolvedSpecialTokens {
+        func id(_ token: String) throws -> Int32 {
+            guard let value = specialTokenID(tokenizer, token) else {
+                throw GFTokenizerError.missingSpecialToken(token)
+            }
+            return Int32(value)
+        }
+        typealias M = InklingSpecialTokens
+        let tokens = InklingSpecialTokens(
+            messageUser: try id(M.messageUserMark),
+            messageModel: try id(M.messageModelMark),
+            messageSystem: try id(M.messageSystemMark),
+            messageTool: try id(M.messageToolMark),
+            contentText: try id(M.contentTextMark),
+            contentThinking: try id(M.contentThinkingMark),
+            contentImage: try id(M.contentImageMark),
+            contentToolError: try id(M.contentToolErrorMark),
+            contentXML: try id(M.contentXMLMark),
+            contentInvokeToolJSON: try id(M.contentInvokeToolJSONMark),
+            contentInvokeToolText: try id(M.contentInvokeToolTextMark),
+            endMessage: try id(M.endMessageMark),
+            endSampling: try id(M.endSamplingMark),
+            endOfText: try id(M.endOfTextMark))
+        return ResolvedSpecialTokens(
+            bosID: tokens.endOfText,
+            bosPrefixID: nil,
+            eosID: tokens.endSampling,
+            padID: tokens.endOfText,
+            endOfTurnID: tokens.endSampling,
+            toolCallStartID: tokens.contentInvokeToolJSON,
+            toolCallEndID: tokens.endMessage,
+            toolResponseID: tokens.messageTool,
+            toolResponseEndID: tokens.endMessage,
+            channelStartID: tokens.contentThinking,
+            channelEndID: tokens.endMessage,
+            thinkStartID: nil,
+            thinkEndID: nil,
+            // The model never opens a user, system or tool turn itself; if it
+            // starts one, the assistant turn is over.
+            stopTokenIDs: [tokens.endSampling, tokens.endOfText,
+                           tokens.messageUser, tokens.messageSystem, tokens.messageTool],
+            // Padded embedding/lm_head rows; the real vocabulary is 200 058.
+            vocabSize: 201_024,
+            inkling: tokens)
+    }
+
+    /// Fresh section tracker for one Inkling assistant turn; nil for other
+    /// dialects, whose decoded text needs no channel routing.
+    public func makeChannelTracker() -> InklingChannelTracker? {
+        inklingTokens.map(InklingChannelTracker.init(tokens:))
+    }
+
     /// Encode UTF-8 text to token IDs. `addBOS = true` prepends `<bos>`.
     ///
     /// The library's `addSpecialTokens: true` flag is a no-op for the Gemma 4 IT
@@ -341,10 +413,16 @@ public struct GFTokenizer: @unchecked Sendable {
     private static let chatMLGenerationSuffix =
         "<|im_start|>assistant\n<think>\n\n</think>\n\n"
 
-    public func applyChatTemplate(_ messages: [Message]) throws -> String {
+    /// `reasoningEffort` applies to Inkling only; Gemma and ChatML prompts
+    /// always disable thinking.
+    public func applyChatTemplate(_ messages: [Message],
+                                  reasoningEffort: ReasoningEffort = .default) throws -> String {
         switch dialect {
         case .gemma: return try gemmaChatTemplate(messages)
         case .chatml: return try chatMLChatTemplate(messages)
+        case .inkling:
+            return try InklingChatTemplate.render(messages: messages, tools: [],
+                                                  reasoningEffort: reasoningEffort)
         }
     }
 
@@ -382,7 +460,15 @@ public struct GFTokenizer: @unchecked Sendable {
     }
 
     public func encodeToolChat(messages: [Message],
-                               tools: [FunctionDefinition]) throws -> [Int32] {
+                               tools: [FunctionDefinition],
+                               reasoningEffort: ReasoningEffort = .default) throws -> [Int32] {
+        if dialect == .inkling {
+            // Rendered in Swift: the Jinja template relies on `{% generation %}`
+            // and Python `tojson` options the bundled Jinja does not mirror.
+            let rendered = try InklingChatTemplate.render(
+                messages: messages, tools: tools, reasoningEffort: reasoningEffort)
+            return encode(rendered, addBOS: false)
+        }
         guard tokenizer.hasChatTemplate else {
             throw GFTokenizerError.missingToolTemplate
         }
@@ -440,6 +526,13 @@ public struct GFTokenizer: @unchecked Sendable {
             return [endOfTurnID] + encode(
                 "\n\(Self.imStartMark)user\n\(content)\(Self.imEndMark)\n"
                     + Self.chatMLGenerationSuffix,
+                addBOS: false)
+        case .inkling:
+            // The template does not trim content; the effort entry was
+            // already emitted before the first conversation message.
+            return [endOfTurnID] + encode(
+                InklingSpecialTokens.messageUserMark + InklingSpecialTokens.contentTextMark
+                    + userContent + InklingSpecialTokens.endMessageMark,
                 addBOS: false)
         }
     }
