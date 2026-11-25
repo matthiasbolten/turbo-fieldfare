@@ -63,6 +63,34 @@ public struct RemoteStreamingRepackResult: Sendable {
     public let reusedBytes: UInt64
     public let downloadedThisRunBytes: UInt64
     public let dryRun: Bool
+
+    /// Bytes of `model_weights.bin` plus every `packed_experts/layer_*.bin`.
+    public var plannedOutputBytes: UInt64 {
+        plan.resident.totalSize + plan.layers.reduce(UInt64(0)) { $0 + $1.fileSize }
+    }
+
+    /// Size of the `packed_experts/layout.json` the install writes.
+    public func plannedLayoutBytes() throws -> UInt64 {
+        UInt64(try GTurboJSON.encodeLayout(plan: plan, expertStride: plan.maxExpertStride).count)
+    }
+
+    /// One line per distinct routed-expert format, e.g. "layers 0-19: nvfp4 ...".
+    public var plannedExpertFormats: [String] {
+        var lines: [String] = []
+        var run: (first: Int, last: Int, key: String)?
+        for layer in plan.layers where layer.expertsPerLayer > 0 {
+            let key = "\(layer.quant.mode) \(layer.quant.bits)-bit group \(layer.quant.groupSize), "
+                + "expert stride \(layer.expertStride) B"
+            if let current = run, current.key == key, current.last == layer.layerIndex - 1 {
+                run = (current.first, layer.layerIndex, key)
+            } else {
+                if let current = run { lines.append("layers \(current.first)-\(current.last): \(current.key)") }
+                run = (layer.layerIndex, layer.layerIndex, key)
+            }
+        }
+        if let current = run { lines.append("layers \(current.first)-\(current.last): \(current.key)") }
+        return lines
+    }
 }
 
 public final class RemoteStreamingRepacker {
@@ -235,10 +263,16 @@ public final class RemoteStreamingRepacker {
         let remainingOutputBytes = outputBytes > reusedDestinationBytes
             ? outputBytes - reusedDestinationBytes
             : 0
-        let diskRequirement = try DiskSpaceChecker.requireAvailable(
-            path: paths.parentDirectory,
-            bytes: remainingOutputBytes + UInt64(options.rangeChunkBytes),
-            reserveBytes: options.minFreeReserveBytes)
+        // A dry run reports the space requirement instead of failing on it.
+        let diskRequirement = options.dryRunSpaceCheck
+            ? try DiskSpaceChecker.assess(
+                path: paths.parentDirectory,
+                bytes: remainingOutputBytes + UInt64(options.rangeChunkBytes),
+                reserveBytes: options.minFreeReserveBytes)
+            : try DiskSpaceChecker.requireAvailable(
+                path: paths.parentDirectory,
+                bytes: remainingOutputBytes + UInt64(options.rangeChunkBytes),
+                reserveBytes: options.minFreeReserveBytes)
         progress(.checkingDisk(diskRequirement))
         try Task.checkCancellation()
 
@@ -322,7 +356,7 @@ public final class RemoteStreamingRepacker {
         let layoutPath = ((paths.partialDirectory as NSString)
             .appendingPathComponent("packed_experts") as NSString)
             .appendingPathComponent("layout.json")
-        let expertStride = plan.layers.first(where: { $0.expertsPerLayer > 0 })?.expertStride ?? 0
+        let expertStride = plan.maxExpertStride
         let layoutData = try GTurboJSON.encodeLayout(plan: plan, expertStride: expertStride)
         try writeSmall(path: layoutPath, data: layoutData)
         try GTurboLayoutValidator.validate(path: layoutPath, plan: plan)

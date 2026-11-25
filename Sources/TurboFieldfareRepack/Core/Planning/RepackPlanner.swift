@@ -43,10 +43,28 @@ struct ResidentFilePlan: Sendable {
     var totalSize: UInt64 { indexSize + residentSize }
 }
 
+/// How one layer's routed experts are quantized. Gemma and Qwen experts are
+/// MLX affine (BF16 scales + biases per group of 64); Inkling 2 keeps the
+/// source checkpoint's microscaling formats.
+struct ExpertQuantFormat: Sendable, Equatable {
+    /// "affine" | "nvfp4" | "mxfp8"
+    let mode: String
+    let bits: Int
+    let groupSize: Int
+
+    static func affine(bits: Int, groupSize: Int) -> ExpertQuantFormat {
+        ExpertQuantFormat(mode: "affine", bits: bits, groupSize: groupSize)
+    }
+    /// E2M1 weights, E4M3 scale per 16 weights, FP32 global scale per expert.
+    static let nvfp4 = ExpertQuantFormat(mode: "nvfp4", bits: 4, groupSize: 16)
+    /// E4M3 weights, E8M0 scale per 32 weights.
+    static let mxfp8 = ExpertQuantFormat(mode: "mxfp8", bits: 8, groupSize: 32)
+}
+
 struct PerExpertTensorSlice: Sendable {
-    let role: String                   // "gate" | "up" | "down"
-    let component: String              // "weights" | "scales" | "biases"
-    let dtype: UInt8                   // 0=U32, 1=BF16
+    let role: String                   // "gate" | "up" | "down" | "gate_up"
+    let component: String              // "weights" | "scales" | "biases" | "global_scale"
+    let dtype: UInt8                   // 0=U32, 1=BF16, 3=F32, 4=U8
     let logicalShape: [UInt64]         // per-expert logical shape
     let offsetInExpertBlob: UInt64     // within each expert blob
     let sizeInExpertBlob: UInt64
@@ -61,7 +79,10 @@ struct LayerFilePlan: Sendable {
     let path: String
     let expertsPerLayer: Int
     let expertStride: UInt64
-    let subTensors: [PerExpertTensorSlice]  // 9 entries: gate/up/down × {weights, scales, biases}
+    /// Gemma/Qwen: 9 entries (gate/up/down × weights/scales/biases).
+    /// Inkling: gate_up/down × weights/scales, plus global_scale for NVFP4.
+    let subTensors: [PerExpertTensorSlice]
+    let quant: ExpertQuantFormat
     var fileSize: UInt64 { UInt64(expertsPerLayer) * expertStride }
 
     func physicalRank(for logicalExpert: Int) -> Int {
@@ -72,12 +93,14 @@ struct LayerFilePlan: Sendable {
                 path: String,
                 expertsPerLayer: Int,
                 expertStride: UInt64,
-                subTensors: [PerExpertTensorSlice]) {
+                subTensors: [PerExpertTensorSlice],
+                quant: ExpertQuantFormat = .affine(bits: 4, groupSize: 64)) {
         self.layerIndex = layerIndex
         self.path = path
         self.expertsPerLayer = expertsPerLayer
         self.expertStride = expertStride
         self.subTensors = subTensors
+        self.quant = quant
     }
 }
 
@@ -90,6 +113,23 @@ struct RepackPlan: Sendable {
     let layers: [LayerFilePlan]
     let matchedModelID: String?
     let excludedMultimodalTensorNames: [String]
+
+    /// Largest per-layer expert stride. The manifest and the top-level
+    /// `layout.json -> expertStride` record it; layers with a different
+    /// stride carry their own.
+    var maxExpertStride: UInt64 {
+        layers.map(\.expertStride).max() ?? 0
+    }
+
+    /// True when every populated layer uses the same stride and MLX affine
+    /// experts, i.e. the layout needs no per-layer fields (Gemma, Qwen).
+    var hasUniformExpertLayers: Bool {
+        let populated = layers.filter { $0.expertsPerLayer > 0 }
+        guard let first = populated.first else { return true }
+        return populated.allSatisfy {
+            $0.expertStride == first.expertStride && $0.quant.mode == "affine"
+        }
+    }
 }
 
 // MARK: - Planner
@@ -102,6 +142,35 @@ enum RepackPlanner {
         case routedExpert(role: String, layer: Int)   // role = "gate"|"up"|"down"
         case excludedMultimodal
         case unknown
+    }
+
+    /// Map a source tensor name to the `.gturbo` namespace. Gemma and Qwen
+    /// sources already use `language_model.model.*` / `language_model.lm_head.*`;
+    /// mlx-lm's Inkling conversion writes `model.language_model.*` and a bare
+    /// `lm_head.*`.
+    static func canonicalName(_ name: String, family: RepackModelFamily) -> String {
+        guard family == .inkling2 else { return name }
+        if name.hasPrefix("model.language_model.") {
+            return "language_model.model." + name.dropFirst("model.language_model.".count)
+        }
+        if name.hasPrefix("lm_head.") {
+            return "language_model." + name
+        }
+        return name
+    }
+
+    /// Companion tensors ride along with their `.weight` base.
+    static func isCompanionTensorName(_ name: String) -> Bool {
+        name.hasSuffix(".scales") || name.hasSuffix(".biases")
+            || name.hasSuffix(".global_scale")
+    }
+
+    /// Routed-expert roles every populated layer must provide.
+    static func routedExpertRoles(family: RepackModelFamily) -> [String] {
+        switch family {
+        case .gemma4, .qwen36: ["gate", "up", "down"]
+        case .inkling2:        ["gate_up", "down"]
+        }
     }
 
     static func classify(_ name: String, numLayers: Int,
@@ -125,10 +194,16 @@ enum RepackPlanner {
                                          family: RepackModelFamily) -> String? {
         let routedContainer: String
         switch family {
-        case .gemma4: routedContainer = ".experts.switch_glu."
-        case .qwen36: routedContainer = ".mlp.switch_mlp."
+        case .gemma4:   routedContainer = ".experts.switch_glu."
+        case .qwen36:   routedContainer = ".mlp.switch_mlp."
+        case .inkling2: routedContainer = ".mlp.experts."
         }
         guard name.contains(routedContainer) else { return nil }
+        if family == .inkling2 {
+            if name.contains(".gate_up_proj.") { return "gate_up" }
+            if name.contains(".down_proj.")    { return "down" }
+            return nil
+        }
         if name.contains(".gate_proj.") { return "gate" }
         if name.contains(".up_proj.")   { return "up" }
         if name.contains(".down_proj.") { return "down" }
@@ -152,10 +227,24 @@ enum RepackPlanner {
 
         // Companion tensors may live in different shards, so resolve them
         // through one global registry.
+        // Keyed by canonical (`.gturbo`) name; each SourceTensor keeps its
+        // source name for quantization lookups.
         var registry: [String: SourceTensor] = [:]
         registry.reserveCapacity(meta.weightMap.count)
+        var excludedMultimodalNames: [String] = []
         for h in shardHeaders {
-            for t in h.tensors { registry[t.name] = t }
+            for t in h.tensors {
+                if isMultimodalTensorName(t.name) {
+                    excludedMultimodalNames.append(t.name)
+                    continue
+                }
+                let canonical = canonicalName(t.name, family: arch.family)
+                if registry[canonical] != nil {
+                    throw RepackError.configurationInvalid(detail:
+                        "two source tensors map to \(canonical)")
+                }
+                registry[canonical] = t
+            }
         }
 
         // Source allowlisting owns exact fingerprint validation. Preserve the
@@ -163,13 +252,9 @@ enum RepackPlanner {
         let bitsOverrideCount = meta.bitsOverrides.count
 
         var lmResidentBases: [String] = []
-        var excludedMultimodalNames: [String] = []
         var routedByLayerAndRole: [Int: [String: String]] = [:]
         for (name, _) in registry {
-            if isMultimodalTensorName(name) {
-                excludedMultimodalNames.append(name)
-            }
-            if name.hasSuffix(".scales") || name.hasSuffix(".biases") { continue }
+            if isCompanionTensorName(name) { continue }
             let b = classify(name, numLayers: arch.numLayers, family: arch.family)
             switch b {
             case .lmResident:                   lmResidentBases.append(name)
@@ -198,26 +283,36 @@ enum RepackPlanner {
         let layersDir = (outputDir as NSString).appendingPathComponent("packed_experts")
         var layerPlans: [LayerFilePlan] = []
         layerPlans.reserveCapacity(arch.numLayers)
+        let requiredRoles = routedExpertRoles(family: arch.family)
         for layer in 0..<arch.numLayers {
             let bundle = routedByLayerAndRole[layer] ?? [:]
+            let path = (layersDir as NSString)
+                .appendingPathComponent("layer_\(String(format: "%02d", layer)).bin")
             // Synthetic snapshots may legitimately have no routed experts.
-            guard let gName = bundle["gate"], let uName = bundle["up"], let dName = bundle["down"] else {
-                if bundle.isEmpty {
-                    layerPlans.append(LayerFilePlan(layerIndex: layer,
-                                                    path: (layersDir as NSString).appendingPathComponent("layer_\(String(format: "%02d", layer)).bin"),
-                                                    expertsPerLayer: 0,
-                                                    expertStride: 0,
-                                                    subTensors: []))
-                    continue
-                }
+            if bundle.isEmpty {
+                layerPlans.append(LayerFilePlan(layerIndex: layer,
+                                                path: path,
+                                                expertsPerLayer: 0,
+                                                expertStride: 0,
+                                                subTensors: []))
+                continue
+            }
+            let names = requiredRoles.compactMap { bundle[$0] }
+            guard names.count == requiredRoles.count, bundle.count == requiredRoles.count else {
                 throw RepackError.configurationInvalid(detail:
                     "layer \(layer) routed-expert bundle incomplete: \(bundle)")
             }
-            let path = (layersDir as NSString)
-                .appendingPathComponent("layer_\(String(format: "%02d", layer)).bin")
-            let lp = try planLayerFile(path: path, layer: layer,
-                                       gateName: gName, upName: uName, downName: dName,
+            let lp: LayerFilePlan
+            switch arch.family {
+            case .gemma4, .qwen36:
+                lp = try planLayerFile(path: path, layer: layer,
+                                       gateName: names[0], upName: names[1], downName: names[2],
                                        registry: registry, meta: meta, arch: arch)
+            case .inkling2:
+                lp = try planMicroscaledLayerFile(path: path, layer: layer,
+                                                  gateUpName: names[0], downName: names[1],
+                                                  registry: registry, arch: arch)
+            }
             layerPlans.append(lp)
         }
 
@@ -236,7 +331,9 @@ enum RepackPlanner {
     private static func isMultimodalTensorName(_ name: String) -> Bool {
         name.hasPrefix("vision_tower.") ||
             name.hasPrefix("embed_vision.") ||
-            name.hasPrefix("audio_tower.")
+            name.hasPrefix("audio_tower.") ||
+            name.hasPrefix("model.vision_tower.") ||
+            name.hasPrefix("model.visual.")
     }
 
     // MARK: - Resident planning
@@ -286,7 +383,7 @@ enum RepackPlanner {
                     throw RepackError.dtypeMismatch(name: name,
                         detail: "expected BF16 scales/biases, got \(scales.dtype)/\(biases.dtype)")
                 }
-                let spec = IndexLoader.quantSpec(forTensor: name, meta: meta)
+                let spec = IndexLoader.quantSpec(forTensor: weight.name, meta: meta)
                 let logical = logicalShape(forPackedSource: weight.shape, bits: spec.bits)
 
                 let wOff = fileCursor
@@ -371,7 +468,7 @@ enum RepackPlanner {
                     detail: "source bytes not evenly divisible by \(expertCount) experts")
             }
 
-            let spec = IndexLoader.quantSpec(forTensor: name, meta: meta)
+            let spec = IndexLoader.quantSpec(forTensor: w.name, meta: meta)
             let perExpertSourceShape = Array(w.shape.dropFirst())
             let logicalPerExpert = logicalShape(forPackedSource: perExpertSourceShape, bits: spec.bits)
             let scalesLogical = Array(s.shape.dropFirst())
@@ -403,16 +500,131 @@ enum RepackPlanner {
         }
 
         let expertStride = roundUpToPage(blobCursor)
+        let routedBits = subs.first?.bitsForWeights ?? meta.baseBits
         return LayerFilePlan(layerIndex: layer, path: path,
                              expertsPerLayer: expertCount,
                              expertStride: expertStride,
-                             subTensors: subs)
+                             subTensors: subs,
+                             quant: .affine(bits: routedBits, groupSize: meta.baseGroupSize))
+    }
+
+    /// Alignment of each sub-tensor inside an Inkling expert blob, so FP32
+    /// global scales and vectorized GPU loads never straddle a boundary.
+    static let microscaledSliceAlignment: UInt64 = 64
+
+    /// Inkling 2 routed experts keep the source checkpoint's microscaling
+    /// formats, which `config.json -> quantization` does not describe. The
+    /// format follows from the packed shapes: per output row, U32 weight
+    /// words `Wc` and U8 scale bytes `Sc` relate as
+    ///   NVFP4 (4-bit, scale per 16): `Wc = in/8`, `Sc = in/16` -> `Wc/Sc = 2`,
+    ///          plus a `[E]` FP32 `global_scale`;
+    ///   MXFP8 (8-bit, scale per 32): `Wc = in/4`, `Sc = in/32` -> `Wc/Sc = 8`,
+    ///          without a global scale.
+    /// `gate_up_proj` rows interleave gate (even) and up (odd) and are kept
+    /// in source order.
+    private static func planMicroscaledLayerFile(path: String, layer: Int,
+                                                 gateUpName: String, downName: String,
+                                                 registry: [String: SourceTensor],
+                                                 arch: ArchInfo) throws -> LayerFilePlan {
+        let expertCount = arch.numExperts
+        let roles: [(role: String, name: String, rows: Int, columns: Int)] = [
+            ("gate_up", gateUpName, 2 * arch.moeIntermediateSize, arch.hiddenSize),
+            ("down", downName, arch.hiddenSize, arch.moeIntermediateSize),
+        ]
+        var subs: [PerExpertTensorSlice] = []
+        var layerFormat: ExpertQuantFormat?
+        var blobCursor: UInt64 = 0
+
+        func appendSlice(role: String, component: String, tensor: SourceTensor,
+                         logicalShape: [UInt64], bits: Int?) throws {
+            let perExpert = tensor.sizeBytes / UInt64(expertCount)
+            guard perExpert * UInt64(expertCount) == tensor.sizeBytes else {
+                throw RepackError.shapeMismatch(name: tensor.name,
+                    detail: "source bytes not evenly divisible by \(expertCount) experts")
+            }
+            blobCursor = alignUp(blobCursor, to: microscaledSliceAlignment)
+            subs.append(PerExpertTensorSlice(
+                role: role, component: component,
+                dtype: ietnyDtype(tensor.dtype),
+                logicalShape: logicalShape,
+                offsetInExpertBlob: blobCursor, sizeInExpertBlob: perExpert,
+                sourceOffsetPerExpert: perExpert, sourceTensor: tensor,
+                bitsForWeights: bits))
+            blobCursor += perExpert
+        }
+
+        for (role, name, rows, columns) in roles {
+            guard let w = registry[name] else { throw RepackError.missingTensor(name: name) }
+            let base = String(name.dropLast(".weight".count))
+            guard let s = registry[base + ".scales"] else {
+                throw RepackError.missingScalesCompanion(name: name)
+            }
+            if registry[base + ".biases"] != nil {
+                throw RepackError.configurationInvalid(detail:
+                    "\(name): microscaled experts have no biases")
+            }
+            let expected = "[\(expertCount), \(rows), *]"
+            guard w.dtype == .u32, w.shape.count == 3,
+                  Int(w.shape[0]) == expertCount, Int(w.shape[1]) == rows else {
+                throw RepackError.shapeMismatch(name: name,
+                    detail: "expected U32 \(expected), got \(w.dtype) \(w.shape)")
+            }
+            guard s.dtype == .u8, s.shape.count == 3,
+                  s.shape[0] == w.shape[0], s.shape[1] == w.shape[1], s.shape[2] > 0 else {
+                throw RepackError.dtypeMismatch(name: name,
+                    detail: "expected U8 scales \(expected), got \(s.dtype) \(s.shape)")
+            }
+            let global = registry[base + ".global_scale"]
+            let format: ExpertQuantFormat
+            switch (w.shape[2] / s.shape[2], w.shape[2] % s.shape[2], global != nil) {
+            case (2, 0, true):  format = .nvfp4
+            case (8, 0, false): format = .mxfp8
+            default:
+                throw RepackError.shapeMismatch(name: name,
+                    detail: "weights \(w.shape) / scales \(s.shape) (global scale: \(global != nil)) "
+                        + "match neither NVFP4 nor MXFP8")
+            }
+            let logicalColumns = Int(w.shape[2]) * (32 / format.bits)
+            guard logicalColumns == columns,
+                  Int(s.shape[2]) * format.groupSize == columns else {
+                throw RepackError.shapeMismatch(name: name,
+                    detail: "\(format.mode) input width \(logicalColumns) != \(columns)")
+            }
+            if let layerFormat, layerFormat != format {
+                throw RepackError.configurationInvalid(detail:
+                    "layer \(layer) mixes \(layerFormat.mode) and \(format.mode) experts")
+            }
+            layerFormat = format
+
+            try appendSlice(role: role, component: "weights", tensor: w,
+                            logicalShape: [UInt64(rows), UInt64(columns)], bits: format.bits)
+            try appendSlice(role: role, component: "scales", tensor: s,
+                            logicalShape: Array(s.shape.dropFirst()), bits: nil)
+            if let global {
+                guard global.dtype == .fp32, global.shape == [UInt64(expertCount)] else {
+                    throw RepackError.dtypeMismatch(name: base + ".global_scale",
+                        detail: "expected F32 [\(expertCount)], got \(global.dtype) \(global.shape)")
+                }
+                try appendSlice(role: role, component: "global_scale", tensor: global,
+                                logicalShape: [1], bits: nil)
+            }
+        }
+
+        return LayerFilePlan(layerIndex: layer, path: path,
+                             expertsPerLayer: expertCount,
+                             expertStride: roundUpToPage(blobCursor),
+                             subTensors: subs,
+                             quant: layerFormat!)
     }
 
     // MARK: - Helpers
 
     private static func ietnyDtype(_ d: SourceTensor.Dtype) -> UInt8 {
-        switch d { case .u32: 0; case .bf16: 1; case .fp16: 2; case .fp32: 3 }
+        switch d { case .u32: 0; case .bf16: 1; case .fp16: 2; case .fp32: 3; case .u8: 4 }
+    }
+
+    private static func alignUp(_ v: UInt64, to alignment: UInt64) -> UInt64 {
+        ((v + alignment - 1) / alignment) * alignment
     }
 
     private static func roundUpToPage(_ v: UInt64) -> UInt64 {
@@ -450,8 +662,9 @@ enum RepackPlanner {
             if let li = layerIndex(in: n) {
                 let slot: Int
                 switch family {
-                case .gemma4: slot = slotRank(in: n)
-                case .qwen36: slot = qwenSlotRank(in: n)
+                case .gemma4:   slot = slotRank(in: n)
+                case .qwen36:   slot = qwenSlotRank(in: n)
+                case .inkling2: slot = inklingSlotRank(in: n)
                 }
                 return (1, li, slot, n)
             }
@@ -493,6 +706,57 @@ enum RepackPlanner {
         if n.hasSuffix(".input_layernorm.weight")        { return 20 }
         if n.hasSuffix(".post_attention_layernorm.weight") { return 21 }
         return 100
+    }
+
+    /// Within-layer slot order for Inkling 2, following the decoder layer's
+    /// dataflow: attention input (norms, depth-attention query, loop message
+    /// gates), attention projections and their clip/bias/conv parameters,
+    /// the post-attention conv, then the MLP input and router. The first
+    /// matching suffix wins, so the q/k/v norms precede the plain one.
+    private static let inklingSlotSuffixes: [String] = [
+        ".q_input_layernorm.weight",
+        ".k_input_layernorm.weight",
+        ".v_input_layernorm.weight",
+        ".input_layernorm.weight",
+        ".attention_input.query",
+        ".q_message_gate.down_proj.weight",
+        ".q_message_gate.forget_gate_proj.weight",
+        ".q_message_gate.message_gate_proj.weight",
+        ".k_message_gate.down_proj.weight",
+        ".k_message_gate.forget_gate_proj.weight",
+        ".k_message_gate.message_gate_proj.weight",
+        ".v_message_gate.down_proj.weight",
+        ".v_message_gate.forget_gate_proj.weight",
+        ".v_message_gate.message_gate_proj.weight",
+        ".self_attn.q_proj.weight",
+        ".self_attn.k_proj.weight",
+        ".self_attn.v_proj.weight",
+        ".self_attn.r_proj.weight",
+        ".self_attn.gate_proj.weight",
+        ".self_attn.sink_proj.weight",
+        ".self_attn.o_proj.weight",
+        ".self_attn.q_l2_clip.scale",
+        ".self_attn.rel_l2_clip.scale",
+        ".self_attn.rel_logits_proj.proj",
+        ".self_attn.k_sconv.conv1d.weight",
+        ".self_attn.k_sconv.static_weight",
+        ".self_attn.k_sconv.weight_proj.weight",
+        ".self_attn.v_sconv.conv1d.weight",
+        ".self_attn.v_sconv.static_weight",
+        ".self_attn.v_sconv.weight_proj.weight",
+        ".post_attention_convolution.conv1d.weight",
+        ".mlp_input.query",
+        ".mlp_message_gate.down_proj.weight",
+        ".mlp_message_gate.forget_gate_proj.weight",
+        ".mlp_message_gate.message_gate_proj.weight",
+        ".post_attention_layernorm.weight",
+        ".mlp.gate.weight",
+        ".mlp.gate.e_score_correction_bias",
+        ".post_mlp_convolution.conv1d.weight",
+    ]
+
+    private static func inklingSlotRank(in n: String) -> Int {
+        inklingSlotSuffixes.firstIndex { n.hasSuffix($0) } ?? 100
     }
 
     /// Within-layer slot order. Mirrors the per-layer description in the

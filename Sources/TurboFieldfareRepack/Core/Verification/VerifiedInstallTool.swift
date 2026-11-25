@@ -97,6 +97,9 @@ public enum VerifiedInstallTool {
         let layer: Int
         let file: String
         let experts: [Expert]
+        /// Present when layers differ in stride (Inkling 2); otherwise the
+        /// top-level stride applies.
+        let expertStride: UInt64?
     }
 
     private struct Expert: Decodable {
@@ -151,11 +154,16 @@ public enum VerifiedInstallTool {
         guard layout.layers.count == layout.numLayers else {
             throw RepackError.configurationInvalid(detail: "packed expert layout layer count mismatch")
         }
-        let expectedLayerSize = UInt64(layout.expertsPerLayer) * layout.expertStride
         for layer in layout.layers {
             guard layer.layer >= 0 && layer.layer < layout.numLayers else {
                 throw RepackError.configurationInvalid(detail: "packed expert layer index out of range")
             }
+            let layerStride = layer.expertStride ?? layout.expertStride
+            guard layerStride % pageSize == 0, layerStride <= layout.expertStride else {
+                throw RepackError.configurationInvalid(
+                    detail: "packed_experts/\(layer.file) expertStride \(layerStride) is invalid")
+            }
+            let expectedLayerSize = UInt64(layout.expertsPerLayer) * layerStride
             guard layer.experts.count == layout.expertsPerLayer else {
                 throw RepackError.configurationInvalid(
                     detail: "packed_experts/\(layer.file) expert count mismatch")
@@ -185,7 +193,7 @@ public enum VerifiedInstallTool {
                     throw RepackError.configurationInvalid(
                         detail: "\(relativePath) duplicate expert \(expertID)")
                 }
-                guard expert.size == layout.expertStride else {
+                guard expert.size == layerStride else {
                     throw RepackError.configurationInvalid(
                         detail: "\(relativePath) expert \(expertID) size mismatch")
                 }

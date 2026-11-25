@@ -16,10 +16,13 @@ public struct SupportedModelSource: Sendable, Equatable {
     public let installedBytes: UInt64
     public let reserveBytes: UInt64
 
+    /// `dryRun` downloads only metadata (config, index, shard headers), plans
+    /// the install, checks disk space, and returns without writing a model.
     public func installOptions(outputDirectory: URL,
                                overwrite: Bool,
                                token: String?,
-                               resume: Bool = false)
+                               resume: Bool = false,
+                               dryRun: Bool = false)
         -> RemoteStreamingRepackOptions {
         RemoteStreamingRepackOptions(
             repoID: repoID,
@@ -29,7 +32,8 @@ public struct SupportedModelSource: Sendable, Equatable {
             requireKnownSource: true,
             minFreeReserveBytes: reserveBytes,
             overwrite: overwrite,
-            resume: resume)
+            resume: resume,
+            dryRunSpaceCheck: dryRun)
     }
 
     public static let gemma4 = SupportedModelSource(
@@ -61,10 +65,30 @@ public struct SupportedModelSource: Sendable, Equatable {
         installedBytes: 19_546_491_213,
         reserveBytes: 1_073_741_824)
 
+    /// Text-only: the vision tower (`model.vision_tower.*`) is never fetched.
+    /// Routed experts keep the source's NVFP4 (layers 0-19) and MXFP8
+    /// (layers 20-23) formats; everything else is MLX affine 4-bit or
+    /// unquantized. Sizes come from `TurboFieldfareRepack --model inkling2
+    /// --dry-run` against the pinned revision: 17,003,792,384 payload bytes
+    /// (261 coalesced ranges) plus index, config and tokenizer sidecars;
+    /// 16,704,718,848 bytes of weight files plus a 4.4 MB layout.json and
+    /// the tokenizer, manifest and receipt.
+    public static let inkling2 = SupportedModelSource(
+        name: "inkling2",
+        displayName: "Inkling 2 Mini 4-bit",
+        repoID: "mlx-community/Inkling-2-Mini-4bit",
+        revision: "9c0e2960609ba7cb40daf92c6f7bf8ed56e1dd62",
+        sourceIndexSHA256:
+            "6e2d0fbb83f4ec2488f22f521e57855375ea93b473a704da10871398f952d9f5",
+        modelID: "inkling-2-mini-4bit",
+        approximateDownloadBytes: 17_030_144_820,
+        installedBytes: 16_735_288_369,
+        reserveBytes: 1_073_741_824)
+
     /// Default source when no `--model` selector is given.
     public static let `default` = gemma4
 
-    public static let all: [SupportedModelSource] = [gemma4, qwen36]
+    public static let all: [SupportedModelSource] = [gemma4, qwen36, inkling2]
 
     public static func named(_ name: String) -> SupportedModelSource? {
         all.first { $0.name == name }

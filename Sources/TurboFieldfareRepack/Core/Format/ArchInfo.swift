@@ -6,6 +6,62 @@ import Foundation
 enum RepackModelFamily: String, Sendable, Equatable {
     case gemma4 = "gemma4"
     case qwen36 = "qwen36"
+    case inkling2 = "inkling2"
+}
+
+/// Inkling 2 (`model_type == "inkling2_loop"`) facts that have no slot in the
+/// shared `ArchInfo` fields. Mirrored into `manifest.json -> arch.inkling`
+/// with these exact key names; the runtime decodes them as `InklingConfig`.
+struct InklingArchInfo: Sendable, Equatable {
+    let unpaddedVocabSize: Int
+    /// Global-layer query heads (`num_attention_heads`); the shared
+    /// `numHeads` slot carries the sliding-window head count.
+    let fullNumHeads: Int
+    let dRel: Int
+    let relExtent: Int
+    let logScalingNFloor: Int
+    let logScalingAlpha: Double
+    let rmsNormEps: Double
+    let qkL2ClipThreshold: Double
+    let relL2ClipThreshold: Double
+    let valueNormNoGamma: Bool
+    let sconvKernelSize: Int
+    let attnResBlockSize: Int
+    let attnResNormalizeValues: Bool
+    let mlpGateSoftcap: Double
+    let mlpUpSoftcap: Double
+    let routeScale: Double
+    let routerGateBias: Bool
+    let loopCoreStart: Int
+    let loopCoreEnd: Int
+    let loopNumPasses: Int
+    let loopGateRank: Int
+
+    var manifestDictionary: [String: Any] {
+        [
+            "unpaddedVocabSize": unpaddedVocabSize,
+            "fullNumHeads": fullNumHeads,
+            "dRel": dRel,
+            "relExtent": relExtent,
+            "logScalingNFloor": logScalingNFloor,
+            "logScalingAlpha": logScalingAlpha,
+            "rmsNormEps": rmsNormEps,
+            "qkL2ClipThreshold": qkL2ClipThreshold,
+            "relL2ClipThreshold": relL2ClipThreshold,
+            "valueNormNoGamma": valueNormNoGamma,
+            "sconvKernelSize": sconvKernelSize,
+            "attnResBlockSize": attnResBlockSize,
+            "attnResNormalizeValues": attnResNormalizeValues,
+            "mlpGateSoftcap": mlpGateSoftcap,
+            "mlpUpSoftcap": mlpUpSoftcap,
+            "routeScale": routeScale,
+            "routerGateBias": routerGateBias,
+            "loopCoreStart": loopCoreStart,
+            "loopCoreEnd": loopCoreEnd,
+            "loopNumPasses": loopNumPasses,
+            "loopGateRank": loopGateRank,
+        ]
+    }
 }
 
 /// Architecture facts mirrored into `manifest.json -> arch`. Cross-checked by
@@ -52,6 +108,8 @@ struct ArchInfo: Sendable, Equatable {
     let linearKeyHeadDim: Int
     let linearValueHeadDim: Int
     let linearConvKernelSize: Int
+    /// Present only for the Inkling 2 family.
+    var inkling: InklingArchInfo? = nil
 
     static func load(configPath: String) throws -> ArchInfo {
         let data = try Data(contentsOf: URL(fileURLWithPath: configPath))
@@ -63,6 +121,9 @@ struct ArchInfo: Sendable, Equatable {
         }
         if (root["model_type"] as? String) == "qwen3_5_moe" {
             return try loadQwen36(configPath: configPath, tc: tc)
+        }
+        if (root["model_type"] as? String) == "inkling2_loop" {
+            return try loadInkling2(configPath: configPath, tc: tc)
         }
         return try loadGemma4(configPath: configPath, tc: tc)
     }

@@ -1,9 +1,12 @@
 import Foundation
 import TurboFieldfareRepackCore
 
+private let modelNames = SupportedModelSource.all.map(\.name).joined(separator: "|")
+
 private let usage = """
 Usage:
-  TurboFieldfareRepack [--model <gemma4|qwen36>] --output <model.gturbo> [--overwrite] [--resume]
+  TurboFieldfareRepack [--model <\(modelNames)>] --output <model.gturbo> [--overwrite] [--resume]
+  TurboFieldfareRepack [--model <\(modelNames)>] --output <model.gturbo> --dry-run
   TurboFieldfareRepack --discard-partial --output <model.gturbo>
   TurboFieldfareRepack --verify-install --input-gturbo <model.gturbo>
   TurboFieldfareRepack --help
@@ -12,7 +15,9 @@ The installer streams the selected checkpoint (default: the supported Gemma 4
 checkpoint) from Hugging Face and repackages it without materializing the
 source checkpoint on disk. Set HF_TOKEN only if Hugging Face requests
 authentication. A cancelled or interrupted download can be continued with
---resume or removed with --discard-partial.
+--resume or removed with --discard-partial. --dry-run fetches only the
+checkpoint metadata and reports download size, installed size, expert
+formats, and free space without writing a model.
 """
 
 private struct Arguments {
@@ -22,6 +27,7 @@ private struct Arguments {
     var resume = false
     var discardPartial = false
     var verifyInstall = false
+    var dryRun = false
     var inputGTurbo: String?
 
     static func parse(_ values: [String]) throws -> Arguments {
@@ -43,6 +49,9 @@ private struct Arguments {
                 index += 1
             case "--verify-install":
                 parsed.verifyInstall = true
+                index += 1
+            case "--dry-run":
+                parsed.dryRun = true
                 index += 1
             case "--model":
                 guard index + 1 < values.count else {
@@ -72,6 +81,16 @@ private struct Arguments {
 
         guard !(parsed.resume && parsed.discardPartial) else {
             throw ParseError.invalidMode("--resume and --discard-partial are mutually exclusive")
+        }
+        if parsed.dryRun {
+            guard parsed.output != nil else {
+                throw ParseError.missingRequired("--output")
+            }
+            guard !parsed.resume, !parsed.overwrite, !parsed.discardPartial,
+                  !parsed.verifyInstall, parsed.inputGTurbo == nil else {
+                throw ParseError.invalidMode("--dry-run accepts only --model and --output")
+            }
+            return parsed
         }
         if parsed.discardPartial {
             guard parsed.output != nil else {
@@ -165,9 +184,27 @@ private func run(_ values: [String]) async -> Int32 {
         outputDirectory: URL(fileURLWithPath: output),
         overwrite: arguments.overwrite,
         token: ProcessInfo.processInfo.environment["HF_TOKEN"],
-        resume: arguments.resume)
+        resume: arguments.resume,
+        dryRun: arguments.dryRun)
     do {
         let result = try await RemoteStreamingRepacker(options: options).run()
+        if result.dryRun {
+            let disk = try DiskSpaceChecker.assess(
+                path: output,
+                bytes: result.plannedOutputBytes,
+                reserveBytes: source.reserveBytes)
+            print("Dry run for \(source.displayName)")
+            print("Source revision: \(result.resolvedCommit)")
+            print("Payload download bytes: \(result.remoteBytesToDownload)"
+                  + " (\(result.rangeRequestCount) range requests)")
+            print("Planned output bytes: \(result.plannedOutputBytes)")
+            print("Planned layout.json bytes: \(try result.plannedLayoutBytes())")
+            for line in result.plannedExpertFormats { print("Experts \(line)") }
+            print("Disk: \(disk.availableBytes) bytes available, "
+                  + "\(disk.requiredBytes) required including reserve"
+                  + (disk.availableBytes >= disk.requiredBytes ? "" : " (insufficient)"))
+            return 0
+        }
         print("Installed \(source.displayName)")
         print("Source revision: \(result.resolvedCommit)")
         print("Model: \(result.outputDir)")

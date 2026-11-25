@@ -72,6 +72,9 @@ enum GTurboJSON {
             archDict["linearValueHeadDim"] = arch.linearValueHeadDim
             archDict["linearConvKernelSize"] = arch.linearConvKernelSize
         }
+        if let inkling = arch.inkling {
+            archDict["inkling"] = inkling.manifestDictionary
+        }
         let quantBits = [
             "embedding": bitWidths.embedding,
             "attention": bitWidths.attention,
@@ -87,6 +90,19 @@ enum GTurboJSON {
                 "scaleType": "BF16",
                 "biasType": "BF16",
                 "groupSize": plan.baseGroupSize
+            ]
+        }
+        if arch.family == .inkling2 {
+            // FP32 router, no shared expert, and routed experts whose
+            // per-layer microscaling format lives in layout.json.
+            quantDict["router"] = unquantizedSlot(bits: 32)
+            quantDict["sharedExpert"] = unquantizedSlot(bits: 0)
+            quantDict["routedExpert"] = [
+                "weightBits": bitWidths.routedExpert,
+                "scheme": perLayerScheme,
+                "scaleType": perLayerScheme,
+                "biasType": "none",
+                "groupSize": 0
             ]
         }
 
@@ -118,9 +134,34 @@ enum GTurboJSON {
             options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
     }
 
+    /// `quant.routedExpert.scheme` when each layer's format is recorded in
+    /// `layout.json -> layers[].quant`.
+    static let perLayerScheme = "per-layer"
+
+    private static func unquantizedSlot(bits: Int) -> [String: Any] {
+        ["weightBits": bits, "scheme": "none", "scaleType": "none",
+         "biasType": "none", "groupSize": 0]
+    }
+
+    static func layoutDtypeName(_ dtype: UInt8) -> String {
+        switch dtype {
+        case 0: "U32"
+        case 1: "BF16"
+        case 2: "F16"
+        case 3: "F32"
+        case 4: "U8"
+        default: "UNKNOWN"
+        }
+    }
+
+    /// `expertStride` is the top-level (maximum) stride. When layers differ
+    /// in stride or are not MLX affine, each layer also records its own
+    /// `expertStride` and `quant` (`mode`, `bits`, `groupSize`); uniform
+    /// affine layouts (Gemma, Qwen) stay byte-identical to the original format.
     static func encodeLayout(plan: RepackPlan,
                                     expertStride: UInt64) throws -> Data {
         let arch = plan.arch
+        let perLayerFields = !plan.hasUniformExpertLayers
         var layersArr: [[String: Any]] = []
         layersArr.reserveCapacity(plan.layers.count)
         for lp in plan.layers {
@@ -141,7 +182,7 @@ enum GTurboJSON {
                     var t: [String: Any] = [
                         "offset": slice.offsetInExpertBlob,
                         "size":   slice.sizeInExpertBlob,
-                        "dtype":  slice.dtype == 0 ? "U32" : "BF16",
+                        "dtype":  layoutDtypeName(slice.dtype),
                         "shape":  slice.logicalShape.map { Int($0) }
                     ]
                     if let bits = slice.bitsForWeights { t["bits"] = bits }
@@ -155,11 +196,20 @@ enum GTurboJSON {
                 ]
                 experts.append(expertEntry)
             }
-            layersArr.append([
+            var layerEntry: [String: Any] = [
                 "layer": lp.layerIndex,
                 "file":  layerFile,
                 "experts": experts
-            ])
+            ]
+            if perLayerFields && lp.expertsPerLayer > 0 {
+                layerEntry["expertStride"] = lp.expertStride
+                layerEntry["quant"] = [
+                    "mode": lp.quant.mode,
+                    "bits": lp.quant.bits,
+                    "groupSize": lp.quant.groupSize
+                ]
+            }
+            layersArr.append(layerEntry)
         }
         let obj: [String: Any] = [
             "expertStride": expertStride,
