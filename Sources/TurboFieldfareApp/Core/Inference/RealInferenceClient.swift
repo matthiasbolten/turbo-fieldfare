@@ -154,7 +154,7 @@ actor RealInferenceSession {
     private var ctx: MetalContext?
     private var tokenizer: GFTokenizer?
     private var tokenizerDirectoryCache = TokenizerDirectoryCache()
-    private var runner: RealForwardRunner?
+    private var runner: (any ForwardRunner)?
     private var scratch: RawCompletionScratch?
 
     func ensureLoaded(key: SessionLoadKey,
@@ -203,7 +203,7 @@ actor RealInferenceSession {
             try Task.checkCancellation()
 
             onState(.loading(.preparingRunner))
-            let loadedRunner = try RealForwardRunner(
+            let loadedRunner = try makeForwardRunner(
                 model: loadedModel,
                 context: context,
                 maxContext: key.maxContext,
@@ -500,15 +500,16 @@ private struct RunnerCounterSnapshot {
     let rdadviseFailures: UInt64
     let rdadviseSkipped: UInt64
 
-    init(_ runner: RealForwardRunner) {
-        cb1 = runner.totalCb1Nanos
-        io = runner.totalIoNanos
-        cb2 = runner.totalCb2Nanos
-        head = runner.totalHeadNanos &+ runner.totalHeadFusedNanos
-        rdadvise = runner.totalRDAdviseNanos
-        rdadviseCalls = runner.totalRDAdviseCalls
-        rdadviseBytes = runner.totalRDAdviseBytes
-        rdadviseFailures = runner.totalRDAdviseFailures
-        rdadviseSkipped = runner.totalRDAdviseSkipped
+    init(_ runner: any ForwardRunner) {
+        let counters = runner.counters
+        cb1 = counters.cb1Nanos
+        io = counters.ioNanos
+        cb2 = counters.cb2Nanos
+        head = counters.headNanos
+        rdadvise = counters.rdadviseNanos
+        rdadviseCalls = counters.rdadviseCalls
+        rdadviseBytes = counters.rdadviseBytes
+        rdadviseFailures = counters.rdadviseFailures
+        rdadviseSkipped = counters.rdadviseSkipped
     }
 }

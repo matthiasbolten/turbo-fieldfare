@@ -783,3 +783,23 @@ kernel void inkling_f32_to_half(
     uint i [[thread_position_in_grid]]) {
     if (i < count) out[i] = half(x[i]);
 }
+
+// Embedding norm: FP16 lookup row to FP32 hidden state, RMS-normalized with
+// the BF16 `embed_norm` weight. One threadgroup.
+kernel void inkling_rms_norm_half_to_f32(
+    device const half* x [[buffer(0)]],
+    device const bfloat* gamma [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant uint& D [[buffer(3)]],
+    constant float& eps [[buffer(4)]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tgs [[threads_per_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint sgs [[simdgroups_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float scratch[32];
+    float ss = 0.0f;
+    for (uint i = tid; i < D; i += tgs) ss += float(x[i]) * float(x[i]);
+    const float inv = rsqrt(inkling_tg_sum(ss, scratch, sg, sgs, lane) / float(D) + eps);
+    for (uint i = tid; i < D; i += tgs) out[i] = float(x[i]) * inv * float(gamma[i]);
+}

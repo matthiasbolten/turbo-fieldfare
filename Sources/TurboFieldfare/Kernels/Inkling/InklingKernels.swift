@@ -66,6 +66,7 @@ final class InklingKernels {
     private let maskPadded: MTLComputePipelineState
     private let addF32: MTLComputePipelineState
     private let toHalf: MTLComputePipelineState
+    private let embedNorm: MTLComputePipelineState
 
     init(context: MetalContext) throws {
         gateUpNVFP4 = try context.pipeline("inkling_expert_gate_up_nvfp4")
@@ -89,6 +90,7 @@ final class InklingKernels {
         maskPadded = try context.pipeline("inkling_mask_padded_logits")
         addF32 = try context.pipeline("inkling_add_f32")
         toHalf = try context.pipeline("inkling_f32_to_half")
+        embedNorm = try context.pipeline("inkling_rms_norm_half_to_f32")
     }
 
     // MARK: - Routed experts
@@ -217,12 +219,13 @@ final class InklingKernels {
     /// `rows` rows of `d` FP32 values to FP16, RMS-normalized, times the BF16
     /// `gamma` when given.
     func encodeRMSNormToHalf(commandBuffer: MTLCommandBuffer,
-                             x: MTLBuffer, gamma: (buffer: MTLBuffer, offset: Int)?,
+                             x: MTLBuffer, xOffset: Int = 0,
+                             gamma: (buffer: MTLBuffer, offset: Int)?,
                              out: MTLBuffer, d: Int, rows: Int = 1, eps: Float) {
         guard let encoder = commandBuffer.makeComputeCommandEncoder() else { return }
         var dim = UInt32(d), epsilon = eps, hasGamma: UInt32 = gamma == nil ? 0 : 1
         encoder.setComputePipelineState(rmsNormToHalf)
-        encoder.setBuffer(x, offset: 0, index: 0)
+        encoder.setBuffer(x, offset: xOffset, index: 0)
         encoder.setBuffer(gamma?.buffer ?? x, offset: gamma?.offset ?? 0, index: 1)
         encoder.setBuffer(out, offset: 0, index: 2)
         encoder.setBytes(&dim, length: 4, index: 3)
@@ -234,13 +237,14 @@ final class InklingKernels {
     }
 
     /// Unweighted RMS norm, FP32 to FP32 (block states, message bank).
-    func encodeRMSNorm(commandBuffer: MTLCommandBuffer, x: MTLBuffer, out: MTLBuffer,
+    func encodeRMSNorm(commandBuffer: MTLCommandBuffer, x: MTLBuffer, xOffset: Int = 0,
+                       out: MTLBuffer, outOffset: Int = 0,
                        d: Int, rows: Int = 1, eps: Float) {
         guard let encoder = commandBuffer.makeComputeCommandEncoder() else { return }
         var dim = UInt32(d), epsilon = eps
         encoder.setComputePipelineState(rmsNorm)
-        encoder.setBuffer(x, offset: 0, index: 0)
-        encoder.setBuffer(out, offset: 0, index: 1)
+        encoder.setBuffer(x, offset: xOffset, index: 0)
+        encoder.setBuffer(out, offset: outOffset, index: 1)
         encoder.setBytes(&dim, length: 4, index: 2)
         encoder.setBytes(&epsilon, length: 4, index: 3)
         encoder.dispatchThreadgroups(MTLSize(width: rows, height: 1, depth: 1),
@@ -350,7 +354,7 @@ final class InklingKernels {
     func encodeDepthAttention(commandBuffer: MTLCommandBuffer,
                               sources: MTLBuffer, sourcesOffset: Int = 0, count: Int,
                               queries: MTLBuffer, queriesOffset: Int, queryCount: Int,
-                              out: MTLBuffer, d: Int) {
+                              out: MTLBuffer, outOffset: Int = 0, d: Int) {
         precondition(count >= 1 && count <= Self.maxDepthSources)
         precondition(queryCount >= 1 && queryCount <= Self.maxDepthQueries)
         guard let encoder = commandBuffer.makeComputeCommandEncoder() else { return }
@@ -358,7 +362,7 @@ final class InklingKernels {
         encoder.setComputePipelineState(depthAttention)
         encoder.setBuffer(sources, offset: sourcesOffset, index: 0)
         encoder.setBuffer(queries, offset: queriesOffset, index: 1)
-        encoder.setBuffer(out, offset: 0, index: 2)
+        encoder.setBuffer(out, offset: outOffset, index: 2)
         encoder.setBytes(&n, length: 4, index: 3)
         encoder.setBytes(&q, length: 4, index: 4)
         encoder.setBytes(&dim, length: 4, index: 5)
@@ -370,16 +374,16 @@ final class InklingKernels {
     /// `out = (1 - tanh(Wf s)) * h + tanh(Wm s) * m` with
     /// `s = down([rms(h); rms(m)])`. `states` is FP32 scratch of `rank`.
     func encodeMessageGate(commandBuffer: MTLCommandBuffer,
-                           h: MTLBuffer, m: MTLBuffer, mOffset: Int = 0,
+                           h: MTLBuffer, hOffset: Int = 0, m: MTLBuffer, mOffset: Int = 0,
                            down: (buffer: MTLBuffer, offset: Int),
                            forget: (buffer: MTLBuffer, offset: Int),
                            message: (buffer: MTLBuffer, offset: Int),
-                           states: MTLBuffer, out: MTLBuffer,
+                           states: MTLBuffer, out: MTLBuffer, outOffset: Int = 0,
                            d: Int, rank: Int, eps: Float) {
         guard let encoder = commandBuffer.makeComputeCommandEncoder() else { return }
         var dim = UInt32(d), r = UInt32(rank), e = eps
         encoder.setComputePipelineState(messageDown)
-        encoder.setBuffer(h, offset: 0, index: 0)
+        encoder.setBuffer(h, offset: hOffset, index: 0)
         encoder.setBuffer(m, offset: mOffset, index: 1)
         encoder.setBuffer(down.buffer, offset: down.offset, index: 2)
         encoder.setBuffer(states, offset: 0, index: 3)
@@ -389,12 +393,12 @@ final class InklingKernels {
         encoder.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 1024, height: 1, depth: 1))
         encoder.setComputePipelineState(messageApply)
-        encoder.setBuffer(h, offset: 0, index: 0)
+        encoder.setBuffer(h, offset: hOffset, index: 0)
         encoder.setBuffer(m, offset: mOffset, index: 1)
         encoder.setBuffer(states, offset: 0, index: 2)
         encoder.setBuffer(forget.buffer, offset: forget.offset, index: 3)
         encoder.setBuffer(message.buffer, offset: message.offset, index: 4)
-        encoder.setBuffer(out, offset: 0, index: 5)
+        encoder.setBuffer(out, offset: outOffset, index: 5)
         encoder.setBytes(&dim, length: 4, index: 6)
         encoder.setBytes(&r, length: 4, index: 7)
         dispatch1D(encoder, messageApply, d)
@@ -479,6 +483,23 @@ final class InklingKernels {
         encoder.setBuffer(out, offset: 0, index: 2)
         encoder.setBytes(&n, length: 4, index: 3)
         dispatch1D(encoder, addF32, count)
+        encoder.endEncoding()
+    }
+
+    /// FP16 row to FP32, RMS-normalized with a BF16 weight (`embed_norm`).
+    func encodeRMSNormHalfToFloat(commandBuffer: MTLCommandBuffer, x: MTLBuffer,
+                                  gamma: (buffer: MTLBuffer, offset: Int),
+                                  out: MTLBuffer, d: Int, eps: Float) {
+        guard let encoder = commandBuffer.makeComputeCommandEncoder() else { return }
+        var dim = UInt32(d), epsilon = eps
+        encoder.setComputePipelineState(embedNorm)
+        encoder.setBuffer(x, offset: 0, index: 0)
+        encoder.setBuffer(gamma.buffer, offset: gamma.offset, index: 1)
+        encoder.setBuffer(out, offset: 0, index: 2)
+        encoder.setBytes(&dim, length: 4, index: 3)
+        encoder.setBytes(&epsilon, length: 4, index: 4)
+        encoder.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
         encoder.endEncoding()
     }
 
