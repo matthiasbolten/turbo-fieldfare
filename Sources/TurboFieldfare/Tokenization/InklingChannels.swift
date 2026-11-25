@@ -1,5 +1,28 @@
 import Foundation
 
+/// Streaming answer text of an assistant turn: the detokenizer, fed only
+/// with the tokens a reader should see. For Inkling that excludes thinking,
+/// section headers and tool-call JSON; other dialects pass every token.
+struct AssistantTextStream {
+    private var detok: GFDetokenizer
+    private var channels: InklingChannelTracker?
+
+    init(tokenizer: GFTokenizer) {
+        self.detok = GFDetokenizer(tokenizer: tokenizer)
+        self.channels = tokenizer.makeChannelTracker()
+    }
+
+    /// Visible text delta for `tokenID` (empty for hidden tokens).
+    mutating func push(_ tokenID: Int32) -> String {
+        let visible = channels?.classify(tokenID).isVisibleText ?? true
+        return visible ? detok.push(tokenID) : ""
+    }
+
+    mutating func flush() -> String {
+        detok.flush()
+    }
+}
+
 /// Follows the section structure of an Inkling 2 assistant turn token by
 /// token, e.g.
 ///

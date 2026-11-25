@@ -156,7 +156,33 @@ Payload in 261 Range-Requests, 16,70 GB Gewichtsdateien, `layout.json`
 - Tests: Planner/Installer gegen einen synthetischen Inkling-Snapshot (analog
   zu `QwenRepackPlannerTests`, `RemoteQwenInstallTests`).
 
-### Phase 2 – Tokenizer und Chat-Dialekt
+### Phase 2 – Tokenizer und Chat-Dialekt – erledigt
+
+Umgesetzt auf `inkling2-support`. Ergebnisse und Abweichungen:
+
+- Das Template hat **keinen Generation-Prompt**: Der Prompt endet nach dem
+  `<|end_message|>` der letzten Nachricht, und das Modell öffnet seinen Turn
+  selbst mit `<|message_model|>`. Ein „Denken aus“ per Prompt (wie bei Qwen)
+  gibt es nicht. Deshalb verfolgt `InklingChannelTracker` die Abschnitte der
+  Ausgabe, und die Generierungsschleife gibt nur Antworttext weiter
+  (Reasoning, Header und Tool-JSON bleiben unsichtbar).
+- Text- und Tool-Chat rendert `InklingChatTemplate` in Swift statt über das
+  Jinja von swift-transformers, weil das Template `{% generation %}`,
+  Block-`set` und Python-`tojson`-Optionen nutzt. JSON wie Pythons
+  `json.dumps(ensure_ascii=False)`, kompakt, Schlüssel sortiert (auch in
+  verschachtelten Argumenten, die das Template unsortiert lässt).
+- Stop-Tokens: `<|content_model_end_sampling|>`, `<|endoftext|>` sowie jeder
+  vom Modell geöffnete User-, System- oder Tool-Turn. Kein BOS.
+- Die Denktiefe gibt es als API (`ReasoningEffort`, Standard 0.9). Die
+  Optionen in App, CLI und Server folgen in Phase 5, ebenso die Ausgabe des
+  Reasoning-Texts (`reasoning_content`).
+- Echter Tokenizer: swift-transformers unterstützt `ignore_merges` nicht.
+  Der Opt-in-Test `InklingRealTokenizerTests`
+  (`TURBO_FIELDFARE_INKLING_TOKENIZER_DIR`) fand auf einem gemischten Korpus
+  plus README und Design-Doku keinen Pre-Token, der dadurch anders
+  segmentiert wird; Roundtrip und Spezial-Tokens stimmen. Ein Vergleich
+  gegen die Python-Referenz (`tokenizers`) steht noch aus, weil sie lokal
+  nicht installiert ist.
 
 - `ChatDialect.inkling`: Rollen-Tokens, `<|content_text|>`, `<|end_message|>`,
   EOS `<|content_model_end_sampling|>` (200006); System-Eintrag

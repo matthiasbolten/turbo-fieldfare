@@ -117,10 +117,9 @@ public func runRawCompletion(producer: any LogitProducer,
     }
     let computedPrefillTokens = promptIds.count - cachedPromptTokens
 
-    var detok = GFDetokenizer(tokenizer: tokenizer)
     // Inkling turns interleave thinking, answer text and tool-call JSON;
     // only answer text reaches the detokenizer and the stop-string matcher.
-    var channels = tokenizer.makeChannelTracker()
+    var detok = AssistantTextStream(tokenizer: tokenizer)
     var history = Array(promptIds.prefix(cachedPromptTokens))
     history.reserveCapacity(promptIds.count + config.maxNewTokens)
 
@@ -217,8 +216,7 @@ public func runRawCompletion(producer: any LogitProducer,
             break
         }
 
-        let showsText = channels?.classify(tokenID).isVisibleText ?? true
-        let delta = showsText ? detok.push(tokenID) : ""
+        let delta = detok.push(tokenID)
         let visible = stopMatcher.push(delta)
         onProgress(.token(index: generated - 1, id: tokenID, delta: visible))
 
