@@ -1,0 +1,211 @@
+# Plan: Unterstützung für Inkling 2 Mini
+
+Stand: 2026-11-25 · Basis: Branch `qwen36-support` des Forks
+`NeelM0906/turbo-fieldfare` (Upstream `drumih/turbo-fieldfare`).
+
+## 1. Entscheidungen
+
+| Thema | Entscheidung |
+| --- | --- |
+| Quelle | `mlx-community/Inkling-2-Mini-4bit`, gepinnte Revision `9c0e2960609ba7cb40daf92c6f7bf8ed56e1dd62` |
+| Umfang | Nur Text. Vision-Tower (bf16, ~0,6 GB) und MTP/DSpark-Draft werden weder geladen noch heruntergeladen |
+| CLI/Server | Bleiben unverändert: `--model <Verzeichnis>`, die Familie wird aus `manifest.json -> arch.family` erkannt (neuer Wert `inkling2`) |
+| Mac-App | Modell-Picker in der Toolbar (Phase 0, vor der Inkling-Arbeit) |
+| Git | Nur lokal. Branch `model-selection` für Phase 0, danach `inkling2-support`; kein Push |
+
+## 2. Machbarkeit
+
+**Ergebnis: machbar, aber deutlich aufwendiger als die Qwen-3.6-Portierung.**
+Das Streaming-Prinzip von TurboFieldfare (residenter Kern, Experten von der
+SSD) passt: Inkling ist ein MoE mit 128 Experten (top-8, kein Shared Expert),
+der residente Textkern ist ~1,0 GB groß.
+
+Referenzen:
+
+- HF Transformers: `src/transformers/models/inkling2_loop/` (modeling + modular)
+- mlx-lm PR #2086 (`mlx_lm/models/inkling2/{layers,model,kernels,checkpoint}.py`),
+  mit dem der MLX-Checkpoint erzeugt wurde. Diese Referenz ist maßgeblich für
+  Tensor-Namen und Numerik.
+
+### 2.1 Checkpoint (mlx-community 4-bit, nur Text)
+
+| Teil | Format | Größe |
+| --- | --- | --- |
+| Embedding, LM-Head (untied), alle Attention-Projektionen | MLX affine 4-bit, gs 64 | in ~1,0 GB resident |
+| Router (`mlp.gate.weight` 128×2304, `e_score_correction_bias`) | F32 | |
+| Message-Gates, Depth-Attention-Queries | BF16/F32, unquantisiert | |
+| Experten Layer 0–19 | **NVFP4**: E2M1-Gewichte, E4M3-Skalen je 16, F32 `global_scale` je Experte | 4,48 MB/Experte |
+| Experten Layer 20–23 | **MXFP8**: E4M3-Gewichte, E8M0-Skalen je 32 | 8,21 MB/Experte |
+| Experten gesamt | | 15,67 GB |
+| Download (ohne Vision) | | ~16,7 GB |
+
+`gate_up_proj` hat **verschränkte Zeilen** (gerade = gate, ungerade = up).
+
+### 2.2 Architektur und Abgleich mit dem Bestand
+
+| Merkmal | Inkling 2 Mini | Im Runtime vorhanden? |
+| --- | --- | --- |
+| 24 Layer, hidden 2304, 24 Q-/8 KV-Heads, head_dim 128 | | ja (Parameter) |
+| Lokal (20 Layer, SWA 1024) / global (5, 11, 17, 23) | | SWA/Full ja |
+| **Loop**: Layer 6–17 laufen 3× (48 Layer-Durchläufe), je Durchlauf eigener KV-/Conv-State | | **nein** |
+| **Message-Gates** (q/k/v/mlp, Rang 64) + `message_input` (Depth-Attention über die Bank des vorigen Durchlaufs) | | **nein** |
+| **Block-Attention-Residuals**: alle 6 Layer ein Block-State; Eingaben von Attention und MLP sowie die finale Eingabe per Softmax-Depth-Attention mit gelernten Queries | | **nein** |
+| Kein RoPE; **relative Positions-Bias** (`r_proj` → d_rel 16 → `rel_logits_proj` 16×1024) | | **nein** |
+| L2-Clip auf q (skaliert), k, rel; V-RMSNorm ohne Gamma | | **nein** |
+| Attention-Sinks (`sink_proj`, je Head ein Logit) | | **nein** (Gemma/Qwen ohne Sinks) |
+| Sigmoid-Ausgangsgate (`gate_proj`) | | ähnlich (Qwen `attnOutputGate`) |
+| Log-Scaling τ (global): `1 + 0.1·log(max((pos+1)/8192, 1))` | | **nein** |
+| Short-Conv k=4 auf K/V (lokal statisch, global mit dynamischen Gewichten) und nach Attention/MLP | | teilweise (Qwen-GDN-Conv1d) |
+| Router: Sigmoid + Korrektur-Bias, top-8, renormiert × 8.0 | | **nein** (Varianten vorhanden) |
+| SwiGLU mit Softcap (gate 4.0, up 25.0) | | **nein** |
+| Final-Logit-Softcap 30, `unpadded_vocab_size` 200058 von 201024 | | Softcap ja; Vocab-Maske nein |
+| Experten-Quantisierung NVFP4/MXFP8 | | **nein** (nur affine int4/int8) |
+| Expertengröße je Layer verschieden | | **nein** (`layout.json` hat ein globales `expertStride`) |
+| Tokenizer: o200k-artiges BPE, eigene Rollen-Tokens (`<\|message_user\|>`, `<\|content_thinking\|>` …), Steuerung der Denktiefe | | **nein** (Dialekte `gemma`, `chatml`) |
+
+### 2.3 Speicher und Leistung (Schätzung)
+
+- Resident: ~1,0 GB Gewichte. KV: 40 SWA-Durchläufe × 1024 × 4 KB ≈ 160 MB
+  fest, dazu 8 globale Durchläufe × 4 KB/Token (bei 4K Kontext ≈ 128 MB).
+  Ein 8-GB-Mac reicht also vom Speicher her.
+- Experten-I/O im schlechtesten Fall: 44 Durchläufe × 8 × 4,48 MB + 4 × 8 ×
+  8,21 MB ≈ **1,84 GB pro Token** (Qwen 3.6: ~0,57 GB). Da die drei Durchläufe
+  dieselben Layer-Gewichte nutzen, sind Cache-Treffer innerhalb eines Tokens
+  wahrscheinlich, das muss aber gemessen werden. Die Dekodierung wird spürbar
+  langsamer sein als bei Qwen und Gemma.
+- Der GPU-Rechenaufwand pro Token steigt um den Faktor ~2 (48 statt 24
+  Layer-Durchläufe).
+
+### 2.4 Risiken
+
+1. **Numerik der neuen Bausteine** (Depth-Attention, relative Bias, Sinks,
+   L2-Clip, Conv-States über Loop-Durchläufe): Ohne Golden-Referenz ist das
+   fehleranfällig. Gegenmaßnahme: Referenz-Logits und -Zwischenzustände mit
+   mlx-lm PR #2086 auf einem Synthetic-Toy-Modell und auf einem kurzen
+   Prompt des echten Modells erzeugen.
+2. **FP4/FP8-Dequant-Kernels**: neue Metal-Pfade für Decode-GEMV und
+   Prefill-Grouped-GEMM. Korrektheit gegen eine CPU-Referenz prüfen.
+3. **Performance**: I/O-Volumen ~3× Qwen. Der Expert-Cache muss pro
+   physischem Layer arbeiten (nicht pro Durchlauf), sonst gibt es keine
+   Treffer zwischen den Durchläufen.
+4. **`RealForwardRunner` ist monolithisch** (~2350 Zeilen mit Familienzweigen).
+   Inkling weicht im Layer-Graph so stark ab, dass ein eigener Runner sinnvoller
+   ist als weitere Verzweigungen.
+5. Tokenizer: Kompatibilität des o200k-Pretokenizers mit `swift-transformers`
+   ist zu prüfen.
+
+## 3. Phasen
+
+### Phase 0 – Modellwahl in der Mac-App (vor Inkling)
+
+Ziel: In der GUI lässt sich das Modell wählen; jedes Modell hat einen eigenen
+Installationsstatus.
+
+- Registry: `AppModelInstallDescriptor` erhält eine stabile `id`
+  (`gemma4`, `qwen36`), eine Liste `all` und `descriptor(id:)`.
+  `installDirectoryName` wird aus der `id` abgeleitet.
+- `AppModel`: Die Auswahl wird zum veränderbaren Zustand
+  (`selectedModelID`). Beim Wechsel wird das geladene Modell entladen (der
+  Decode-Service wird beendet), Installer und Modellverzeichnis werden neu
+  gesetzt und der Installationsstatus neu geprüft. Während einer Generierung
+  oder eines Downloads ist der Wechsel gesperrt.
+- Persistenz: in den App-Einstellungen; `TURBO_FIELDFARE_MODEL` und
+  `defaults … model` werden weiter als Startwert gelesen.
+- UI: Picker in der Toolbar neben dem Status-Badge, mit Name und Status je
+  Modell (installiert / nicht installiert).
+- Tests: Auswahl, Persistenz, Sperre während der Generierung, Pfadauflösung
+  je Modell.
+- CLI/Server bleiben unverändert (Familienerkennung über das Manifest).
+
+### Phase 1 – Format und Installer (`inkling2`)
+
+- `ModelFamily.inkling2` (Runtime) und `RepackModelFamily.inkling2`.
+- `ArchConfig.inkling2Mini` plus inkling-spezifische Erweiterung
+  (`LoopConfig`, `localLayerIDs`, `dRel`, `relExtent`, Clip-Schwellen,
+  Log-Scaling, Softcaps, `routeScale`, `unpaddedVocab`, `attnResBlockSize`).
+  Werte gehen in `manifest.json -> arch`, `ManifestReader` validiert sie.
+- `SupportedModelSource.inkling2` (Repo, Revision, SHA-256 des Index, Größen),
+  `--model inkling2` im Repack-CLI.
+- `RepackPlanner`: Tensor-Klassifikation für `model.language_model.*` und
+  `lm_head.*`, Vision-Tensoren werden ausgeschlossen. Routed Experts aus
+  gestapelten `[128, …]`-Tensoren (Gewichte, Skalen, `global_scale`) pro
+  Experte zerlegen.
+- **Layout v2**: `expertStride` je Layer (optional, abwärtskompatibel) und ein
+  Quantisierungsmodus je Sub-Tensor (`affine4`, `nvfp4`, `mxfp8`) in
+  `layout.json`. Reader und Streamer werden entsprechend angepasst.
+- Tests: Planner/Installer gegen einen synthetischen Inkling-Snapshot (analog
+  zu `QwenRepackPlannerTests`, `RemoteQwenInstallTests`).
+
+### Phase 2 – Tokenizer und Chat-Dialekt
+
+- `ChatDialect.inkling`: Rollen-Tokens, `<|content_text|>`, `<|end_message|>`,
+  EOS `<|content_model_end_sampling|>` (200006); System-Eintrag
+  „Thinking effort level“ (Standard 0.9; als Option für App, CLI und Server).
+- Decoder: Trennung von `<|content_thinking|>`-Abschnitten (Reasoning) und
+  Antworttext; Tool-Calls über `<|content_invoke_tool_json|>` (JSON
+  `{name, args}`) als `InklingToolCallParser`.
+- Tool-Deklaration als System-Nachricht `tool_declare<|content_xml|>` mit
+  sortiertem JSON.
+- Tests: Template-Golden-Strings aus `chat_template.jinja`, Decoder- und
+  Parser-Tests (analog zu den ChatML-Tests).
+
+### Phase 3 – Kernels
+
+Neue Metal-Kernels mit CPU-Referenztests:
+
+1. Dequant-GEMV **NVFP4** (E2M1, E4M3-Skala/16, `global_scale`) und **MXFP8**
+   (E4M3, E8M0-Skala/32), jeweils für gate_up (verschränkt) und down, decode
+   und prefill (grouped).
+2. Softcapped SwiGLU auf verschränkten gate/up-Zeilen.
+3. Sigmoid-Router mit Korrektur-Bias, top-8, Renormierung × `routeScale`.
+4. **Relative Attention** (decode und prefill): QK + Bias aus
+   `rel @ rel_logits_proj` nach Distanz, Sliding Window, Sink-Logit pro Head,
+   Ausgabe × sigmoid(gate).
+5. L2-Clip (skaliert und unskaliert), V-RMSNorm ohne Gamma, τ-Skalierung.
+6. Short-Conv k=4: statisch (depthwise, Residual, /√5) und dynamisch (Gewichte
+   aus `weight_proj` pro KV-Head, /√9) mit Rolling-State.
+7. **Depth-Attention** (Block-Residual, Message-Input): Softmax über
+   Block-States mit 1 bzw. 3 bzw. 4 Queries.
+8. **Message-Gate**: RMSNorm(h) ‖ RMSNorm(m) → down (64) → tanh-Gates →
+   `(1−f)·h + g·m`.
+
+### Phase 4 – `InklingForwardRunner`
+
+- Eigener Runner, der `LogitProducer`/`ContinuableLogitProducer`/
+  `ChunkedPrefillRunner` erfüllt und Streaming, Expert-Cache und
+  Metal-Kontext mit dem Bestand teilt.
+- Zustand pro Layer-Durchlauf (48): KV-Cache (Ringpuffer für SWA, linear für
+  global), 4 Conv-States; Block-States pro Token (bis zu 4 Blöcke + Bank).
+- Ablauf: Prelude 0–5 → 3 Durchläufe über 6–17 (ab Durchlauf 2 mit
+  Message-Bank und Rücksetzen auf die Prelude-Ausgabe) → Coda 18–23 →
+  `final_input` → Norm → LM-Head → Softcap → Vocab-Maske.
+- Expert-Cache und Slot-Verwaltung auf den physischen Layer gemappt, damit
+  die Durchläufe sich Treffer teilen; Prefetch der Experten des nächsten
+  Durchlaufs.
+- Erst Decode (Token für Token, korrekt), dann chunked Prefill.
+- Tests: Toy-Modell mit Golden-Werten aus mlx-lm (kleine Dimensionen,
+  zufällige Gewichte), Vergleich Decode vs. Prefill, Continuation.
+
+### Phase 5 – Produktintegration
+
+- App: Descriptor `inkling2` (Name „Inkling 2 Mini 4-bit“), Picker-Eintrag,
+  Regler für die Denktiefe, Darstellung des Reasoning-Abschnitts.
+- Server: Standard-Modell-ID `inkling-2-mini`, Dialekt, `reasoning_effort` aus
+  dem Request, `reasoning_content` in der Antwort.
+- CLI: Dialekt-Erkennung über das Manifest, optional `--reasoning-effort`.
+- Doku: README, `SYSTEM_DESIGN.md`, `RUNTIME_CONTROLS.md`, Benchmarks.
+
+### Phase 6 – Validierung und Performance
+
+- Installation des echten Modells (~16,7 GB Download) nach Rückfrage.
+- Logit-Vergleich mit mlx-lm (PR #2086) bei festen Prompts, greedy;
+  Top-1-Übereinstimmung und KL-Abweichung.
+- Benchmarks nach `docs/COMMUNITY_BENCHMARKS.md`; Tuning von Slot-Anzahl und
+  Prefetch.
+
+## 4. Reihenfolge und Commits
+
+Jede Phase auf `inkling2-support` mit kleinen, in sich testbaren Commits
+(Format → Installer → Tokenizer → je Kernel → Runner → Produkt → Doku).
+Phase 0 läuft vorab auf `model-selection` und wird anschließend die Basis für
+`inkling2-support`.
