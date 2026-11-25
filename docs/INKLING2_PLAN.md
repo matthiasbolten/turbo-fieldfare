@@ -96,7 +96,10 @@ Referenzen:
 
 ## 3. Phasen
 
-### Phase 0 – Modellwahl in der Mac-App (vor Inkling)
+### Phase 0 – Modellwahl in der Mac-App (vor Inkling) – erledigt
+
+Umgesetzt auf `model-selection` (siehe Commits `feat(app): select the model
+from a toolbar picker` und die zugehörigen Tests).
 
 Ziel: In der GUI lässt sich das Modell wählen; jedes Modell hat einen eigenen
 Installationsstatus.

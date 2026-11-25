@@ -351,9 +351,15 @@ swift run -c release TurboFieldfareCLI \
   --messages-file messages.json
 ```
 
-The Mac app selects Qwen with `TURBO_FIELDFARE_MODEL=qwen36` in the
-environment; the server auto-detects the installed model and serves it as
-`qwen3.6-35b-a3b` with the ChatML template and Qwen tool-call format.
+In the Mac app, pick the model from the model menu at the top left of the
+window (also **Model > Select Model**). Each model keeps its own installation
+(`scratch/gemma4.gturbo`, `scratch/qwen36.gturbo`); switching unloads the
+current model and is unavailable while a generation, load, or download is
+running. The choice is remembered across launches;
+`TURBO_FIELDFARE_MODEL=qwen36` in the environment overrides it at launch. The
+CLI and server take the model directory with `--model` and detect the model
+from its manifest; the server serves Qwen as `qwen3.6-35b-a3b` with the ChatML
+template and Qwen tool-call format.
 
 Measured on an M5 following the
 [community benchmark protocol](docs/COMMUNITY_BENCHMARKS.md) — the three frozen
