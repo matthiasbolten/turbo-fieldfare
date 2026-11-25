@@ -427,7 +427,7 @@ enum SyntheticSnapshot {
 
     // MARK: - Tensor builders
 
-    private static func appendQuantizedWeight(name: String,
+    static func appendQuantizedWeight(name: String,
                                               outerShape: [Int],
                                               innerLogical: Int,
                                               bits: Int,
@@ -455,7 +455,7 @@ enum SyntheticSnapshot {
         tensors.append((name + ".biases", "BF16", companionShape, bb))
     }
 
-    private static func appendUnquantizedBF16(name: String, shape: [Int],
+    static func appendUnquantizedBF16(name: String, shape: [Int],
                                               into tensors: inout [(String, String, [Int], [UInt8])],
                                               rng: inout SplitMix64) {
         let elements = shape.reduce(1, *)
@@ -466,7 +466,7 @@ enum SyntheticSnapshot {
 
     // MARK: - Safetensors writer
 
-    private static func writeShard(path: String,
+    static func writeShard(path: String,
                                    tensors: [(String, String, [Int], [UInt8])]) throws {
         var off: UInt64 = 0
         var headerEntries: [(String, [String: Any])] = []

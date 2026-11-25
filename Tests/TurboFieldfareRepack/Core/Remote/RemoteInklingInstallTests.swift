@@ -1,0 +1,104 @@
+import Foundation
+import Testing
+
+@testable import TurboFieldfareRepackCore
+
+extension RemotePayloadCopyTests {
+  @Test func inklingRemoteInstallWritesPerLayerExpertLayout() async throws {
+    let snapshotDir = tmpDirForRemote("inkling-snap")
+    let output = tmpPathForRemote("inkling-remote")
+    defer { cleanUpRemote([snapshotDir, output]) }
+    let snapshot = try SyntheticSnapshot.buildInkling(at: snapshotDir, seed: 0x5EED_1A4C)
+
+    resetFakeHF()
+    FakeHFURLProtocol.files = try remoteFiles(
+      snapshotDir: snapshotDir,
+      snap: snapshot,
+      includeRequiredTokenizer: true,
+      includeOptionalTokenizer: true)
+
+    let result = try await RemoteStreamingRepacker(
+      options: remoteOptions(outputDir: output, session: fakeHFSession())
+    ).run()
+    #expect(result.downloadedThisRunBytes == result.remoteBytesToDownload)
+    #expect(result.plannedExpertFormats.count == 2)
+
+    // Manifest: family, extension block, and Inkling quant schemes.
+    let manifest = try jsonObject(output, "manifest.json")
+    let arch = manifest["arch"] as! [String: Any]
+    #expect(arch["family"] as? String == "inkling2")
+    #expect((arch["inkling"] as? [String: Any])?["unpaddedVocabSize"] as? Int == 250)
+    #expect(arch["fullAttentionLayerMask"] as? [Int] == [0, 0, 1, 0])
+    let quant = manifest["quant"] as! [String: [String: Any]]
+    #expect(quant["routedExpert"]?["scheme"] as? String == "per-layer")
+
+    // Layout: per-layer strides; layer files sized by their own stride.
+    let layout = try jsonObject(output, "packed_experts/layout.json")
+    let topStride = (layout["expertStride"] as! NSNumber).uint64Value
+    #expect((manifest["expertStride"] as! NSNumber).uint64Value == topStride)
+    let layers = layout["layers"] as! [[String: Any]]
+    #expect(layers.map { ($0["quant"] as! [String: Any])["mode"] as! String }
+            == ["nvfp4", "nvfp4", "nvfp4", "mxfp8"])
+    for layer in layers {
+      let stride = (layer["expertStride"] as! NSNumber).uint64Value
+      #expect(stride <= topStride)
+      let file = (output as NSString)
+        .appendingPathComponent("packed_experts/" + (layer["file"] as! String))
+      let size = try FileManager.default.attributesOfItem(atPath: file)[.size] as! NSNumber
+      #expect(size.uint64Value == 2 * stride)
+    }
+    #expect((layers[0]["expertStride"] as! NSNumber).uint64Value < topStride)
+
+    // Byte fidelity: expert 1's global scale and first scale bytes in layer 0.
+    let layer0 = layers[0]
+    let expert1 = (layer0["experts"] as! [[String: Any]])[1]
+    let tensors = expert1["tensors"] as! [String: [String: Any]]
+    let blob = (expert1["offset"] as! NSNumber).uint64Value
+    let layerFile = (output as NSString).appendingPathComponent("packed_experts/layer_00.bin")
+    let source = try sourceTensorBytes(
+      shard: snapshot.shardPath,
+      name: "model.language_model.layers.0.mlp.experts.gate_up_proj.global_scale")
+    let installed = try readBytes(
+      layerFile,
+      offset: blob + (tensors["gate_up_global_scale"]!["offset"] as! NSNumber).uint64Value,
+      count: 4)
+    #expect(installed == Array(source[4..<8]))
+    let sourceScales = try sourceTensorBytes(
+      shard: snapshot.shardPath,
+      name: "model.language_model.layers.0.mlp.experts.down_proj.scales")
+    let perExpertScales = sourceScales.count / 2
+    let installedScales = try readBytes(
+      layerFile,
+      offset: blob + (tensors["down_scales"]!["offset"] as! NSNumber).uint64Value,
+      count: perExpertScales)
+    #expect(installedScales == Array(sourceScales[perExpertScales...]))
+
+    // Tokenizer sidecars and post-hoc verification still apply.
+    try assertRemoteTokenizerFilesRecorded(outputDir: output, expectsOptionalSpecialTokens: true)
+    let verify = try VerifiedInstallTool.run(options: VerifyInstallOptions(inputGTurbo: output))
+    #expect(verify.unexpectedEntries.isEmpty)
+  }
+
+  private func jsonObject(_ root: String, _ relative: String) throws -> [String: Any] {
+    let data = try Data(contentsOf: URL(fileURLWithPath:
+      (root as NSString).appendingPathComponent(relative)))
+    return try JSONSerialization.jsonObject(with: data) as! [String: Any]
+  }
+
+  private func readBytes(_ path: String, offset: UInt64, count: Int) throws -> [UInt8] {
+    let handle = try FileHandle(forReadingFrom: URL(fileURLWithPath: path))
+    defer { try? handle.close() }
+    try handle.seek(toOffset: offset)
+    return [UInt8](try handle.read(upToCount: count) ?? Data())
+  }
+
+  private func sourceTensorBytes(shard: String, name: String) throws -> [UInt8] {
+    let data = try Data(contentsOf: URL(fileURLWithPath: shard))
+    let headerLength = data.prefix(8).withUnsafeBytes { UInt64(littleEndian: $0.loadUnaligned(as: UInt64.self)) }
+    let header = try JSONSerialization.jsonObject(
+      with: data.subdata(in: 8..<(8 + Int(headerLength)))) as! [String: Any]
+    let offsets = (header[name] as! [String: Any])["data_offsets"] as! [Int]
+    let base = 8 + Int(headerLength)
+    return [UInt8](data.subdata(in: (base + offsets[0])..<(base + offsets[1])))
+  }
+}

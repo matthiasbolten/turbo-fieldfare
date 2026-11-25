@@ -115,6 +115,14 @@ The expert stride is page aligned, and each sub-tensor has its own offset.
 Metal kernels bind subregions of an existing buffer instead of creating one
 buffer per tensor.
 
+Layouts whose layers are not all uniform MLX affine (Inkling 2: NVFP4 experts
+in layers 0-19, MXFP8 in 20-23) add per-layer `expertStride` and
+`quant: {mode, bits, groupSize}` entries to `layout.json`; the top-level
+`expertStride` is then the largest per-layer stride. Such sub-tensors also use
+`U8` (FP8 block scales) and `F32` (NVFP4 per-expert global scale) dtypes and
+start on 64-byte boundaries. Gemma and Qwen layouts omit the per-layer fields
+and are unchanged.
+
 The current production manifest describes the model's group-64 affine
 quantization: 4-bit embedding and attention weights, an 8-bit router, and
 4-bit shared and routed experts. Missing or incompatible quantization metadata

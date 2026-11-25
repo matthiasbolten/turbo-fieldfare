@@ -120,7 +120,24 @@ Installationsstatus.
   je Modell.
 - CLI/Server bleiben unverändert (Familienerkennung über das Manifest).
 
-### Phase 1 – Format und Installer (`inkling2`)
+### Phase 1 – Format und Installer (`inkling2`) – erledigt
+
+Umgesetzt auf `inkling2-support`. Ergebnis des Dry-Runs gegen die gepinnte
+Revision (`TurboFieldfareRepack --model inkling2 --dry-run`): 17,0 GB
+Payload in 261 Range-Requests, 16,70 GB Gewichtsdateien, `layout.json`
+4,4 MB; Layer 0–19 NVFP4 (Stride 4.489.216 B), Layer 20–23 MXFP8 (Stride
+8.224.768 B). Abweichungen vom ursprünglichen Plan:
+
+- Das Quantformat steht pro Layer (`layers[].quant`), nicht pro Sub-Tensor,
+  denn innerhalb eines Layers ist es einheitlich. Der Planner leitet es aus
+  dem Verhältnis von Gewichts- zu Skalenspalten ab, weil `config.json` es
+  nicht beschreibt.
+- Die Runtime liest Format und Strides pro Layer und streamt mit dem Stride
+  des jeweiligen Layers. `RealForwardRunner` lehnt `inkling2` vorerst mit
+  einer klaren Fehlermeldung ab.
+- Die App kennt einen `inkling2`-Descriptor, bietet ihn aber erst ab Phase 5
+  im Picker an.
+- Neu: `--dry-run` im Repack-CLI.
 
 - `ModelFamily.inkling2` (Runtime) und `RepackModelFamily.inkling2`.
 - `ArchConfig.inkling2Mini` plus inkling-spezifische Erweiterung
