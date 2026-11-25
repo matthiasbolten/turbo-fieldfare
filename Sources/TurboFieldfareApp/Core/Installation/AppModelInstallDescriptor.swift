@@ -64,11 +64,25 @@ public struct AppModelInstallDescriptor: Equatable, Sendable, Identifiable {
         rangeStagingBytes: UInt64(RemoteChunkPolicy.defaultBytes),
         reserveBytes: 1_073_741_824)
 
+    /// Installable, but the runtime cannot generate with it yet, so it is not
+    /// offered in the model picker (`all`) until its forward runner lands.
+    public static let inkling2 = AppModelInstallDescriptor(
+        id: "inkling2",
+        displayName: "Inkling 2 Mini 4-bit",
+        repoID: "mlx-community/Inkling-2-Mini-4bit",
+        revision: "9c0e2960609ba7cb40daf92c6f7bf8ed56e1dd62",
+        sourceIndexSHA256: "6e2d0fbb83f4ec2488f22f521e57855375ea93b473a704da10871398f952d9f5",
+        approximateDownloadBytes: 17_030_144_820,
+        installedBytes: 16_735_288_369,
+        rangeStagingBytes: UInt64(RemoteChunkPolicy.defaultBytes),
+        reserveBytes: 1_073_741_824)
+
     /// The shipped descriptor for a model family, if one exists.
     public static func descriptor(for family: ModelFamily) -> AppModelInstallDescriptor? {
         switch family {
         case .gemma4: return .default
         case .qwen36: return .qwen36
+        case .inkling2: return .inkling2
         }
     }
 

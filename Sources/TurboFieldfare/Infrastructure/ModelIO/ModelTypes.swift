@@ -8,6 +8,83 @@ import Metal
 public enum ModelFamily: String, Sendable, Equatable {
     case gemma4 = "gemma4"
     case qwen36 = "qwen36"
+    case inkling2 = "inkling2"
+}
+
+/// Inkling 2 (looped transformer) parameters without a slot in the shared
+/// `ArchConfig` fields. Decoded from `manifest.json -> arch.inkling`; the
+/// installer writes the same key names.
+public struct InklingConfig: Sendable, Equatable, Codable, CustomStringConvertible {
+    /// Real vocabulary; logits past it (padding rows) are masked.
+    public let unpaddedVocabSize: Int
+    /// Global-layer query heads (sliding layers use `ArchConfig.numHeads`).
+    public let fullNumHeads: Int
+    /// Relative-position bias: per-head `d_rel` features projected onto
+    /// `relExtent` distance buckets.
+    public let dRel: Int
+    public let relExtent: Int
+    /// Global-layer query temperature `1 + alpha * log(max((pos+1)/floor, 1))`.
+    public let logScalingNFloor: Int
+    public let logScalingAlpha: Double
+    public let rmsNormEps: Double
+    public let qkL2ClipThreshold: Double
+    public let relL2ClipThreshold: Double
+    public let valueNormNoGamma: Bool
+    public let sconvKernelSize: Int
+    /// A block-attention-residual state is recorded every `attnResBlockSize` layers.
+    public let attnResBlockSize: Int
+    public let attnResNormalizeValues: Bool
+    public let mlpGateSoftcap: Double
+    public let mlpUpSoftcap: Double
+    public let routeScale: Double
+    public let routerGateBias: Bool
+    /// Layers `loopCoreStart..<loopCoreEnd` run `loopNumPasses` times.
+    public let loopCoreStart: Int
+    public let loopCoreEnd: Int
+    public let loopNumPasses: Int
+    public let loopGateRank: Int
+
+    public init(unpaddedVocabSize: Int, fullNumHeads: Int, dRel: Int, relExtent: Int,
+                logScalingNFloor: Int, logScalingAlpha: Double, rmsNormEps: Double,
+                qkL2ClipThreshold: Double, relL2ClipThreshold: Double,
+                valueNormNoGamma: Bool, sconvKernelSize: Int, attnResBlockSize: Int,
+                attnResNormalizeValues: Bool, mlpGateSoftcap: Double, mlpUpSoftcap: Double,
+                routeScale: Double, routerGateBias: Bool, loopCoreStart: Int,
+                loopCoreEnd: Int, loopNumPasses: Int, loopGateRank: Int) {
+        self.unpaddedVocabSize = unpaddedVocabSize
+        self.fullNumHeads = fullNumHeads
+        self.dRel = dRel
+        self.relExtent = relExtent
+        self.logScalingNFloor = logScalingNFloor
+        self.logScalingAlpha = logScalingAlpha
+        self.rmsNormEps = rmsNormEps
+        self.qkL2ClipThreshold = qkL2ClipThreshold
+        self.relL2ClipThreshold = relL2ClipThreshold
+        self.valueNormNoGamma = valueNormNoGamma
+        self.sconvKernelSize = sconvKernelSize
+        self.attnResBlockSize = attnResBlockSize
+        self.attnResNormalizeValues = attnResNormalizeValues
+        self.mlpGateSoftcap = mlpGateSoftcap
+        self.mlpUpSoftcap = mlpUpSoftcap
+        self.routeScale = routeScale
+        self.routerGateBias = routerGateBias
+        self.loopCoreStart = loopCoreStart
+        self.loopCoreEnd = loopCoreEnd
+        self.loopNumPasses = loopNumPasses
+        self.loopGateRank = loopGateRank
+    }
+
+    /// Number of layer applications per token (prelude + looped core + coda).
+    public func layerVisitCount(numLayers: Int) -> Int {
+        numLayers + (loopCoreEnd - loopCoreStart) * (loopNumPasses - 1)
+    }
+
+    public var description: String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        guard let data = try? encoder.encode(self) else { return "InklingConfig" }
+        return String(decoding: data, as: UTF8.self)
+    }
 }
 
 /// Gated-DeltaNet (linear attention) dimensions. Zeroed for architectures
@@ -95,6 +172,8 @@ public struct ArchConfig: Sendable, Equatable {
     public let ropeNeoxSubdim: Bool
     /// Gated-DeltaNet dimensions for layers with mask value 2.
     public let linearAttention: LinearAttentionConfig
+    /// Inkling 2 extension; nil for every other family.
+    public let inkling: InklingConfig?
 
     public init(
         hiddenSize: Int,
@@ -126,7 +205,8 @@ public struct ArchConfig: Sendable, Equatable {
         ffnSandwichNorms: Bool = true,
         sharedExpertGated: Bool = false,
         ropeNeoxSubdim: Bool = false,
-        linearAttention: LinearAttentionConfig = .none
+        linearAttention: LinearAttentionConfig = .none,
+        inkling: InklingConfig? = nil
     ) {
         self.hiddenSize = hiddenSize
         self.intermediateSize = intermediateSize
@@ -158,6 +238,7 @@ public struct ArchConfig: Sendable, Equatable {
         self.sharedExpertGated = sharedExpertGated
         self.ropeNeoxSubdim = ropeNeoxSubdim
         self.linearAttention = linearAttention
+        self.inkling = inkling
     }
 
     /// Canonical Gemma 4 26B-A4B baseline, checked against the installed
@@ -245,10 +326,71 @@ public struct ArchConfig: Sendable, Equatable {
         return mask
     }
 
+    /// Canonical Inkling 2 Mini baseline: 24 layers (20 sliding-window, 4
+    /// global at 5/11/17/23) whose core 6..<18 runs three times, 128 routed
+    /// experts (top-8, no shared expert) with a sigmoid router, no RoPE
+    /// (learned relative-position bias), untied lm_head, logit softcap 30.
+    /// Sliding and global layers share 24 query / 8 KV heads of dim 128.
+    public static let inkling2Mini = ArchConfig(
+        hiddenSize: 2304,
+        intermediateSize: 0,
+        moeIntermediateSize: 1152,
+        numHeads: 24,
+        numKVHeads: 8,
+        numFullKVHeads: 8,
+        headDim: 128,
+        fullHeadDim: 128,
+        vocabSize: 201_024,
+        slidingWindow: 1024,
+        finalLogitSoftcap: 30.0,
+        ropeTheta: 0,
+        fullRopeTheta: 0,
+        partialRotaryFactor: 0,
+        numLayers: 24,
+        numExperts: 128,
+        topKExperts: 8,
+        tieWordEmbeddings: false,
+        attentionKEqV: false,
+        fullAttentionLayerMask: (0..<24).map { [5, 11, 17, 23].contains($0) ? 1 : 0 },
+        hiddenActivation: "silu_softcapped",
+        family: .inkling2,
+        attnOutputGate: true,
+        attentionScale: 1.0 / Double(128).squareRoot(),
+        embeddingScaledBySqrtHidden: false,
+        routerScaled: false,
+        ffnSandwichNorms: false,
+        sharedExpertGated: false,
+        ropeNeoxSubdim: false,
+        linearAttention: .none,
+        inkling: InklingConfig(
+            unpaddedVocabSize: 200_058,
+            fullNumHeads: 24,
+            dRel: 16,
+            relExtent: 1024,
+            logScalingNFloor: 8192,
+            logScalingAlpha: 0.1,
+            rmsNormEps: 1e-6,
+            qkL2ClipThreshold: 22.627416997969522,
+            relL2ClipThreshold: 8.0,
+            valueNormNoGamma: true,
+            sconvKernelSize: 4,
+            attnResBlockSize: 6,
+            attnResNormalizeValues: true,
+            mlpGateSoftcap: 4.0,
+            mlpUpSoftcap: 25.0,
+            routeScale: 8.0,
+            routerGateBias: true,
+            loopCoreStart: 6,
+            loopCoreEnd: 18,
+            loopNumPasses: 3,
+            loopGateRank: 64)
+    )
+
     /// Registry keyed by `manifest.arch.family` for auto-detection at load.
     public static let knownArchitectures: [ModelFamily: ArchConfig] = [
         .gemma4: .gemma4_26B_A4B,
         .qwen36: .qwen36_35B_A3B,
+        .inkling2: .inkling2Mini,
     ]
 
     /// Resident INT4 GEMV shapes this architecture issues during decode, for
@@ -304,6 +446,8 @@ enum ModelError: Error, CustomStringConvertible, Equatable {
     case indexCorrupt(detail: String)
     case posixFailed(call: String, errno: Int32)
     case trustedReceiptInvalid(detail: String)
+    /// The installed model's family has no forward runner yet.
+    case unsupportedFamily(family: String, detail: String)
 
     public var description: String {
         switch self {
@@ -335,6 +479,8 @@ enum ModelError: Error, CustomStringConvertible, Equatable {
             return "\(c) failed with errno \(e)"
         case .trustedReceiptInvalid(let detail):
             return "trusted install receipt invalid: \(detail)"
+        case .unsupportedFamily(let family, let detail):
+            return "model family \(family) cannot run yet: \(detail)"
         }
     }
 }

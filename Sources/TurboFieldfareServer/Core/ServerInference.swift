@@ -111,6 +111,7 @@ public actor ServerModelSession: ServerInferenceBackend {
         switch modelFamily {
         case .gemma4: return "gemma-4-26b-a4b-it"
         case .qwen36: return "qwen3.6-35b-a3b"
+        case .inkling2: return "inkling-2-mini"
         }
     }
     private nonisolated let modelFamily: ModelFamily

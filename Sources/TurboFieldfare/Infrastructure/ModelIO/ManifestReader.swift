@@ -43,6 +43,8 @@ public struct ManifestArch: Decodable, Equatable, Sendable {
     public let linearKeyHeadDim: Int?
     public let linearValueHeadDim: Int?
     public let linearConvKernelSize: Int?
+    /// Inkling 2 only.
+    public let inkling: InklingConfig?
 }
 
 public struct ManifestQuantSlot: Decodable, Equatable, Sendable {
@@ -146,7 +148,7 @@ public enum ManifestReader {
         }
         try validateArch(m.arch, expected: expected)
         if let quant = m.quant {
-            try validateQuant(quant)
+            try validateQuant(quant, family: expected.family)
         } else if isProductionArch(expected) {
             throw ModelError.indexCorrupt(detail: "manifest.quant is required for the production architecture")
         }
@@ -179,7 +181,11 @@ public enum ManifestReader {
         return false
     }
 
-    private static func validateQuant(_ quant: ManifestQuant) throws {
+    private static func validateQuant(_ quant: ManifestQuant, family: ModelFamily) throws {
+        if family == .inkling2 {
+            try validateInklingQuant(quant)
+            return
+        }
         let slots: [(String, ManifestQuantSlot, Set<Int>)] = [
             ("embedding", quant.embedding, [4]),
             ("attention", quant.attention, [4]),
@@ -195,6 +201,31 @@ public enum ManifestReader {
                   slot.groupSize == Quantization.groupSize else {
                 throw ModelError.indexCorrupt(detail: "unsupported quantization for \(name)")
             }
+        }
+    }
+
+    /// Inkling 2: affine 4-bit embedding/attention, FP32 router, no shared
+    /// expert, and routed experts whose per-layer format is in layout.json.
+    private static func validateInklingQuant(_ quant: ManifestQuant) throws {
+        func affine4(_ name: String, _ slot: ManifestQuantSlot) throws {
+            guard slot.weightBits == 4,
+                  slot.scheme.lowercased() == "affine",
+                  slot.scaleType.lowercased() == "bf16",
+                  slot.biasType.lowercased() == "bf16",
+                  slot.groupSize == Quantization.groupSize else {
+                throw ModelError.indexCorrupt(detail: "unsupported quantization for \(name)")
+            }
+        }
+        try affine4("embedding", quant.embedding)
+        try affine4("attention", quant.attention)
+        guard quant.router.scheme == "none", quant.router.weightBits == 32 else {
+            throw ModelError.indexCorrupt(detail: "unsupported quantization for router")
+        }
+        guard quant.sharedExpert.scheme == "none" else {
+            throw ModelError.indexCorrupt(detail: "unsupported quantization for sharedExpert")
+        }
+        guard quant.routedExpert.scheme == "per-layer" else {
+            throw ModelError.indexCorrupt(detail: "unsupported quantization for routedExpert")
         }
     }
 
@@ -269,6 +300,11 @@ public enum ManifestReader {
                   a.linearValueHeadDim ?? 0, e.linearAttention.valueHeadDim)
         try check("linearConvKernelSize",
                   a.linearConvKernelSize ?? 0, e.linearAttention.convKernelSize)
+        if a.inkling != e.inkling {
+            throw ModelError.archMismatch(field: "inkling",
+                                          expected: e.inkling?.description ?? "absent",
+                                          actual: a.inkling?.description ?? "absent")
+        }
     }
 
     /// Decode just enough of `manifest.json` to identify the model family,

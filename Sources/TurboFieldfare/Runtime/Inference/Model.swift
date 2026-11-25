@@ -111,7 +111,7 @@ public struct Model {
         switch config.family {
         case .gemma4:
             return try resident(name: "language_model.model.layers.\(L).router.proj.weight")
-        case .qwen36:
+        case .qwen36, .inkling2:
             return try resident(name: "language_model.model.layers.\(L).mlp.gate.weight")
         }
     }
@@ -131,7 +131,8 @@ public struct Model {
         switch config.family {
         case .gemma4:
             return "language_model.model.layers.\(L).mlp.\(proj).weight"
-        case .qwen36:
+        case .qwen36, .inkling2:
+            // Inkling has no shared expert; the lookup reports a missing tensor.
             return "language_model.model.layers.\(L).mlp.shared_expert.\(proj).weight"
         }
     }
@@ -332,14 +333,14 @@ public struct Model {
             }
             streamersBox.layerVerified[L] = true
         }
-        let streamSize = UInt64(packedExpertsLayout.expertsPerLayer)
-            * packedExpertsLayout.expertStride
+        let layerStride = packedExpertsLayout.expertStride(layer: L)
+        let streamSize = UInt64(packedExpertsLayout.expertsPerLayer) * layerStride
         let layout = StreamLayout(
             path: url.path,
             streamOffset: 0,
             streamSize: streamSize,
             expertsPerLayer: packedExpertsLayout.expertsPerLayer,
-            expertStride: packedExpertsLayout.expertStride,
+            expertStride: layerStride,
             expertOffsets: packedExpertsLayout.layers[L].experts.map(\.offset))
         let slotCount: Int
         switch streamingMode {
@@ -544,7 +545,11 @@ extension Model {
             guard let manifestEntry = manifest.files[relativePath] else {
                 throw ModelError.trustedReceiptInvalid(detail: "manifest missing \(relativePath)")
             }
-            let expectedSize = UInt64(layout.expertsPerLayer) * layout.expertStride
+            guard layer.expertStride % pageSize == 0 else {
+                throw ModelError.trustedReceiptInvalid(
+                    detail: "\(relativePath) expertStride \(layer.expertStride) is not page-aligned")
+            }
+            let expectedSize = UInt64(layout.expertsPerLayer) * layer.expertStride
             guard manifestEntry.size == expectedSize else {
                 throw ModelError.trustedReceiptInvalid(
                     detail: "\(relativePath) manifest size \(manifestEntry.size) != \(expectedSize)")
@@ -561,7 +566,7 @@ extension Model {
                 throw ModelError.trustedReceiptInvalid(detail: "\(relativePath) expert count mismatch")
             }
             for expert in layer.experts {
-                guard expert.size == layout.expertStride else {
+                guard expert.size == layer.expertStride else {
                     throw ModelError.trustedReceiptInvalid(
                         detail: "\(relativePath) expert \(expert.expert) size mismatch")
                 }

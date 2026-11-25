@@ -26,13 +26,44 @@ struct ExpertEntry: Sendable {
     }
 }
 
+/// How one layer's routed experts are quantized.
+public struct ExpertQuantFormat: Sendable, Equatable {
+    public enum Mode: String, Sendable {
+        /// MLX affine: packed ints with BF16 scale + bias per group.
+        case affine
+        /// E2M1 weights, E4M3 scale per 16, FP32 global scale per expert.
+        case nvfp4
+        /// E4M3 weights, E8M0 scale per 32.
+        case mxfp8
+    }
+    public let mode: Mode
+    public let bits: Int
+    public let groupSize: Int
+
+    /// What layouts without a per-layer `quant` entry (Gemma, Qwen) use.
+    public static let legacyAffine4 = ExpertQuantFormat(mode: .affine, bits: 4, groupSize: 64)
+}
+
 struct LayerLayout: Sendable {
     let layer: Int
     let file: String          // basename, e.g. "layer_00.bin"
     let experts: [ExpertEntry]
+    /// Bytes per expert blob in this layer's file.
+    let expertStride: UInt64
+    let quant: ExpertQuantFormat
+
+    init(layer: Int, file: String, experts: [ExpertEntry],
+         expertStride: UInt64, quant: ExpertQuantFormat = .legacyAffine4) {
+        self.layer = layer
+        self.file = file
+        self.experts = experts
+        self.expertStride = expertStride
+        self.quant = quant
+    }
 }
 
 struct PackedExpertsLayout: Sendable {
+    /// Largest per-layer stride (equal to every layer's for uniform layouts).
     let expertStride: UInt64
     let numLayers: Int
     let expertsPerLayer: Int
@@ -41,6 +72,10 @@ struct PackedExpertsLayout: Sendable {
     /// Resolve `(layer, expert)` -> `ExpertEntry`. O(1).
     func expert(layer: Int, expert: Int) -> ExpertEntry {
         return layers[layer].experts[expert]
+    }
+
+    func expertStride(layer: Int) -> UInt64 {
+        layers[layer].expertStride
     }
 }
 
@@ -129,9 +164,36 @@ enum PackedExpertsLayoutReader {
             guard experts.allSatisfy({ $0 != nil }) else {
                 throw ModelError.indexCorrupt(detail: "layout.json: missing expert entries")
             }
+            let layerStride: UInt64
+            if let value = layerObj["expertStride"] {
+                guard let stride = (value as? NSNumber)?.uint64Value,
+                      stride > 0, stride <= expertStride else {
+                    throw ModelError.indexCorrupt(
+                        detail: "layout.json: layer \(layerIdx) expertStride is invalid")
+                }
+                layerStride = stride
+            } else {
+                layerStride = expertStride
+            }
+            let quant: ExpertQuantFormat
+            if let value = layerObj["quant"] {
+                guard let q = value as? [String: Any],
+                      let rawMode = q["mode"] as? String,
+                      let mode = ExpertQuantFormat.Mode(rawValue: rawMode),
+                      let bits = q["bits"] as? Int,
+                      let groupSize = q["groupSize"] as? Int else {
+                    throw ModelError.indexCorrupt(
+                        detail: "layout.json: layer \(layerIdx) quant is invalid")
+                }
+                quant = ExpertQuantFormat(mode: mode, bits: bits, groupSize: groupSize)
+            } else {
+                quant = .legacyAffine4
+            }
             layers.append(LayerLayout(layer: layerIdx,
                                       file: file,
-                                      experts: experts.map { $0! }))
+                                      experts: experts.map { $0! },
+                                      expertStride: layerStride,
+                                      quant: quant))
         }
 
         return PackedExpertsLayout(expertStride: expertStride,

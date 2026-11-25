@@ -253,6 +253,13 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
     private var rdadviseAdaptivePositionBytes: UInt64 = 0
     public init(model: Model, context: MetalContext, maxContext: Int,
                 runtimeConfiguration: RuntimeConfiguration = .production) throws {
+        // Inkling 2's looped, attention-residual layer graph needs its own
+        // runner; the installed model validates but cannot generate yet.
+        guard model.config.family != .inkling2 else {
+            throw ModelError.unsupportedFamily(
+                family: model.config.family.rawValue,
+                detail: "the Inkling 2 forward pass is not implemented yet")
+        }
         self.model = model
         self.ctx = context
         self.cfg = model.config
