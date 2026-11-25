@@ -77,6 +77,7 @@ public final class MetalContext: @unchecked Sendable {
         "fused",
         "prefill",
         "gdn",
+        "inkling",
     ]
 
     /// Bundle locations for runtime shader modules.
@@ -86,6 +87,7 @@ public final class MetalContext: @unchecked Sendable {
         "dequant_int8": "Metal/Quant",
         "fused": "Metal/Fusions",
         "gdn": "Metal/GDN",
+        "inkling": "Metal/Inkling",
         "logit": "Metal/Sampling",
         "moe": "Metal/MoE",
         "prefill": "Metal/Prefill",

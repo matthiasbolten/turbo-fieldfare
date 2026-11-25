@@ -195,9 +195,31 @@ Umgesetzt auf `inkling2-support`. Ergebnisse und Abweichungen:
 - Tests: Template-Golden-Strings aus `chat_template.jinja`, Decoder- und
   Parser-Tests (analog zu den ChatML-Tests).
 
-### Phase 3 – Kernels
+### Phase 3 – Kernels – Decode-Pfad erledigt
 
-Neue Metal-Kernels mit CPU-Referenztests:
+Umgesetzt auf `inkling2-support` als Modul `Metal/Inkling/inkling.metal` mit
+dem Wrapper `InklingKernels`. Alle Punkte unten existieren für den
+Decode-Pfad (ein Token) und sind gegen CPU-Referenzen getestet
+(`InklingKernelTests`). Die FP8/FP4-Decodierung der Tests arbeitet direkt auf
+den Bitfeldern und prüft so den Half-Trick aus MLX gegen. Dazu kommen das
+Maskieren der aufgefüllten Vokabularzeilen, Residual-Addition und
+FP32→FP16. Festgelegt bzw. gefunden:
+
+- Numerik nach MLX: NVFP4-Zeilenergebnis × `global_scale / (448·6)`,
+  E2M1-Nibbles mit dem niedrigen zuerst, E4M3- bzw. E8M0-Skalen.
+- Präzision: Hidden-State, Residual sowie Conv-, Message- und
+  Depth-Zustände in FP32; GEMV-Eingänge und KV-Cache in FP16. Der KV-Cache
+  enthält bereits geclippte Keys und normierte Values.
+- Metals `tanh` liefert für große Argumente NaN. Die Softcaps klemmen
+  deshalb auf ±20 (wie `moe.metal`); aufgefallen ist das bei großen
+  MXFP8-Testwerten.
+- Die Slot-Zeigertabelle der Experten wird pro Dispatch per `setBytes`
+  übergeben, damit mehrere Layer in einem Command-Buffer möglich sind.
+- **Noch offen:** Prefill-Varianten (gruppierte Experten-GEMMs, Attention
+  über einen Chunk). Sie folgen mit dem chunked Prefill in Phase 4; bis
+  dahin kann der Runner Prompts Token für Token verarbeiten.
+
+Ursprünglicher Plan:
 
 1. Dequant-GEMV **NVFP4** (E2M1, E4M3-Skala/16, `global_scale`) und **MXFP8**
    (E4M3, E8M0-Skala/32), jeweils für gate_up (verschränkt) und down, decode
