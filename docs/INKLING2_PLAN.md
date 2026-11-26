@@ -123,8 +123,9 @@ Installationsstatus.
 ### Phase 1 – Format und Installer (`inkling2`) – erledigt
 
 Umgesetzt auf `inkling2-support`. Ergebnis des Dry-Runs gegen die gepinnte
-Revision (`TurboFieldfareRepack --model inkling2 --dry-run`): 17,0 GB
-Payload in 261 Range-Requests, 16,70 GB Gewichtsdateien, `layout.json`
+Revision (`TurboFieldfareRepack --model inkling2 --dry-run`): 16,67 GB
+Payload in 296 Range-Requests (seit dem Review ohne Vision-Bytes in
+Lücken), 16,70 GB Gewichtsdateien, `layout.json`
 4,4 MB; Layer 0–19 NVFP4 (Stride 4.489.216 B), Layer 20–23 MXFP8 (Stride
 8.224.768 B). Abweichungen vom ursprünglichen Plan:
 
@@ -259,7 +260,9 @@ Umgesetzt auf `inkling2-support`:
   Decode.
 - Befund: Bei knappen Router-Entscheidungen (Abstand ≈ 10⁻⁴) können GPU und
   CPU verschiedene Experten wählen. Der Test prüft deshalb den Mindestabstand
-  der Testdaten.
+  der Testdaten (seit dem Review > 5·10⁻⁴) und vergleicht die Experten als
+  Mengen, weil die Reihenfolge innerhalb der Top-k das Ergebnis nicht
+  ändert.
 - **Chunked Prefill (erledigt):** Ein Schritt verarbeitet bis zu
   `chunkTokens` Tokens (Standard 64); Decode ist der Fall mit einer Zeile.
   - Alle Inkling-Kernels arbeiten auf Zeilen: Convs laufen sequenziell über
@@ -298,6 +301,41 @@ Ursprünglicher Plan:
 - Erst Decode (Token für Token, korrekt), dann chunked Prefill.
 - Tests: Toy-Modell mit Golden-Werten aus mlx-lm (kleine Dimensionen,
   zufällige Gewichte), Vergleich Decode vs. Prefill, Continuation.
+
+### Review der Phasen 0–4 (Codex) – Befunde behoben
+
+Codex (gpt-6.2-astra, high) hat die Commits `qwen36-support..3996895`
+geprüft. Layer-Plan mit 48 Durchläufen und Ringpuffer-Kapazität stimmen mit
+der Referenz. Alle elf Befunde sind behoben, jeweils mit Regressionstest:
+
+1. Streaming-Detokenizer: UTF-8-Zeichen über Token-Grenzen werden nicht mehr
+   zerstückelt.
+2. Server-Prompt-Cache: Für Inkling werden nur token-exakte Präfixe
+   wiederverwendet, kein semantischer Fallback auf einen nicht kanonischen
+   Assistant-Turn.
+3. Metal-Fehler: Jeder Command-Buffer wird geprüft; ein fehlgeschlagener
+   Schritt markiert den Runner als inkonsistent, und Fortsetzen ist erst nach
+   `reset()` möglich.
+4. App: Entladen läuft seriell; die Modellwahl ist gesperrt, bis es fertig
+   ist.
+5. Sampling: Der Sampler wählt nur aus dem ungepaddeten Vokabular.
+6. Die Chunk-Größe des Prefills folgt der Laufzeit-Konfiguration.
+7. Installationsprüfung: Microscaled-Metadaten (Rollen, Größen, Offsets) und
+   Layer-IDs werden validiert; Layer werden über ihre ID indiziert.
+8. Template: Array-Content ergibt einen Abschnitt pro Textteil; späte
+   System-Nachrichten stehen an ihrer Stelle wie im Jinja-Template.
+9. Download: Range-Requests überbrücken keine Lücken mehr, in denen
+   ausgeschlossene Vision-Tensoren liegen. Gemma 4 lädt dadurch etwa 420 MB
+   weniger; die gepinnten Downloadgrößen aller drei Modelle sind
+   aktualisiert.
+10. Dry-run: Der angezeigte Platzbedarf stammt vom Repacker selbst
+    (Ausgabe, ein Staging-Chunk von 64 MiB und Reserve).
+11. Toy-Modell: Der Core umfasst wie in Produktion zwei Residual-Blöcke
+    (spätere Durchläufe übernehmen einen Block in die Message-Bank), und mit
+    12 Experten bei Top-4 braucht ein Chunk mehr als ein Fetch-Paket.
+
+Zusätzlich getestet: Ein fehlgeschlagener Schritt blockiert Fortsetzen und
+Prefill bis `reset()`, auch wenn der Cursor noch stimmt.
 
 ### Phase 5 – Produktintegration
 
