@@ -145,10 +145,11 @@ public final class AppModel {
 
     public var installDescriptor: AppModelInstallDescriptor { installer.descriptor }
 
-    /// Switching models is blocked while a generation, a model load/unload,
-    /// or a download is in flight.
+    /// Switching models is blocked while a generation, a model load/unload
+    /// (including the unload a previous switch started), or a download is in
+    /// flight.
     public var canChangeModel: Bool {
-        !isRunning && !loadState.isLoading && !isInstallingModel
+        !isRunning && !loadState.isLoading && !isInstallingModel && unloadTask == nil
     }
 
     public func isModelInstalled(_ descriptor: AppModelInstallDescriptor) -> Bool {
@@ -356,7 +357,11 @@ public final class AppModel {
         if let lifecycle = client as? AppModelLifecycleClient {
             unloadGeneration &+= 1
             let generation = unloadGeneration
-            let task = Task { [weak self, lifecycle] in
+            let previous = unloadTask
+            let task = Task { [weak self, lifecycle, previous] in
+                // One unload at a time: the decode service answers on a
+                // single pipe.
+                await previous?.value
                 await lifecycle.unload()
                 self?.clearUnloadTask(generation: generation)
             }
@@ -437,7 +442,9 @@ public final class AppModel {
         pendingExplicitLoadRuntimeKey = nil
         unloadGeneration &+= 1
         let generation = unloadGeneration
-        unloadTask = Task { [weak self, lifecycle] in
+        let previous = unloadTask
+        unloadTask = Task { [weak self, lifecycle, previous] in
+            await previous?.value
             await lifecycle.unload()
             guard let self, generation == self.unloadGeneration else { return }
             self.loadedRuntimeKey = nil
@@ -451,7 +458,9 @@ public final class AppModel {
         loadState = .unloading
         unloadGeneration &+= 1
         let generation = unloadGeneration
-        unloadTask = Task { [weak self, lifecycle] in
+        let previous = unloadTask
+        unloadTask = Task { [weak self, lifecycle, previous] in
+            await previous?.value
             await lifecycle.unload()
             guard let self, generation == self.unloadGeneration else { return }
             self.loadedRuntimeKey = nil

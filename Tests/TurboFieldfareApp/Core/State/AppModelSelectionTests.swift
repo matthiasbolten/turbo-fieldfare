@@ -111,6 +111,31 @@ import Testing
     }
 
     @MainActor
+    @Test func switchingWaitsForThePendingUnload() async {
+        let client = MockLifecycleInferenceClient()
+        client.suspendUnloads = true
+        let model = makeModel(client: client,
+                              store: SelectionStoreFixture(environment: nil, stored: nil).store)
+        model.loadState = .ready(modelDirectory: directory(for: .default), loadSeconds: 1)
+
+        model.selectModel(.qwen36)
+        await client.waitForUnloadStart()
+        // The first unload still awaits its reply: a second switch must not
+        // start a concurrent unload on the decode-service pipe.
+        #expect(!model.canChangeModel)
+        model.selectModel(.default)
+        #expect(model.installDescriptor == .qwen36)
+
+        client.releaseUnloads()
+        for _ in 0..<200 where !model.canChangeModel {
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        #expect(model.canChangeModel)
+        model.selectModel(.default)
+        #expect(model.installDescriptor == .default)
+    }
+
+    @MainActor
     @Test func installedModelsReflectCompleteInstallsPerDescriptor() throws {
         let gemma = try makeCompleteModelInstall("selection-gemma")
         defer { try? FileManager.default.removeItem(at: gemma) }
