@@ -208,6 +208,69 @@ struct ServerPromptCacheTests {
             maximumCompletionTokens: 16)
     }
 
+    @Test func inklingReusesOnlyTokenExactPrefixes() async throws {
+        let folder = try #require(Bundle.module.url(forResource: "InklingTokenizer",
+                                                    withExtension: nil, subdirectory: "Fixtures"))
+        let tokenizer = try await GFTokenizer.load(from: folder)
+        #expect(tokenizer.dialect == .inkling)
+        let initial = request(messages: [GFTokenizer.Message(role: .user, content: "first")])
+        let initialPrompt = tokenizer.encode(try tokenizer.applyChatTemplate(initial.messages), addBOS: false)
+        let continuation = request(messages: initial.messages + [
+            GFTokenizer.Message(role: .assistant, content: "answer"),
+            GFTokenizer.Message(role: .user, content: "second"),
+        ])
+        let rendered = tokenizer.encode(try tokenizer.applyChatTemplate(continuation.messages), addBOS: false)
+
+        // A turn with hidden thinking: the rendered history lacks it -> miss.
+        let thinking = tokenizer.encode(
+            "<|message_model|><|content_thinking|>plan<|end_message|>"
+            + "<|message_model|><|content_text|>answer<|end_message|>", addBOS: false)
+        var cache = ServerPromptCache()
+        cache.publish(domain: domain, request: initial, content: "answer", calls: [],
+                      result: rawResult(prompt: initialPrompt, kvBacked: initialPrompt + thinking,
+                                        boundary: tokenizer.endOfTurnID, reason: .endOfTurn))
+        guard case .miss = cache.match(domain: domain, request: continuation,
+                                       renderedPromptIDs: rendered, tokenizer: tokenizer) else {
+            Issue.record("Inkling must not bridge a history that differs from the render")
+            return
+        }
+
+        // A length cutoff inside a text section: only the token-exact prefix
+        // is reused, and the render supplies the closing <|end_message|>
+        // instead of a bridge appending end-sampling to the open section.
+        let cut = tokenizer.encode("<|message_model|><|content_text|>ans", addBOS: false)
+        cache.publish(domain: domain, request: initial, content: "ans", calls: [],
+                      result: rawResult(prompt: initialPrompt, kvBacked: initialPrompt + cut,
+                                        boundary: cut.last!, reason: .maxTokens))
+        let cutContinuation = request(messages: initial.messages + [
+            GFTokenizer.Message(role: .assistant, content: "ans"),
+            GFTokenizer.Message(role: .user, content: "second"),
+        ])
+        let cutRendered = tokenizer.encode(try tokenizer.applyChatTemplate(cutContinuation.messages),
+                                           addBOS: false)
+        guard case .hit(let cutEffective, _) = cache.match(
+            domain: domain, request: cutContinuation, renderedPromptIDs: cutRendered,
+            tokenizer: tokenizer) else {
+            Issue.record("expected the exact-prefix hit after a cutoff")
+            return
+        }
+        #expect(cutEffective == cutRendered)
+        #expect(cutEffective[initialPrompt.count + cut.count] == tokenizer.inklingTokens!.endMessage)
+
+        // A plain answer whose tokens are exactly the rendered turn: hit.
+        let plain = tokenizer.encode("<|message_model|><|content_text|>answer<|end_message|>", addBOS: false)
+        cache.publish(domain: domain, request: initial, content: "answer", calls: [],
+                      result: rawResult(prompt: initialPrompt, kvBacked: initialPrompt + plain,
+                                        boundary: tokenizer.endOfTurnID, reason: .endOfTurn))
+        guard case .hit(let effective, let cached) = cache.match(
+            domain: domain, request: continuation, renderedPromptIDs: rendered, tokenizer: tokenizer) else {
+            Issue.record("expected an exact-prefix hit")
+            return
+        }
+        #expect(effective == rendered)
+        #expect(cached == initialPrompt.count + plain.count)
+    }
+
     private func rawResult(
         prompt: [Int32],
         kvBacked: [Int32],

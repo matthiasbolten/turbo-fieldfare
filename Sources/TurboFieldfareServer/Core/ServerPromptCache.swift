@@ -106,6 +106,12 @@ struct ServerPromptCache: Sendable {
                 cachedPromptTokens: entry.kvPosition)
         }
 
+        // Inkling's KV history can hold sections the client never sends back
+        // (thinking) or an unclosed section after a length cutoff, so a
+        // re-rendered conversation is not a continuation of it. Only the
+        // token-exact prefix above is safe to reuse.
+        guard tokenizer.dialect != .inkling else { return .miss }
+
         let inputCount = entry.inputMessages.count
         guard request.messages.count > inputCount + 1,
               request.messages.prefix(inputCount)
