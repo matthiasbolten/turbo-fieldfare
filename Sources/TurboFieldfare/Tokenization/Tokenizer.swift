@@ -93,22 +93,42 @@ public struct GFTokenizer: @unchecked Sendable {
     }
 
     public static func load(from folder: URL) async throws -> GFTokenizer {
-        try await GFTokenizerLoadCoordinator.shared.load(.local(folder.standardizedFileURL.path))
+        let path = folder.standardizedFileURL.path
+        return try await GFTokenizerLoadCoordinator.shared.load(
+            .local(path, revision: localRevision(of: folder)))
+    }
+
+    /// Identity of a tokenizer folder's files (inode, size, modification
+    /// time), so a replaced or repaired sidecar at the same path loads anew
+    /// instead of returning the cached tokenizer.
+    static func localRevision(of folder: URL, fileManager: FileManager = .default) -> String {
+        ["tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "chat_template.jinja"]
+            .map { name -> String in
+                let path = folder.appendingPathComponent(name).path
+                guard let attrs = try? fileManager.attributesOfItem(atPath: path) else { return "-" }
+                let inode = (attrs[.systemFileNumber] as? NSNumber)?.uint64Value ?? 0
+                let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+                let modified = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+                return "\(inode):\(size):\(modified)"
+            }
+            .joined(separator: "|")
     }
 
     public static func load(forModelDirectory modelDirectory: URL,
                             environment: [String: String] = ProcessInfo.processInfo.environment) async throws -> GFTokenizer {
-        // An unreadable manifest is reported by the model load itself.
-        let family = try? ManifestReader.peekFamily(directoryURL: modelDirectory)
+        // The family decides which tokenizer is acceptable; an unreadable or
+        // missing manifest fails here rather than falling back to the
+        // pretrained Gemma tokenizer.
+        let family = try ManifestReader.peekFamily(directoryURL: modelDirectory)
         let tokenizer: GFTokenizer
         if let folder = tokenizerFolder(forModelDirectory: modelDirectory, environment: environment) {
             tokenizer = try await load(from: folder)
-        } else if family == nil || family == .gemma4 {
+        } else if family == .gemma4 {
             tokenizer = try await load()
         } else {
-            throw GFTokenizerError.missingTokenizer(family: family!.rawValue)
+            throw GFTokenizerError.missingTokenizer(family: family.rawValue)
         }
-        if let family { try tokenizer.requireDialect(of: family) }
+        try tokenizer.requireDialect(of: family)
         return tokenizer
     }
 
@@ -641,7 +661,7 @@ private extension Array where Element: Equatable {
 
 private enum GFTokenizerLoadSource: Hashable {
     case pretrained(String)
-    case local(String)
+    case local(String, revision: String)
 }
 
 private actor GFTokenizerLoadCoordinator {
@@ -660,7 +680,7 @@ private actor GFTokenizerLoadCoordinator {
             switch source {
             case .pretrained(let modelID):
                 return try await GFTokenizer.loadUncached(pretrained: modelID)
-            case .local(let path):
+            case .local(let path, _):
                 return try await GFTokenizer.loadUncached(from: URL(fileURLWithPath: path))
             }
         }

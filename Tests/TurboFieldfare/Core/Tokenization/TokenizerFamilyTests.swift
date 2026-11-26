@@ -26,14 +26,19 @@ import Testing
             return false
         }
 
-        // Tokenizers are cached per folder, so the matching case uses its own install.
-        let other = try InklingToy.build()
-        defer { try? FileManager.default.removeItem(at: other.root) }
-        let otherSidecar = other.model.appendingPathComponent("tokenizer", isDirectory: true)
-        try? FileManager.default.removeItem(at: otherSidecar)
-        try install(fixture: "InklingTokenizer", at: otherSidecar)
-        let tokenizer = try await GFTokenizer.load(forModelDirectory: other.model, environment: [:])
+        // Repairing the sidecar at the same path loads the new files, not the
+        // cached ChatML tokenizer.
+        try FileManager.default.removeItem(at: sidecar)
+        try install(fixture: "InklingTokenizer", at: sidecar)
+        let tokenizer = try await GFTokenizer.load(forModelDirectory: toy.model, environment: [:])
         #expect(tokenizer.dialect == .inkling)
+
+        // An unreadable manifest fails instead of choosing the Gemma fallback.
+        try FileManager.default.removeItem(at: sidecar)
+        try Data("{".utf8).write(to: toy.model.appendingPathComponent("manifest.json"))
+        await #expect(throws: ModelError.self) {
+            _ = try await GFTokenizer.load(forModelDirectory: toy.model, environment: [:])
+        }
     }
 
     @Test func familiesMapToTheirDialects() {

@@ -174,13 +174,17 @@ actor RealInferenceSession {
             }
 
             onState(.loading(.tokenizer))
-            if tokenizer == nil || tokenizerDirectoryCache.shouldReload(for: key.directory) {
-                do {
-                    tokenizer = try await Self.loadTokenizer(for: key.directory)
-                    tokenizerDirectoryCache.markLoaded(for: key.directory)
-                } catch {
-                    throw AppInferenceError.tokenizerUnavailable("\(error)")
-                }
+            // Every load asks the process cache, which keys local tokenizers
+            // by their files' identity (a replaced sidecar loads anew) and
+            // checks the dialect against the manifest's family, also when the
+            // model at this path was replaced by another family.
+            do {
+                tokenizer = try await Self.loadTokenizer(for: key.directory)
+                tokenizerDirectoryCache.markLoaded(for: key.directory)
+            } catch {
+                tokenizer = nil
+                tokenizerDirectoryCache.clear()
+                throw AppInferenceError.tokenizerUnavailable("\(error)")
             }
             try Task.checkCancellation()
 

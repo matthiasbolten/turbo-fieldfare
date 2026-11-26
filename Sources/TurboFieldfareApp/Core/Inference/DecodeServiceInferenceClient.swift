@@ -33,43 +33,54 @@ public final class DecodeServiceInferenceClient: AppModelLifecycleClient,
                              options: AppRuntimeOptions, forceLogitsHead: Bool,
                              onState: @escaping @Sendable (AppModelLoadState) -> Void) async throws {
         onState(.loading(.validatingDirectory))
-        let handles = try await Task.detached(priority: .userInitiated) { [self] in
-            try ensureProcess()
-        }.value
         let request = DecodeLoadRequest(
             modelPath: modelDirectory.path, maxContextTokens: maxContextTokens,
             runtimeOptions: Self.decodeRuntimeOptions(options),
             forceLogitsHead: forceLogitsHead)
+        // Service start, load command and reply form one exchange: an unload
+        // issued while a cold start is still launching the service waits for
+        // it and then finds the handles, so a cancelled load cannot leave the
+        // model resident, and two loads cannot start two services.
         let event = try await pipeLock.withExchange { [self] in
+            let handles = try await Task.detached(priority: .userInitiated) { [self] in
+                try ensureProcess()
+            }.value
             try handles.input.write(contentsOf: DecodeFrameCodec.encode(
                 DecodeServiceCommand.load(request)))
-            return try await readEvent(from: handles.output)
+            let event = try await readEvent(from: handles.output)
+            // Published inside the exchange, so an unload queued behind it
+            // always clears it afterwards.
+            if event.generationID == request.requestID, event.kind == .ready {
+                inferenceMemory.withLock { $0 = event.currentMemoryBytes }
+                connection.withLock { $0.loadedDirectory = modelDirectory.standardizedFileURL }
+            }
+            return event
         }
         guard event.generationID == request.requestID, event.kind == .ready else {
             throw AppInferenceError.modelLoadFailed(
                 event.error ?? "decode service load failed")
         }
-        inferenceMemory.withLock { $0 = event.currentMemoryBytes }
-        connection.withLock { $0.loadedDirectory = modelDirectory.standardizedFileURL }
         onState(.ready(modelDirectory: modelDirectory, loadSeconds: 0))
     }
 
     public func unload() async {
-        guard let handles = currentHandles() else { return }
         let requestID = UUID()
         await pipeLock.withExchange { [self] in
+            // Read inside the exchange: a load that was starting the service
+            // has published its handles by now.
+            guard let handles = currentHandles() else { return }
             do {
                 try handles.input.write(contentsOf: DecodeFrameCodec.encode(
                     DecodeServiceCommand.unload(requestID)))
                 // Skip replies to earlier requests; the service answers in order.
                 for _ in 0..<64 {
                     let event = try await readEvent(from: handles.output)
-                    if event.generationID == requestID { break }
+                    if event.generationID == requestID, event.kind == .unloaded { break }
                 }
             } catch {}
+            connection.withLock { $0.loadedDirectory = nil }
+            inferenceMemory.withLock { $0 = nil }
         }
-        connection.withLock { $0.loadedDirectory = nil }
-        inferenceMemory.withLock { $0 = nil }
     }
 
     public func generate(_ request: AppGenerationRequest)
