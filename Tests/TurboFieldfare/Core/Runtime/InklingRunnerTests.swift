@@ -9,7 +9,8 @@ import Testing
 /// outputs, KV cache, expert activations).
 @Suite(.serialized) struct InklingRunnerTests {
 
-    @Test(arguments: [UInt64(0x1A4C_7011), 0xBEEF_0001, 0x2468_ACE0])
+    // Seeds whose routing has clear margins (see the margin check below).
+    @Test(arguments: [UInt64(0x1A4C_7017), 0xBEEF_0001, 0x1A4C_7014])
     func runnerMatchesCPUReferenceOverSeveralTokens(seed: UInt64) async throws {
         let toy = try InklingToy.build(seed: seed)
         defer { try? FileManager.default.removeItem(at: toy.root) }
@@ -29,7 +30,7 @@ import Testing
             let got = readHalf(logits, count: InklingToy.vocab)
             let want = reference.step(token: Int(token), position: position)
             let gpuRunner = try #require(runner as? InklingForwardRunner)
-            #expect(gpuRunner.lastRoutedExperts == reference.lastRoutedExperts,
+            #expect(expertSets(gpuRunner.lastRoutedExperts) == expertSets(reference.lastRoutedExperts),
                     "position \(position) experts gpu \(gpuRunner.lastRoutedExperts) cpu \(reference.lastRoutedExperts)")
             let finite = (0..<InklingToy.unpaddedVocab)
             let scale = finite.map { abs(want[$0]) }.max()!
@@ -43,7 +44,7 @@ import Testing
         #expect(runner.continuationPosition == tokens.count)
         // Expert choices near a tie may legitimately differ between FP paths;
         // the toy data must keep every routing decision clear.
-        #expect(reference.smallestRouterMargin > 2e-4,
+        #expect(reference.smallestRouterMargin > 5e-4,
                 "router margin \(reference.smallestRouterMargin) too small for a stable comparison")
         print("seed \(seed): worst |gpu - cpu| / logit scale \(worstRatio), "
               + "router margin \(reference.smallestRouterMargin)")
@@ -55,7 +56,7 @@ import Testing
     /// or run it as one chunk wider than the sliding window.
     @Test(arguments: [3, 7])
     func chunkedPrefillThenDecodeMatchesCPUReference(chunk: Int) async throws {
-        let toy = try InklingToy.build(seed: 0x1A4C_7011)
+        let toy = try InklingToy.build(seed: 0x1A4C_7017)
         defer { try? FileManager.default.removeItem(at: toy.root) }
         let ctx = try MetalContext()
         let model = try Model.load(directoryURL: toy.model, device: ctx.device, expecting: InklingToy.arch)
@@ -64,8 +65,18 @@ import Testing
         let prompt: [Int32] = [3, 17, 99, 42, 7, 200, 128]
         let reference = InklingReference(weights: toy.weights)
         var expected: [Float] = []
+        var expertsPerVisit: [Set<Int>] = []
         for (position, token) in prompt.enumerated() {
             expected = reference.step(token: Int(token), position: position)
+            if position % chunk == 0 { expertsPerVisit = [] }
+            for (visit, experts) in reference.lastRoutedExperts.enumerated() {
+                if visit == expertsPerVisit.count { expertsPerVisit.append([]) }
+                expertsPerVisit[visit].formUnion(experts)
+            }
+        }
+        if chunk == prompt.count {
+            // One chunk routes more distinct experts than one fetch batch.
+            #expect(expertsPerVisit.contains { $0.count > InklingKernels.maxSlots })
         }
 
         var progress: [Int] = []
@@ -74,14 +85,14 @@ import Testing
                                                      into: logits) { progress.append($0) }
         #expect(result == PrefillResult(newPosition: prompt.count, seed: .logitsWritten))
         #expect(progress == stride(from: chunk, to: prompt.count, by: chunk).map { $0 } + [prompt.count])
-        #expect(runner.lastRoutedExperts == reference.lastRoutedExperts)
+        #expect(expertSets(runner.lastRoutedExperts) == expertSets(reference.lastRoutedExperts))
         expectClose(readHalf(logits, count: InklingToy.vocab), expected, "prefill")
 
         try runner.prepareForContinuation(expectedPosition: prompt.count)
         #expect(throws: PrefillError.self) { try runner.prepareForContinuation(expectedPosition: 4) }
         try await runner.produce(token: 11, position: prompt.count, into: logits)
         let next = reference.step(token: 11, position: prompt.count)
-        #expect(runner.lastRoutedExperts == reference.lastRoutedExperts)
+        #expect(expertSets(runner.lastRoutedExperts) == expertSets(reference.lastRoutedExperts))
         expectClose(readHalf(logits, count: InklingToy.vocab), next, "decode after prefill")
 
         runner.reset()
@@ -108,6 +119,42 @@ import Testing
         await #expect(throws: PrefillError.self) { try await runner.produce(token: 1, position: 1, into: logits) }
         for p in 0..<4 { try await runner.produce(token: 1, position: p, into: logits) }
         await #expect(throws: PrefillError.self) { try await runner.produce(token: 1, position: 4, into: logits) }
+    }
+
+    /// A step that fails after earlier visits advanced their KV and conv
+    /// state blocks every continuation until `reset()`.
+    @Test func failedStepBlocksContinuationUntilReset() async throws {
+        let toy = try InklingToy.build(seed: 0xC1)
+        defer { try? FileManager.default.removeItem(at: toy.root) }
+        let ctx = try MetalContext()
+        let model = try Model.load(directoryURL: toy.model, device: ctx.device, expecting: InklingToy.arch)
+        let runner = try InklingForwardRunner(model: model, context: ctx, maxContext: 8, chunkTokens: 4)
+        let logits = try #require(ctx.device.makeBuffer(length: InklingToy.vocab * 2, options: .storageModeShared))
+
+        // The last layer's expert file opens lazily on its first visit, after
+        // every earlier visit has written its state for position 0.
+        let lastLayer = InklingToy.numLayers - 1
+        let file = toy.model.appendingPathComponent(
+            String(format: "packed_experts/layer_%02d.bin", lastLayer))
+        try FileManager.default.removeItem(at: file)
+        await #expect(throws: (any Error).self) { try await runner.produce(token: 2, position: 0, into: logits) }
+
+        // The cursor still reads 0; the failed step must still block it.
+        #expect(runner.continuationPosition == 0)
+        #expect(throws: PrefillError.self) { try runner.prepareForContinuation(expectedPosition: 0) }
+        await #expect(throws: PrefillError.self) { try await runner.produce(token: 2, position: 0, into: logits) }
+        await #expect(throws: PrefillError.self) {
+            _ = try await runner.prefillChunked(tokens: [2, 3][...], startPosition: 0, outputMode: .logits,
+                                                config: .defaultChunked, into: logits) { _ in }
+        }
+
+        runner.reset()
+        try runner.prepareForContinuation(expectedPosition: 0)
+    }
+
+    /// Expert order within top-k does not change the layer output.
+    private func expertSets(_ experts: [[Int]]) -> [Set<Int>] {
+        experts.map(Set.init)
     }
 
     private func readHalf(_ buffer: MTLBuffer, count: Int) -> [Float] {

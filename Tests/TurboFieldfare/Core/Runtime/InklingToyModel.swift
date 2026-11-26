@@ -8,14 +8,17 @@ import Foundation
 /// reference. The shape exercises every Inkling mechanism: a global layer
 /// with dynamic convs and log-scaled temperature, a looped core with message
 /// gates, block attention residuals, a sliding window small enough to wrap
-/// its ring buffer, and NVFP4 plus MXFP8 experts.
+/// its ring buffer, and NVFP4 plus MXFP8 experts. As in the production model
+/// the core spans two attention-residual blocks, so later passes carry a
+/// recorded block into the message bank; and with 12 experts at top-4 a
+/// prefill chunk needs more distinct experts than one fetch batch holds.
 enum InklingToy {
-    static let d = 128, numLayers = 6, heads = 2, kvHeads = 1, headDim = 64
+    static let d = 128, numLayers = 8, heads = 2, kvHeads = 1, headDim = 64
     static let dRel = 8, window = 4, relExtent = 6, convKernel = 4, blockSize = 2
-    static let coreStart = 2, coreEnd = 4, passes = 2
-    static let experts = 4, topK = 2, intermediate = 64, gateRank = 16
+    static let coreStart = 2, coreEnd = 6, passes = 2
+    static let experts = 12, topK = 4, intermediate = 64, gateRank = 16
     static let vocab = 256, unpaddedVocab = 250
-    static let globalLayers: Set<Int> = [3], mxfp8Layers: Set<Int> = [5]
+    static let globalLayers: Set<Int> = [3], mxfp8Layers: Set<Int> = [7]
     static let logFloor = 4, logAlpha = 0.1, eps = 1e-6
     static let qkThreshold = 22.627416997969522, relThreshold = 8.0
 
@@ -153,7 +156,7 @@ enum InklingToy {
             bf16(p + "post_attention_convolution.conv1d.weight", k + "post_attn_conv", [d, convKernel, 1], -0.4...0.4)
             f32(p + "mlp_input.query", k + "mlp_input", [d], -0.3...0.3)
             bf16(p + "post_attention_layernorm.weight", k + "post_attention_layernorm", [d], 0.8...1.2)
-            f32(p + "mlp.gate.weight", k + "router", [experts, d], -0.6...0.6)
+            f32(p + "mlp.gate.weight", k + "router", [experts, d], -1.2...1.2)
             f32(p + "mlp.gate.e_score_correction_bias", k + "router_bias", [experts], -0.05...0.05)
             appendExperts(prefix: p + "mlp.experts.", layer: L, mxfp8: mxfp8Layers.contains(L),
                           weights: weights, tensors: &tensors, rng: &rng)
