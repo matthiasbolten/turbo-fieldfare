@@ -88,6 +88,9 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
     private var inconsistent = false
     /// Committed command buffers whose errors are not yet checked.
     private var unchecked: [MTLCommandBuffer] = []
+    /// Distinct experts per fetch: the kernels' slot count, capped by the
+    /// model's expert cache slots per layer.
+    private let expertBatchLimit: Int
     /// Why the last `reset()` could not clear the state, if it failed.
     private var resetFailure: String?
     /// Experts routed at each layer visit of the last row of the last step
@@ -120,6 +123,11 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
                      && cfg.numKVHeads == cfg.numFullKVHeads,
                      "sliding and global attention shapes must agree")
         precondition(cfg.topKExperts <= InklingKernels.maxSlots)
+        guard model.expertSlotsPerLayer >= 1 else {
+            throw ModelError.indexCorrupt(detail: "the expert cache needs at least one slot per layer")
+        }
+        // One fetch holds at most what both the kernels and the cache can.
+        self.expertBatchLimit = min(InklingKernels.maxSlots, model.expertSlotsPerLayer)
 
         // Weights.
         func t(_ name: String) throws -> TensorView { try model.resident(name: name) }
@@ -337,6 +345,11 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
         guard startPosition + rows <= maxContext else {
             throw PrefillError.prefillCursorMismatch(
                 "positions up to \(startPosition + rows - 1) exceed maxContext \(maxContext)")
+        }
+        // The embedding lookup reads row `token` unchecked.
+        if let bad = tokens.first(where: { $0 < 0 || Int($0) >= cfg.vocabSize }) {
+            throw PrefillError.prefillCursorMismatch(
+                "token id \(bad) is outside the embedding table (\(cfg.vocabSize) rows)")
         }
         inconsistent = true
         let missingEncoders = kernels.missingEncoders
@@ -614,7 +627,7 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
     }
 
     /// Routed experts for every row: each distinct expert is fetched once and
-    /// applied to all rows that chose it, at most `maxSlots` experts at a time
+    /// applied to all rows that chose it, at most `expertBatchLimit` at a time
     /// (the next fetch may reuse their cache slots, so each batch completes
     /// first). Leaves `moeOut[t, :]` (FP32).
     private func runExperts(layer L: Int, weights w: LayerWeights, rows: Int) async throws {
@@ -630,7 +643,7 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
         var written = 0
         var batchStart = 0
         while batchStart < distinct.count {
-            let batch = Array(distinct[batchStart..<min(batchStart + InklingKernels.maxSlots, distinct.count)])
+            let batch = Array(distinct[batchStart..<min(batchStart + expertBatchLimit, distinct.count)])
             batchStart += batch.count
             let tIO = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
             let blobs = try await model.fetchRoutedExperts(layer: L, experts: batch)

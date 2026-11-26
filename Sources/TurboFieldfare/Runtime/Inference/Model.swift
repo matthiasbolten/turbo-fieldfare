@@ -29,6 +29,13 @@ public struct Model {
     public let device: MTLDevice
     public let config: ArchConfig
     public let streamingMode: ExpertStreamingMode
+
+    /// Cache slots per layer: the most distinct experts one fetch may hold.
+    public var expertSlotsPerLayer: Int {
+        switch streamingMode {
+        case .pread(let slotCount): slotCount
+        }
+    }
     public let expertCachePolicy: ExpertCachePolicy
     public let integrityPolicy: ModelIntegrityPolicy
     public var modelID: String { manifest.modelID }

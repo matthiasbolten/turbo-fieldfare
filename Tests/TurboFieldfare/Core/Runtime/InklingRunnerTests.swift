@@ -54,12 +54,15 @@ import Testing
     /// attention and convs) then decode, against the token-by-token CPU
     /// pass. Chunk sizes 3 and 7 split the 7-token prompt into three chunks
     /// or run it as one chunk wider than the sliding window.
-    @Test(arguments: [3, 7])
-    func chunkedPrefillThenDecodeMatchesCPUReference(chunk: Int) async throws {
+    /// Two cache slots per layer force batches of two and evictions between
+    /// them (a public caller may configure fewer slots than the kernels').
+    @Test(arguments: [(3, 16), (7, 16), (7, 2)])
+    func chunkedPrefillThenDecodeMatchesCPUReference(chunk: Int, slots: Int) async throws {
         let toy = try InklingToy.build(seed: 0x1A4C_7017)
         defer { try? FileManager.default.removeItem(at: toy.root) }
         let ctx = try MetalContext()
-        let model = try Model.load(directoryURL: toy.model, device: ctx.device, expecting: InklingToy.arch)
+        let model = try Model.load(directoryURL: toy.model, device: ctx.device, expecting: InklingToy.arch,
+                                   streamingMode: .pread(slotCount: slots))
         let runner = try InklingForwardRunner(model: model, context: ctx, maxContext: 32, chunkTokens: chunk)
         let logits = try #require(ctx.device.makeBuffer(length: InklingToy.vocab * 2, options: .storageModeShared))
         let prompt: [Int32] = [3, 17, 99, 42, 7, 200, 128]
@@ -150,6 +153,24 @@ import Testing
 
         runner.reset()
         try runner.prepareForContinuation(expectedPosition: 0)
+    }
+
+    /// Ids outside the embedding table are rejected before any GPU work and
+    /// leave the runner usable.
+    @Test func outOfRangeTokenIdsAreRejected() async throws {
+        let toy = try InklingToy.build(seed: 0xC2)
+        defer { try? FileManager.default.removeItem(at: toy.root) }
+        let ctx = try MetalContext()
+        let model = try Model.load(directoryURL: toy.model, device: ctx.device, expecting: InklingToy.arch)
+        let runner = try InklingForwardRunner(model: model, context: ctx, maxContext: 8, chunkTokens: 4)
+        let logits = try #require(ctx.device.makeBuffer(length: InklingToy.vocab * 2, options: .storageModeShared))
+
+        for bad in [Int32(-1), Int32(InklingToy.vocab)] {
+            await #expect(throws: PrefillError.self) { try await runner.produce(token: bad, position: 0, into: logits) }
+        }
+        try runner.prepareForContinuation(expectedPosition: 0)
+        try await runner.produce(token: 2, position: 0, into: logits)
+        #expect(runner.continuationPosition == 1)
     }
 
     /// Expert order within top-k does not change the layer output.

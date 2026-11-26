@@ -139,6 +139,7 @@ public actor ServerModelSession: ServerInferenceBackend {
             throw GFTokenizerError.missingToolTemplate
         }
         let tokenizer = try await GFTokenizer.load(from: tokenizerFolder)
+        try tokenizer.requireDialect(of: ManifestReader.peekFamily(directoryURL: modelDirectory))
         let context = try MetalContext()
         let runtime = RuntimeConfiguration(forceLogitsHead: true)
         let model = try Model.load(

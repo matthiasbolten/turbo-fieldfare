@@ -6,6 +6,11 @@ public enum GFTokenizerError: Error, CustomStringConvertible {
     case invalidChatTemplate(String)
     case missingToolTemplate
     case unsupportedForDialect(String)
+    /// The model directory needs its own tokenizer (only Gemma 4 has a
+    /// pretrained fallback).
+    case missingTokenizer(family: String)
+    /// The tokenizer's chat dialect does not belong to the model family.
+    case dialectMismatch(family: String, dialect: String)
 
     public var description: String {
         switch self {
@@ -15,6 +20,10 @@ public enum GFTokenizerError: Error, CustomStringConvertible {
             return "installed tokenizer is missing chat_template.jinja; reinstall the model"
         case .unsupportedForDialect(let operation):
             return "operation is not supported for this tokenizer's chat dialect: \(operation)"
+        case .missingTokenizer(let family):
+            return "\(family) model has no tokenizer/ sidecar; reinstall the model"
+        case .dialectMismatch(let family, let dialect):
+            return "tokenizer uses the \(dialect) chat format, which does not belong to a \(family) model"
         }
     }
 }
@@ -89,10 +98,35 @@ public struct GFTokenizer: @unchecked Sendable {
 
     public static func load(forModelDirectory modelDirectory: URL,
                             environment: [String: String] = ProcessInfo.processInfo.environment) async throws -> GFTokenizer {
+        // An unreadable manifest is reported by the model load itself.
+        let family = try? ManifestReader.peekFamily(directoryURL: modelDirectory)
+        let tokenizer: GFTokenizer
         if let folder = tokenizerFolder(forModelDirectory: modelDirectory, environment: environment) {
-            return try await load(from: folder)
+            tokenizer = try await load(from: folder)
+        } else if family == nil || family == .gemma4 {
+            tokenizer = try await load()
+        } else {
+            throw GFTokenizerError.missingTokenizer(family: family!.rawValue)
         }
-        return try await load()
+        if let family { try tokenizer.requireDialect(of: family) }
+        return tokenizer
+    }
+
+    /// The chat dialect each model family is trained on.
+    public static func dialect(of family: ModelFamily) -> ChatDialect {
+        switch family {
+        case .gemma4: .gemma
+        case .qwen36: .chatml
+        case .inkling2: .inkling
+        }
+    }
+
+    /// Throws unless this tokenizer frames prompts for `family`; a tokenizer
+    /// of another family changes prompt framing and stop ids.
+    public func requireDialect(of family: ModelFamily) throws {
+        guard dialect == Self.dialect(of: family) else {
+            throw GFTokenizerError.dialectMismatch(family: family.rawValue, dialect: dialect.rawValue)
+        }
     }
 
     public static func tokenizerFolder(forModelDirectory modelDirectory: URL,
