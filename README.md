@@ -64,10 +64,10 @@ your prompt, and press **Generate**.
 
 | Metric          | Value                                                                                                                    |
 | --------------- | ------------------------------------------------------------------------------------------------------------------------ |
-| Models          | Gemma 4 26B-A4B IT (26B total, ~3.88B active per token) and Qwen 3.6 35B-A3B (35B total, ~3B active per token)           |
+| Models          | Gemma 4 26B-A4B IT (26B total, ~3.88B active per token), Qwen 3.6 35B-A3B (35B total, ~3B active per token) and Inkling 2 Mini (text only, unbenchmarked) |
 | Weights         | MLX affine 4-bit, group 64; 8-bit router; 4-bit shared and routed experts                                                |
 | Memory          | ~2 GB of weights and 4K KV cache for Gemma 4; ~1.45 GB for Qwen 3.6                                                      |
-| Storage         | About 14.3 GB installed for Gemma 4; about 19.6 GB for Qwen 3.6                                                          |
+| Storage         | About 14.3 GB installed for Gemma 4; about 19.6 GB for Qwen 3.6; about 16.7 GB for Inkling 2 Mini                        |
 | Hardware        | Apple Silicon Mac; 8 GB of RAM                                                                                            |
 | Platform        | macOS 26, Metal 4, Swift 6.2                                                                                             |
 | M2 measured decode | [5.1-6.3 tok/s](docs/BENCHMARKS.md#m2-measured-decode) on an 8 GB M2 MacBook Air |
@@ -102,7 +102,7 @@ The Swift package exposes six products:
 - macOS 26 with Metal 4
 - Xcode 26 and Swift 6.2 or newer
 - Enough free storage for the model installation: ~14.3 GB for Gemma 4,
-  ~19.6 GB for Qwen 3.6
+  ~19.6 GB for Qwen 3.6, ~16.7 GB for Inkling 2 Mini
 - An internet connection for the first model install
 
 The package is arm64-only. Older macOS and Metal versions are not supported.
@@ -377,28 +377,39 @@ Rerunning all three with 16 GB pinned elsewhere — leaving an ~8 GB working set
 output, so Qwen 3.6 holds the same bounded-memory contract as Gemma 4 while
 using about 0.7 GB less. Its install needs about 19.6 GB of disk.
 
-### Inkling 2 Mini (in progress)
+### Inkling 2 Mini
 
-Support for
-[Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) is
-being added from the pinned `mlx-community/Inkling-2-Mini-4bit` checkpoint,
-text only. It is a 24-layer looped transformer: layers 6-17 run three times
-(48 layer applications per token), with 128 routed experts (top-8) per layer.
-The routed experts keep the source's NVFP4 (layers 0-19) and MXFP8 (layers
-20-23) formats. See the [implementation plan](docs/INKLING2_PLAN.md).
-
-The installer already handles it; the forward pass does not exist yet, so
-the CLI, server and app refuse to generate with it. Check the sizes and free
-space without downloading the weights:
+TurboFieldfare also runs
+[Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) from
+the pinned `mlx-community/Inkling-2-Mini-4bit` checkpoint, text only. It is a
+24-layer looped transformer: layers 6-17 run three times (48 layer
+applications per token), with 128 routed experts (top-8) per layer. The routed
+experts keep the source's NVFP4 (layers 0-19) and MXFP8 (layers 20-23)
+formats. The install downloads about 16.7 GB and needs about 16.7 GB of disk;
+the vision tower is omitted. See the [implementation plan](docs/INKLING2_PLAN.md).
 
 ```bash
 swift run -c release TurboFieldfareRepack \
   --model inkling2 \
   --output scratch/inkling2.gturbo \
-  --dry-run
+  --overwrite
+swift run -c release TurboFieldfareCLI \
+  --model scratch/inkling2.gturbo \
+  --messages-file messages.json \
+  --reasoning-effort low
 ```
 
-The install downloads about 17.0 GB and needs about 16.7 GB of disk.
+Inkling thinks before it answers. The thinking effort follows the pinned chat
+template: `none`, `minimal`, `low`, `medium`, `high` (the default), `xhigh`,
+`max`, or a number from 0 to 0.99. The app offers it as **Thinking effort**
+in the inspector and streams the thinking into a collapsible section above
+the answer; the CLI writes it to stderr and keeps stdout for the answer; the
+server takes `reasoning_effort` and returns the thinking as
+`reasoning_content`. The server serves Inkling as `inkling-2-mini`.
+
+The forward pass is validated against a CPU reference on a small synthetic
+model. Logits of the production checkpoint have not yet been compared with
+mlx-lm, and no benchmark has been measured.
 
 ### Future work
 

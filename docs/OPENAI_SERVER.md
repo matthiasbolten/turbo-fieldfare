@@ -134,7 +134,20 @@ Chat Completions supports JSON and Server-Sent Events responses. Set
 Requests may contain system, developer, user, assistant, and tool messages.
 Supported options include `temperature`, `top_p`, `top_k`,
 `repetition_penalty`, `seed`, `stop`, `max_tokens`,
-`max_completion_tokens`, and function-tool fields.
+`max_completion_tokens`, `reasoning_effort`, and function-tool fields.
+
+## Reasoning (Inkling 2 Mini)
+
+Inkling thinks before it answers. `reasoning_effort` sets how long: one of
+the pinned template's levels (`none`, `minimal`, `low`, `medium`, `high`,
+`xhigh`, `max`) or a number from 0 to 0.99. The default is `high`, the
+template's. Gemma and Qwen accept the field and ignore it.
+
+The thinking is returned apart from the answer, as `reasoning_content` in the
+assistant message and in streamed deltas; `content` holds only the answer.
+Clients send the history back without it, as with other reasoning models.
+Thinking tokens count toward `max_completion_tokens`, so allow room for them
+at higher efforts.
 
 The server supports one model and one choice. It does not support the Responses
 API, legacy Completions, embeddings, multimodal input, structured output,

@@ -434,7 +434,7 @@ affine Layouts (die gepinnten Modelle sind gleichmäßig), `textParts` im
 semantischen Prompt-Cache von Gemma/Qwen, die Modellanzeige bei selbst
 gewähltem Verzeichnis und die Bezeichnungen der CLI-Phasen.
 
-### Phase 5 – Produktintegration
+### Phase 5 – Produktintegration – erledigt
 
 - App: Descriptor `inkling2` (Name „Inkling 2 Mini 4-bit“), Picker-Eintrag,
   Regler für die Denktiefe, Darstellung des Reasoning-Abschnitts.
@@ -442,6 +442,22 @@ gewähltem Verzeichnis und die Bezeichnungen der CLI-Phasen.
   dem Request, `reasoning_content` in der Antwort.
 - CLI: Dialekt-Erkennung über das Manifest, optional `--reasoning-effort`.
 - Doku: README, `SYSTEM_DESIGN.md`, `RUNTIME_CONTROLS.md`, Benchmarks.
+
+Umgesetzt:
+
+- Die Generierungsschleife liefert Denktext als eigenes `.reasoning`-Event,
+  getrennt von Antworttext und Stop-Strings.
+- App: Inkling 2 Mini steht im Picker. Der Inspector zeigt für ein
+  installiertes Inkling-Modell „Thinking effort“ (Template-Stufen, Default
+  `high`, pro Modellverzeichnis gespeichert). Der Denktext streamt live in
+  einen einklappbaren Bereich über der Antwort; das Decode-Service-Protokoll
+  trägt dafür `reasoningDelta` und `reasoningEffort`.
+- Server: `reasoning_effort` (Stufe oder 0…0,99; bei Gemma und Qwen
+  ignoriert); der Denktext kommt als `reasoning_content` in Message und
+  Stream-Deltas. Modell-ID `inkling-2-mini`.
+- CLI: `--reasoning-effort` für `--messages-file`; Denktext auf stderr.
+- Doku: README, `OPENAI_SERVER.md`, `RUNTIME_CONTROLS.md`, `SYSTEM_DESIGN.md`.
+  Benchmarks folgen in Phase 6.
 
 ### Phase 6 – Validierung und Performance
 

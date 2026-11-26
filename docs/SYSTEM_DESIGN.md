@@ -255,6 +255,17 @@ defensive boundary. The server instead parses complete native
 on malformed output. CLI `--prompt` bypasses chat framing for raw completion
 and reproducible comparisons.
 
+Each model family uses its own pinned template, chosen from the manifest and
+checked against the tokenizer's dialect: Gemma 4's, Qwen's ChatML, and
+Inkling 2's section format (`<|message_user|>`, `<|message_model|>`,
+`<|content_text|>`, ...). Inkling prompts carry a thinking-effort entry, and
+an Inkling turn interleaves thinking, answer text and tool-call JSON. The
+generation loop follows those sections token by token: answer text goes to
+the detokenizer and stop strings, thinking text to a separate stream that the
+app shows in a collapsible section, the CLI writes to stderr and the server
+returns as `reasoning_content`. Inkling stops on
+`<|content_model_end_sampling|>`.
+
 ## Prefill
 
 The production profile handles up to 128 prompt tokens at a time. Execution
@@ -437,9 +448,16 @@ references lead to the supporting code and tests.
 
 ## Scope and limitations
 
-The runtime supports text-only generation from two pinned instruction
-checkpoints, Gemma 4 26B-A4B and Qwen 3.6 35B-A3B. Both source models support
-image input; TurboFieldfare omits both vision towers.
+The runtime supports text-only generation from three pinned instruction
+checkpoints, Gemma 4 26B-A4B, Qwen 3.6 35B-A3B and Inkling 2 Mini. All three
+source models support image input; TurboFieldfare omits their vision towers.
+
+Inkling 2 Mini is a looped transformer (layers 6-17 run three times, 48 layer
+applications per token) with attention-residual blocks, a message bank
+between passes, and routed experts in their source NVFP4 and MXFP8 formats.
+Its forward pass is checked against a CPU reference on a synthetic model;
+production-checkpoint logits have not yet been compared with mlx-lm and no
+benchmark exists. See the [implementation plan](INKLING2_PLAN.md).
 
 Qwen 3.6 is selected from `manifest.json -> arch.family`. It is a hybrid of 30
 gated-DeltaNet linear-attention layers and 10 gated full-attention layers, with
@@ -455,7 +473,7 @@ needs about 19.6 GB of disk against Gemma's 14.3 GB. Acceptance evidence covers
 The Mac app offers 4K, 8K, 16K, 32K, and 64K context lengths. Published app
 and CLI acceptance evidence covers up to 4K. Vision input, training,
 fine-tuning, server batching, remote serving, and general model support are
-outside the current scope. The runtime supports the two architectures above by
+outside the current scope. The runtime supports the three architectures above by
 explicit enumeration — each with its own pinned checkpoint, compile-time
 baseline, and manifest contract — rather than by discovering arbitrary
 checkpoints. The optional HTTP server is loopback-only, owns one
