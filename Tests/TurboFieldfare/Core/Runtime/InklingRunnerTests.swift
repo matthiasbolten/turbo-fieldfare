@@ -155,6 +155,19 @@ import Testing
         try runner.prepareForContinuation(expectedPosition: 0)
     }
 
+    /// A resident tensor stored with another dtype than its kernel reads is
+    /// rejected when the runner binds it, not misread on the GPU.
+    @Test(arguments: ["forget_gate_proj.weight", "mlp.gate.weight", "final_input.query"])
+    func residentTensorsWithOtherDtypesAreRejected(_ suffix: String) async throws {
+        let toy = try InklingToy.build(seed: 0xC3, storeAsBF16: [suffix])
+        defer { try? FileManager.default.removeItem(at: toy.root) }
+        let ctx = try MetalContext()
+        let model = try Model.load(directoryURL: toy.model, device: ctx.device, expecting: InklingToy.arch)
+        #expect(throws: ModelError.self) {
+            _ = try InklingForwardRunner(model: model, context: ctx, maxContext: 8)
+        }
+    }
+
     /// Ids outside the embedding table are rejected before any GPU work and
     /// leave the runner usable.
     @Test func outOfRangeTokenIdsAreRejected() async throws {

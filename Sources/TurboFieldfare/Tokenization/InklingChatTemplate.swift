@@ -182,14 +182,19 @@ enum InklingChatTemplate {
                 throw GFTokenizerError.invalidChatTemplate(
                     "assistant name \(name) does not match its tool call \(call.name)")
             }
-            out += try renderToolCall(name: call.name, arguments: call.arguments)
+            out += try renderToolCall(name: call.name, arguments: call.arguments,
+                                      argumentsJSON: call.argumentsJSON)
         }
         return out + Marks.endSamplingMark
     }
 
     /// `<|message_model|>NAME<|content_invoke_tool_json|>{"name":…,"args":{…}}<|end_message|>`,
-    /// with argument keys in case-sensitive sorted order.
-    static func renderToolCall(name: String, arguments: JSONValue) throws -> String {
+    /// with argument keys in case-sensitive sorted order (`dictsort`). Values
+    /// are serialized like `tojson` without `sort_keys`: nested objects keep
+    /// their member order from `argumentsJSON` when it encodes `arguments`;
+    /// otherwise their keys are sorted.
+    static func renderToolCall(name: String, arguments: JSONValue,
+                               argumentsJSON: String? = nil) throws -> String {
         let args: [String: JSONValue]
         switch arguments {
         case .object(let object): args = object
@@ -197,8 +202,15 @@ enum InklingChatTemplate {
         default:
             throw GFTokenizerError.invalidChatTemplate("tool call arguments must be an object")
         }
+        var ordered: [String: InklingOrderedJSON] = [:]
+        if let argumentsJSON,
+           case .object(let members)? = try? InklingOrderedJSON.parse(argumentsJSON),
+           InklingOrderedJSON.object(members).value == arguments {
+            ordered = Dictionary(uniqueKeysWithValues: members)
+        }
         let body = try InklingJSON.sortedKeys(args).map { key in
-            try InklingJSON.string(.string(key)) + ":" + InklingJSON.string(args[key]!)
+            try InklingJSON.string(.string(key)) + ":"
+                + (ordered[key].map { try $0.serialized() } ?? InklingJSON.string(args[key]!))
         }.joined(separator: ",")
         return Marks.messageModelMark + name + Marks.contentInvokeToolJSONMark
             + "{\"name\":" + (try InklingJSON.string(.string(name))) + ",\"args\":{" + body + "}}"
@@ -280,5 +292,119 @@ enum InklingJSON {
             }
         }
         out += "\""
+    }
+}
+
+/// JSON text parsed with object member order kept, for `tojson` without
+/// `sort_keys` (Python dicts preserve insertion order). Scalars decode as
+/// `JSONValue` and serialize through `InklingJSON`; duplicate keys are
+/// rejected, so the caller falls back to sorted keys.
+indirect enum InklingOrderedJSON: Equatable {
+    case object([(String, InklingOrderedJSON)])
+    case array([InklingOrderedJSON])
+    case scalar(JSONValue)
+
+    static func == (lhs: Self, rhs: Self) -> Bool { lhs.value == rhs.value }
+
+    var value: JSONValue {
+        switch self {
+        case .object(let members):
+            return .object(Dictionary(members.map { ($0.0, $0.1.value) }, uniquingKeysWith: { _, last in last }))
+        case .array(let values): return .array(values.map(\.value))
+        case .scalar(let value): return value
+        }
+    }
+
+    func serialized() throws -> String {
+        switch self {
+        case .object(let members):
+            return "{" + (try members.map { try InklingJSON.string(.string($0.0)) + ":" + $0.1.serialized() }
+                .joined(separator: ",")) + "}"
+        case .array(let values):
+            return "[" + (try values.map { try $0.serialized() }.joined(separator: ",")) + "]"
+        case .scalar(let value):
+            return try InklingJSON.string(value)
+        }
+    }
+
+    struct Malformed: Error {}
+
+    static func parse(_ text: String) throws -> InklingOrderedJSON {
+        let bytes = Array(text.utf8)
+        var index = 0
+        let value = try parseValue(bytes, &index, depth: 0)
+        skipSpace(bytes, &index)
+        guard index == bytes.count else { throw Malformed() }
+        return value
+    }
+
+    private static func skipSpace(_ b: [UInt8], _ i: inout Int) {
+        while i < b.count, [0x20, 0x09, 0x0A, 0x0D].contains(b[i]) { i += 1 }
+    }
+
+    private static func parseValue(_ b: [UInt8], _ i: inout Int, depth: Int) throws -> InklingOrderedJSON {
+        guard depth < 256 else { throw Malformed() }
+        skipSpace(b, &i)
+        guard i < b.count else { throw Malformed() }
+        switch b[i] {
+        case UInt8(ascii: "{"):
+            i += 1
+            var members: [(String, InklingOrderedJSON)] = []
+            var keys = Set<String>()
+            skipSpace(b, &i)
+            if i < b.count, b[i] == UInt8(ascii: "}") { i += 1; return .object([]) }
+            while true {
+                skipSpace(b, &i)
+                guard case .scalar(.string(let key)) = try parseScalar(b, &i), keys.insert(key).inserted else {
+                    throw Malformed()
+                }
+                skipSpace(b, &i)
+                guard i < b.count, b[i] == UInt8(ascii: ":") else { throw Malformed() }
+                i += 1
+                members.append((key, try parseValue(b, &i, depth: depth + 1)))
+                skipSpace(b, &i)
+                guard i < b.count else { throw Malformed() }
+                if b[i] == UInt8(ascii: ",") { i += 1; continue }
+                guard b[i] == UInt8(ascii: "}") else { throw Malformed() }
+                i += 1
+                return .object(members)
+            }
+        case UInt8(ascii: "["):
+            i += 1
+            var values: [InklingOrderedJSON] = []
+            skipSpace(b, &i)
+            if i < b.count, b[i] == UInt8(ascii: "]") { i += 1; return .array([]) }
+            while true {
+                values.append(try parseValue(b, &i, depth: depth + 1))
+                skipSpace(b, &i)
+                guard i < b.count else { throw Malformed() }
+                if b[i] == UInt8(ascii: ",") { i += 1; continue }
+                guard b[i] == UInt8(ascii: "]") else { throw Malformed() }
+                i += 1
+                return .array(values)
+            }
+        default:
+            return try parseScalar(b, &i)
+        }
+    }
+
+    /// A string, number or literal token, decoded by `JSONDecoder`.
+    private static func parseScalar(_ b: [UInt8], _ i: inout Int) throws -> InklingOrderedJSON {
+        guard i < b.count else { throw Malformed() }
+        let start = i
+        if b[i] == UInt8(ascii: "\"") {
+            i += 1
+            while i < b.count, b[i] != UInt8(ascii: "\"") {
+                i += b[i] == UInt8(ascii: "\\") ? 2 : 1
+            }
+            guard i < b.count else { throw Malformed() }
+            i += 1
+        } else {
+            let delimiters: Set<UInt8> = [0x20, 0x09, 0x0A, 0x0D, UInt8(ascii: ","),
+                                          UInt8(ascii: "}"), UInt8(ascii: "]"), UInt8(ascii: ":")]
+            while i < b.count, !delimiters.contains(b[i]) { i += 1 }
+            guard i > start else { throw Malformed() }
+        }
+        return .scalar(try JSONDecoder().decode(JSONValue.self, from: Data(b[start..<i])))
     }
 }

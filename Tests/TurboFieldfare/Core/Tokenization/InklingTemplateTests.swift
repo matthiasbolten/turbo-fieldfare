@@ -202,6 +202,30 @@ struct InklingTemplateTests {
         #expect(!emptyText.contains("<|message_model|><|content_text|>"))
     }
 
+    /// The template sorts only top-level argument keys (`dictsort`); nested
+    /// values go through `tojson` without `sort_keys`, keeping the member
+    /// order of the JSON the client sent.
+    @Test("Nested tool arguments keep their member order")
+    func nestedArgumentOrder() throws {
+        let raw = #"{"z": 1, "opts": {"z": true, "a": [{"y": 1, "b": 2}]}, "a": "x"}"#
+        let arguments = try JSONDecoder().decode(JSONValue.self, from: Data(raw.utf8))
+        let ordered = try InklingChatTemplate.renderToolCall(name: "f", arguments: arguments, argumentsJSON: raw)
+        #expect(ordered.contains(#"{"name":"f","args":{"a":"x","opts":{"z":true,"a":[{"y":1,"b":2}]},"z":1}}"#),
+                "\(ordered)")
+
+        // Without JSON text, or with text that encodes other arguments, keys are sorted.
+        let sorted = #"{"name":"f","args":{"a":"x","opts":{"a":[{"b":2,"y":1}],"z":true},"z":1}}"#
+        #expect(try InklingChatTemplate.renderToolCall(name: "f", arguments: arguments).contains(sorted))
+        #expect(try InklingChatTemplate.renderToolCall(name: "f", arguments: arguments,
+                                                       argumentsJSON: #"{"a":"other"}"#).contains(sorted))
+        #expect(try InklingChatTemplate.renderToolCall(name: "f", arguments: arguments,
+                                                       argumentsJSON: #"{"a":"x","a":"x"}"#).contains(sorted))
+
+        // The text's formatting is not part of the call's identity.
+        #expect(GFTokenizer.HistoricalToolCall(id: "c", name: "f", arguments: arguments, argumentsJSON: raw)
+                == GFTokenizer.HistoricalToolCall(id: "c", name: "f", arguments: arguments))
+    }
+
     @Test("JSON follows Python json.dumps(ensure_ascii=False, compact)")
     func canonicalJSON() throws {
         #expect(try InklingJSON.string(.string("a\"b\\c\nd\u{01}é/")) == "\"a\\\"b\\\\c\\nd\\u0001é/\"")

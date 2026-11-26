@@ -129,8 +129,37 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
         // One fetch holds at most what both the kernels and the cache can.
         self.expertBatchLimit = min(InklingKernels.maxSlots, model.expertSlotsPerLayer)
 
-        // Weights.
-        func t(_ name: String) throws -> TensorView { try model.resident(name: name) }
+        // Weights. Each tensor is checked against what its kernel reads
+        // (dtype byte 0 = U32, 1 = BF16, 3 = FP32), so a checkpoint converted
+        // with other dtypes fails here instead of being misread on the GPU.
+        let D = cfg.hiddenSize, K = ink.sconvKernelSize, rank = ink.loopGateRank
+        let kvDim = cfg.numKVHeads * cfg.headDim, qDim = cfg.numHeads * cfg.headDim
+        func typed(_ name: String, dtype: UInt8, count: Int?) throws -> TensorView {
+            let view = try model.resident(name: name)
+            let size = dtype == 1 ? 2 : 4
+            let dims = [view.shape.0, view.shape.1, view.shape.2, view.shape.3].filter { $0 > 0 }
+            let elements = dims.reduce(1) { $0 * Int($1) }
+            guard view.dtype == dtype, view.scaleLength == 0,
+                  Int(view.length) == elements * size,
+                  count.map({ $0 == elements }) ?? true else {
+                throw ModelError.indexCorrupt(detail:
+                    "\(name): dtype \(view.dtype), shape \(dims), \(view.length) bytes; the kernel reads "
+                    + "\(dtype == 1 ? "BF16" : "FP32")\(count.map { " x \($0)" } ?? "")")
+            }
+            return view
+        }
+        func f32(_ name: String, _ count: Int? = nil) throws -> TensorView { try typed(name, dtype: 3, count: count) }
+        func bf16(_ name: String, _ count: Int? = nil) throws -> TensorView { try typed(name, dtype: 1, count: count) }
+        /// MLX affine 4-bit projection `[out, in]` with scales and biases.
+        func q4(_ name: String, out: Int, in inFeatures: Int, view given: TensorView? = nil) throws -> TensorView {
+            let view = try given ?? model.resident(name: name)
+            guard view.dtype == 0, view.scaleLength > 0, view.biasLength == view.scaleLength,
+                  Int(view.length) * 2 == out * inFeatures else {
+                throw ModelError.indexCorrupt(detail:
+                    "\(name): \(view.length) bytes (dtype \(view.dtype)); the kernel reads 4-bit affine [\(out), \(inFeatures)]")
+            }
+            return view
+        }
         let coreRange = ink.loopCoreStart..<ink.loopCoreEnd
         var layers: [LayerWeights] = []
         for L in 0..<cfg.numLayers {
@@ -138,36 +167,38 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
             let a = p + "self_attn."
             let global = cfg.layerIsFull(L)
             let gates = coreRange.contains(L) ? try ["q", "k", "v", "mlp"].map { g in
-                (down: try t(p + "\(g)_message_gate.down_proj.weight"),
-                 forget: try t(p + "\(g)_message_gate.forget_gate_proj.weight"),
-                 message: try t(p + "\(g)_message_gate.message_gate_proj.weight"))
+                (down: try bf16(p + "\(g)_message_gate.down_proj.weight", rank * 2 * D),
+                 forget: try f32(p + "\(g)_message_gate.forget_gate_proj.weight", D * rank),
+                 message: try f32(p + "\(g)_message_gate.message_gate_proj.weight", D * rank))
             } : []
             let expert = model.packedExpertsLayout.expert(layer: L, expert: 0)
             func off(_ key: String) -> UInt32 { UInt32(expert.subTensors[key]?.offset ?? 0) }
             layers.append(LayerWeights(
                 global: global,
                 inputNorms: global
-                    ? try ["q", "k", "v"].map { try t(p + "\($0)_input_layernorm.weight") }
-                    : [try t(p + "input_layernorm.weight")],
-                attentionQuery: L > 0 ? try t(p + "attention_input.query") : nil,
+                    ? try ["q", "k", "v"].map { try bf16(p + "\($0)_input_layernorm.weight", D) }
+                    : [try bf16(p + "input_layernorm.weight", D)],
+                attentionQuery: L > 0 ? try f32(p + "attention_input.query") : nil,
                 messageGates: gates,
-                q: try t(a + "q_proj.weight"), k: try t(a + "k_proj.weight"),
-                v: try t(a + "v_proj.weight"), r: try t(a + "r_proj.weight"),
-                gate: try t(a + "gate_proj.weight"), sink: try t(a + "sink_proj.weight"),
-                o: try t(a + "o_proj.weight"),
-                qClipScale: try t(a + "q_l2_clip.scale"),
-                relClipScale: try t(a + "rel_l2_clip.scale"),
-                relProj: try t(a + "rel_logits_proj.proj"),
-                kConv: try t(a + (global ? "k_sconv.static_weight" : "k_sconv.conv1d.weight")),
-                vConv: try t(a + (global ? "v_sconv.static_weight" : "v_sconv.conv1d.weight")),
-                kDynProj: global ? try t(a + "k_sconv.weight_proj.weight") : nil,
-                vDynProj: global ? try t(a + "v_sconv.weight_proj.weight") : nil,
-                postAttentionConv: try t(p + "post_attention_convolution.conv1d.weight"),
-                postMLPConv: try t(p + "post_mlp_convolution.conv1d.weight"),
-                mlpQuery: try t(p + "mlp_input.query"),
-                postAttentionNorm: try t(p + "post_attention_layernorm.weight"),
-                router: try t(p + "mlp.gate.weight"),
-                routerBias: try t(p + "mlp.gate.e_score_correction_bias"),
+                q: try q4(a + "q_proj.weight", out: qDim, in: D), k: try q4(a + "k_proj.weight", out: kvDim, in: D),
+                v: try q4(a + "v_proj.weight", out: kvDim, in: D),
+                r: try q4(a + "r_proj.weight", out: cfg.numHeads * ink.dRel, in: D),
+                gate: try q4(a + "gate_proj.weight", out: qDim, in: D),
+                sink: try q4(a + "sink_proj.weight", out: cfg.numHeads, in: D),
+                o: try q4(a + "o_proj.weight", out: D, in: qDim),
+                qClipScale: try bf16(a + "q_l2_clip.scale"),
+                relClipScale: try bf16(a + "rel_l2_clip.scale"),
+                relProj: try bf16(a + "rel_logits_proj.proj"),
+                kConv: try bf16(a + (global ? "k_sconv.static_weight" : "k_sconv.conv1d.weight"), kvDim * K),
+                vConv: try bf16(a + (global ? "v_sconv.static_weight" : "v_sconv.conv1d.weight"), kvDim * K),
+                kDynProj: global ? try q4(a + "k_sconv.weight_proj.weight", out: cfg.numKVHeads * K, in: D) : nil,
+                vDynProj: global ? try q4(a + "v_sconv.weight_proj.weight", out: cfg.numKVHeads * K, in: D) : nil,
+                postAttentionConv: try bf16(p + "post_attention_convolution.conv1d.weight", D * K),
+                postMLPConv: try bf16(p + "post_mlp_convolution.conv1d.weight", D * K),
+                mlpQuery: try f32(p + "mlp_input.query"),
+                postAttentionNorm: try bf16(p + "post_attention_layernorm.weight", D),
+                router: try f32(p + "mlp.gate.weight", cfg.numExperts * D),
+                routerBias: try f32(p + "mlp.gate.e_score_correction_bias", cfg.numExperts),
                 buckets: global ? ink.relExtent : cfg.slidingWindow,
                 expertOffsets: InklingExpertOffsets(
                     gateUpWeights: off("gate_up"), gateUpScales: off("gate_up_scales"),
@@ -177,10 +208,11 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
                 expertFormat: model.packedExpertsLayout.layers[L].quant))
         }
         self.layers = layers
-        self.embedNorm = try t("language_model.model.embed_norm.weight")
+        self.embedNorm = try bf16("language_model.model.embed_norm.weight", D)
         self.finalNorm = model.finalNorm
-        self.finalQuery = try t("language_model.model.final_input.query")
-        self.messageQueries = try t("language_model.model.message_input.query")
+        self.finalQuery = try f32("language_model.model.final_input.query")
+        self.messageQueries = try f32("language_model.model.message_input.query")
+        _ = try q4("lm_head", out: cfg.vocabSize, in: D, view: model.lmHead)
 
         // Visit schedule.
         var visits: [Visit] = (0..<ink.loopCoreStart).map {
@@ -207,8 +239,7 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
             return b
         }
         let rows = chunkTokens
-        let hd = cfg.headDim, kvDim = cfg.numKVHeads * hd, qDim = cfg.numHeads * hd
-        let K = ink.sconvKernelSize, D = cfg.hiddenSize, coreCount = coreRange.count
+        let hd = cfg.headDim, coreCount = coreRange.count
         var kCaches: [MTLBuffer] = [], vCaches: [MTLBuffer] = [], capacities: [Int] = []
         var convStates: [[MTLBuffer]] = []
         for visit in visits {

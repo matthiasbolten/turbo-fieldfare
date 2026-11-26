@@ -386,11 +386,22 @@ public struct GFTokenizer: @unchecked Sendable {
         public let id: String
         public let name: String
         public let arguments: JSONValue
+        /// The arguments as JSON text, when known. Inkling's template keeps
+        /// the member order of nested objects, which `arguments` (a Swift
+        /// dictionary) has lost.
+        public let argumentsJSON: String?
 
-        public init(id: String, name: String, arguments: JSONValue) {
+        public init(id: String, name: String, arguments: JSONValue, argumentsJSON: String? = nil) {
             self.id = id
             self.name = name
             self.arguments = arguments
+            self.argumentsJSON = argumentsJSON
+        }
+
+        /// Equal when the calls are: the JSON text's formatting is not part of
+        /// the call (the server's semantic prompt-cache match relies on this).
+        public static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.id == rhs.id && lhs.name == rhs.name && lhs.arguments == rhs.arguments
         }
     }
 
