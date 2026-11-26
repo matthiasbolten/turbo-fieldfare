@@ -19,12 +19,14 @@ final class LogitSoftcapSoftmax {
 
     /// Encodes the kernel onto `commandBuffer`. `logits` and `probs` are FP16
     /// buffers of length `v`. Gemma 4 uses `softcap=30.0`.
+    /// Returns false when Metal provided no encoder (nothing was encoded).
+    @discardableResult
     func encode(commandBuffer: MTLCommandBuffer,
                        logits: MTLBuffer,
                        probs: MTLBuffer,
                        v: UInt32,
-                       softcap: Float = 30.0) {
-        guard let enc = commandBuffer.makeComputeCommandEncoder() else { return }
+                       softcap: Float = 30.0) -> Bool {
+        guard let enc = commandBuffer.makeComputeCommandEncoder() else { return false }
         enc.setComputePipelineState(pso)
         enc.setBuffer(logits, offset: 0, index: 0)
         enc.setBuffer(probs,  offset: 0, index: 1)
@@ -38,6 +40,7 @@ final class LogitSoftcapSoftmax {
         let tgSize   = MTLSize(width: threadsPerGroup, height: 1, depth: 1)
         enc.dispatchThreads(gridSize, threadsPerThreadgroup: tgSize)
         enc.endEncoding()
+        return true
     }
 }
 
@@ -59,7 +62,9 @@ final class Sample {
 
     /// Encodes the sampler. `probs` is an FP16 buffer of length `v`. `outToken`
     /// must point at storage for one UInt32. The seed is the full 64-bit PRNG
-    /// state — tests pass identical seeds to assert determinism.
+    /// state — tests pass identical seeds to assert determinism. Returns
+    /// false when Metal provided no encoder.
+    @discardableResult
     func encode(commandBuffer: MTLCommandBuffer,
                        probs: MTLBuffer,
                        outToken: MTLBuffer,
@@ -68,8 +73,8 @@ final class Sample {
                        topK: UInt32 = 0,
                        topP: Float = 1.0,
                        seed: UInt64,
-                       position: UInt32 = 0) {
-        guard let enc = commandBuffer.makeComputeCommandEncoder() else { return }
+                       position: UInt32 = 0) -> Bool {
+        guard let enc = commandBuffer.makeComputeCommandEncoder() else { return false }
         enc.setComputePipelineState(pso)
         enc.setBuffer(probs,    offset: 0, index: 0)
         enc.setBuffer(outToken, offset: 0, index: 1)
@@ -91,6 +96,7 @@ final class Sample {
         let tgSize   = MTLSize(width: threadsPerGroup, height: 1, depth: 1)
         enc.dispatchThreads(gridSize, threadsPerThreadgroup: tgSize)
         enc.endEncoding()
+        return true
     }
 }
 enum SampleTopK64Error: Error {
@@ -159,15 +165,20 @@ final class SampleTopK64 {
         self.stage2Indices = stage2Indices
     }
 
+    /// Returns false unless all three stages were encoded; a skipped stage
+    /// would let the last one pick from stale candidates.
+    @discardableResult
     public func encode(commandBuffer: MTLCommandBuffer,
                        probs: MTLBuffer,
                        outToken: MTLBuffer,
                        temperature: Float,
                        topP: Float,
-                       seed: UInt64) {
+                       seed: UInt64) -> Bool {
         let threads = MTLSize(width: 256, height: 1, depth: 1)
+        var stages = 0
 
         if let enc = commandBuffer.makeComputeCommandEncoder() {
+            stages += 1
             enc.setComputePipelineState(stage1PSO)
             enc.setBuffer(probs, offset: 0, index: 0)
             enc.setBuffer(stage1Values, offset: 0, index: 1)
@@ -180,6 +191,7 @@ final class SampleTopK64 {
         }
 
         if let enc = commandBuffer.makeComputeCommandEncoder() {
+            stages += 1
             enc.setComputePipelineState(reducePSO)
             enc.setBuffer(stage1Values, offset: 0, index: 0)
             enc.setBuffer(stage1Indices, offset: 0, index: 1)
@@ -193,6 +205,7 @@ final class SampleTopK64 {
         }
 
         if let enc = commandBuffer.makeComputeCommandEncoder() {
+            stages += 1
             enc.setComputePipelineState(finalPSO)
             enc.setBuffer(stage2Values, offset: 0, index: 0)
             enc.setBuffer(stage2Indices, offset: 0, index: 1)
@@ -209,5 +222,6 @@ final class SampleTopK64 {
                                      threadsPerThreadgroup: threads)
             enc.endEncoding()
         }
+        return stages == 3
     }
 }

@@ -77,6 +77,8 @@ final class PrefillInt4QMM {
         self.pso = try context.pipeline("prefill_dequant_int4_qmm_f16_block")
     }
 
+    /// Returns false when Metal provided no encoder (nothing was encoded).
+    @discardableResult
     func encode(commandBuffer: MTLCommandBuffer,
                        weights: MTLBuffer, weightsOffset: Int = 0,
                        scales: MTLBuffer, scalesOffset: Int = 0,
@@ -85,10 +87,10 @@ final class PrefillInt4QMM {
                        y: MTLBuffer, yOffset: Int = 0,
                        t: Int,
                        n: Int,
-                       k: Int) {
+                       k: Int) -> Bool {
         precondition(k % Quantization.groupSize == 0,
                      "K must be a multiple of \(Quantization.groupSize)")
-        guard let enc = commandBuffer.makeComputeCommandEncoder() else { return }
+        guard let enc = commandBuffer.makeComputeCommandEncoder() else { return false }
         enc.setComputePipelineState(pso)
         enc.setBuffer(weights, offset: weightsOffset, index: 0)
         enc.setBuffer(scales, offset: scalesOffset, index: 1)
@@ -105,5 +107,6 @@ final class PrefillInt4QMM {
             MTLSize(width: (n + 7) / 8, height: (t + 7) / 8, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 8, height: 8, depth: 1))
         enc.endEncoding()
+        return true
     }
 }

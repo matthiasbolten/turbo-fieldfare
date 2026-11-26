@@ -19,6 +19,8 @@ final class EmbedLookupInt4 {
     /// Encodes the lookup. `table`, `scales`, `biases` typically live inside
     /// one resident blob — pass that buffer with the per-region offsets.
     /// Pass `outScale = 1.0` to write the raw dequantized row.
+    /// Returns false when Metal provided no encoder (nothing was encoded).
+    @discardableResult
     func encode(commandBuffer: MTLCommandBuffer,
                        table:  MTLBuffer, tableOffset:  Int = 0,
                        scales: MTLBuffer, scalesOffset: Int = 0,
@@ -26,10 +28,10 @@ final class EmbedLookupInt4 {
                        out:    MTLBuffer, outOffset: Int = 0,
                        tokenId: UInt32,
                        d: UInt32,
-                       outScale: Float) {
+                       outScale: Float) -> Bool {
         precondition(d % UInt32(Quantization.groupSize) == 0,
                      "D must be a multiple of \(Quantization.groupSize)")
-        guard let enc = commandBuffer.makeComputeCommandEncoder() else { return }
+        guard let enc = commandBuffer.makeComputeCommandEncoder() else { return false }
         enc.setComputePipelineState(pso)
         enc.setBuffer(table,  offset: tableOffset,  index: 0)
         enc.setBuffer(scales, offset: scalesOffset, index: 1)
@@ -47,5 +49,6 @@ final class EmbedLookupInt4 {
         let tgSize   = MTLSize(width: threadsPerGroup, height: 1, depth: 1)
         enc.dispatchThreads(gridSize, threadsPerThreadgroup: tgSize)
         enc.endEncoding()
+        return true
     }
 }

@@ -91,6 +91,9 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
     /// Distinct experts per fetch: the kernels' slot count, capped by the
     /// model's expert cache slots per layer.
     private let expertBatchLimit: Int
+    /// False once an embedding or projection dispatch of the current step
+    /// got no compute encoder (those kernels are shared with other runners).
+    private var sharedEncoded = true
     /// Why the last `reset()` could not clear the state, if it failed.
     private var resetFailure: String?
     /// Experts routed at each layer visit of the last row of the last step
@@ -384,19 +387,20 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
         }
         inconsistent = true
         let missingEncoders = kernels.missingEncoders
+        sharedEncoded = true
         let D = d, eps = Float(ink.rmsNormEps)
         let blockStride = rows * D          // elements between block sources
 
         // Embedding.
-        var cb = ctx.queue.makeCommandBuffer()!
+        var cb = try commandBuffer()
         let emb = model.embedding
         for (row, token) in tokens.enumerated() {
-            embedLookup.encode(commandBuffer: cb,
+            sharedEncoded = embedLookup.encode(commandBuffer: cb,
                                table: emb.buffer, tableOffset: Int(emb.offset),
                                scales: emb.buffer, scalesOffset: Int(emb.scaleOffset),
                                biases: emb.buffer, biasesOffset: Int(emb.biasOffset),
                                out: embHalf, outOffset: row * D * 2,
-                               tokenId: UInt32(bitPattern: token), d: UInt32(D), outScale: 1)
+                               tokenId: UInt32(bitPattern: token), d: UInt32(D), outScale: 1) && sharedEncoded
         }
         kernels.encodeRMSNormHalfToFloat(commandBuffer: cb, x: embHalf, gamma: view(embedNorm),
                                          out: hidden, d: D, rows: rows, eps: eps)
@@ -410,10 +414,10 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
                 if pass == 0 {
                     // Remember the prelude output every pass restarts from.
                     preludeBlocks = blockCount
-                    copy(hidden, to: preludeHidden, bytes: rows * floatRow)
+                    try copy(hidden, to: preludeHidden, bytes: rows * floatRow)
                 } else {
-                    prepareMessages(preludeBlocks: preludeBlocks, blockCount: blockCount, rows: rows)
-                    copy(preludeHidden, to: hidden, bytes: rows * floatRow)
+                    try prepareMessages(preludeBlocks: preludeBlocks, blockCount: blockCount, rows: rows)
+                    try copy(preludeHidden, to: hidden, bytes: rows * floatRow)
                     blockCount = preludeBlocks
                 }
             }
@@ -424,7 +428,7 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
         if let logits {
             let tHead = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
             let last = rows - 1
-            cb = ctx.queue.makeCommandBuffer()!
+            cb = try commandBuffer()
             kernels.encodeRMSNorm(commandBuffer: cb, x: hidden, xOffset: last * floatRow, out: blocks,
                                   outOffset: (blockCount * blockStride + last * D) * 4, d: D, eps: 1e-6)
             kernels.encodeDepthAttention(commandBuffer: cb, sources: blocks,
@@ -442,9 +446,9 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
             counters.headNanos &+= clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - tHead
         }
         try drain()
-        guard kernels.missingEncoders == missingEncoders else {
+        guard kernels.missingEncoders == missingEncoders, sharedEncoded else {
             throw PrefillError.prefillCursorMismatch(
-                "\(kernels.missingEncoders - missingEncoders) dispatches had no compute encoder")
+                "a dispatch had no compute encoder; the step's output is incomplete")
         }
         position = startPosition + rows
         inconsistent = false
@@ -453,13 +457,13 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
     /// Bank for the next pass, per row: the blocks recorded after the previous
     /// pass's first core block plus rms(hidden); one depth attention per core
     /// layer gives its four messages (query, key, value, MLP).
-    private func prepareMessages(preludeBlocks: Int, blockCount: Int, rows: Int) {
+    private func prepareMessages(preludeBlocks: Int, blockCount: Int, rows: Int) throws {
         let D = d, blockBytes = rows * floatRow
         let first = preludeBlocks + 1
         let carried = max(blockCount - first, 0)
-        let cb = ctx.queue.makeCommandBuffer()!
+        let cb = try commandBuffer()
         if carried > 0 {
-            let blit = cb.makeBlitCommandEncoder()!
+            let blit = try blitEncoder(cb)
             blit.copy(from: blocks, sourceOffset: first * blockBytes, to: bank,
                       destinationOffset: 0, size: carried * blockBytes)
             blit.endEncoding()
@@ -492,7 +496,7 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
         let messageBase = visit.messageIndex.map { $0 * rows * 4 * floatRow }
 
         let tCb1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
-        let cb = ctx.queue.makeCommandBuffer()!
+        let cb = try commandBuffer()
 
         // Attention input: depth attention over the blocks and rms(h).
         kernels.encodeRMSNorm(commandBuffer: cb, x: hidden, out: blocks,
@@ -647,7 +651,7 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
 
         try await runExperts(layer: L, weights: w, rows: rows)
 
-        let cb2 = ctx.queue.makeCommandBuffer()!
+        let cb2 = try commandBuffer()
         kernels.encodeToHalf(commandBuffer: cb2, x: moeOut, out: moeHalf, count: rows * D)
         kernels.encodeShortConvStatic(commandBuffer: cb2, x: moeHalf, inputIsFloat: false,
                                       w: w.postMLPConv.buffer, wOffset: Int(w.postMLPConv.offset),
@@ -688,7 +692,7 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
                 written += 1
             }
             let tCb = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
-            let cb = ctx.queue.makeCommandBuffer()!
+            let cb = try commandBuffer()
             let slots = blobs.map { (buffer: $0.buffer, offset: Int($0.offset)) }
             kernels.encodeExpertGroupedGateUp(
                 commandBuffer: cb, format: w.expertFormat, slots: slots, offsets: w.expertOffsets,
@@ -720,19 +724,21 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
     /// decode path), the prefill QMM for a chunk.
     private func project(_ cb: MTLCommandBuffer, _ t: TensorView, x: MTLBuffer, y: MTLBuffer,
                          rows: Int, outFeatures: Int, inFeatures: Int) {
+        let encoded: Bool
         if rows == 1 {
-            int4.encode(commandBuffer: cb,
+            encoded = int4.encode(commandBuffer: cb,
                         weights: t.buffer, weightsOffset: Int(t.offset),
                         scales: t.buffer, scalesOffset: Int(t.scaleOffset),
                         biases: t.buffer, biasesOffset: Int(t.biasOffset),
                         x: x, y: y, m: UInt32(outFeatures), n: UInt32(inFeatures))
         } else {
-            qmm.encode(commandBuffer: cb,
+            encoded = qmm.encode(commandBuffer: cb,
                        weights: t.buffer, weightsOffset: Int(t.offset),
                        scales: t.buffer, scalesOffset: Int(t.scaleOffset),
                        biases: t.buffer, biasesOffset: Int(t.biasOffset),
                        x: x, y: y, t: rows, n: outFeatures, k: inFeatures)
         }
+        if !encoded { sharedEncoded = false }
     }
 
     /// Synchronous wait, callable from the async step.
@@ -740,12 +746,28 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
         cb.waitUntilCompleted()
     }
 
-    private func copy(_ source: MTLBuffer, to destination: MTLBuffer, bytes: Int) {
-        let cb = ctx.queue.makeCommandBuffer()!
-        let blit = cb.makeBlitCommandEncoder()!
+    private func copy(_ source: MTLBuffer, to destination: MTLBuffer, bytes: Int) throws {
+        let cb = try commandBuffer()
+        let blit = try blitEncoder(cb)
         blit.copy(from: source, sourceOffset: 0, to: destination, destinationOffset: 0, size: bytes)
         blit.endEncoding()
         submit(cb)
+    }
+
+    /// Metal can return no command buffer or encoder (device loss); the
+    /// step then fails instead of trapping.
+    private func commandBuffer() throws -> MTLCommandBuffer {
+        guard let cb = ctx.queue.makeCommandBuffer() else {
+            throw PrefillError.prefillCursorMismatch("Metal returned no command buffer")
+        }
+        return cb
+    }
+
+    private func blitEncoder(_ cb: MTLCommandBuffer) throws -> MTLBlitCommandEncoder {
+        guard let blit = cb.makeBlitCommandEncoder() else {
+            throw PrefillError.prefillCursorMismatch("Metal returned no blit encoder")
+        }
+        return blit
     }
 
     private func submit(_ cb: MTLCommandBuffer) {

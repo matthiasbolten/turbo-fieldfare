@@ -266,6 +266,10 @@ private func sampleOnce(scratch: RawCompletionScratch, context: MetalContext,
     scratch.sampler.sample(commandBuffer: cb, logits: scratch.logits, probs: scratch.probs,
                            history: history, config: config, position: position,
                            outToken: scratch.outToken)
+    guard scratch.sampler.lastEncodingComplete else {
+        cb.commit(); cb.waitUntilCompleted()
+        throw GeneratorError.samplingFailed("a sampling stage had no compute encoder")
+    }
     cb.commit(); cb.waitUntilCompleted()
     if let error = cb.error {
         throw GeneratorError.samplingFailed(error.localizedDescription)

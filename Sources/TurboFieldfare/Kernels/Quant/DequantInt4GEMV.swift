@@ -47,6 +47,8 @@ final class DequantInt4GEMV {
         self.specializedPipelines = specializedPipelines
     }
 
+    /// Returns false when Metal provided no encoder (nothing was encoded).
+    @discardableResult
     func encode(commandBuffer: MTLCommandBuffer,
                 weights: MTLBuffer,
                 weightsOffset: Int = 0,
@@ -59,14 +61,14 @@ final class DequantInt4GEMV {
                 y: MTLBuffer,
                 yOffset: Int = 0,
                 m: UInt32,
-                n: UInt32) {
+                n: UInt32) -> Bool {
         precondition(n % UInt32(Quantization.groupSize) == 0,
                      "N must be a multiple of \(Quantization.groupSize)")
         // The kernel reads packed weights through a `ushort*`; the repacker
         // guarantees two-byte sub-tensor alignment but not four-byte alignment.
         precondition(weightsOffset % 2 == 0,
                      "dequant_int4_gemv_simd needs a 2-aligned weightsOffset, got \(weightsOffset)")
-        guard let encoder = commandBuffer.makeComputeCommandEncoder() else { return }
+        guard let encoder = commandBuffer.makeComputeCommandEncoder() else { return false }
         encoder.setComputePipelineState(
             specializedPipelines[Shape(m: m, n: n)] ?? pipeline)
         encoder.setBuffer(weights, offset: weightsOffset, index: 0)
@@ -90,5 +92,6 @@ final class DequantInt4GEMV {
         encoder.dispatchThreadgroups(threadgroupCount,
                                      threadsPerThreadgroup: threadgroupSize)
         encoder.endEncoding()
+        return true
     }
 }

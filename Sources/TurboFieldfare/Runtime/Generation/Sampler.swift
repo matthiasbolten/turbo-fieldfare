@@ -121,21 +121,21 @@ final class Sampler {
                                           penalty: config.repetitionPenalty)
         }
 
-        softcap.encode(commandBuffer: commandBuffer,
-                       logits: logits, probs: probs, v: v, softcap: logitSoftcap)
+        var encoded = softcap.encode(commandBuffer: commandBuffer,
+                                     logits: logits, probs: probs, v: v, softcap: logitSoftcap)
 
         let isGreedy = config.temperature == 0
         let seed = Self.seedFor(config: config, position: position)
         if config.temperature > 0,
            config.topK == 64 {
-            topK64Kernel.encode(commandBuffer: commandBuffer,
+            encoded = encoded && topK64Kernel.encode(commandBuffer: commandBuffer,
                                 probs: probs,
                                 outToken: outToken,
                                 temperature: config.temperature,
                                 topP: config.topP ?? 1.0,
                                 seed: seed)
         } else {
-            sampleKernel.encode(commandBuffer: commandBuffer,
+            encoded = encoded && sampleKernel.encode(commandBuffer: commandBuffer,
                                 probs: probs, outToken: outToken, v: v,
                                 temperature: isGreedy ? 0.0 : config.temperature,
                                 topK: UInt32(config.topK ?? 0),
@@ -144,9 +144,14 @@ final class Sampler {
                                 position: UInt32(position))
         }
 
+        lastEncodingComplete = encoded
         if appliedPenalty { return .hostPenalty }
         return isGreedy ? .greedyGPU : .gpuSampled
     }
+
+    /// False when a stage of the last `sample` call got no encoder: the
+    /// token it writes may come from stale probabilities or candidates.
+    private(set) var lastEncodingComplete = true
 
     // MARK: - Repetition penalty (host, in place)
 
