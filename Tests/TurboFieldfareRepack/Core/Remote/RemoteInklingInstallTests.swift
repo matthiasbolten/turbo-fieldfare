@@ -79,6 +79,56 @@ extension RemotePayloadCopyTests {
     #expect(verify.unexpectedEntries.isEmpty)
   }
 
+  @Test(arguments: ["none", "quant", "global-scale"])
+  func inklingVerificationRejectsUnusableExpertMetadata(_ damage: String) async throws {
+    let snapshotDir = tmpDirForRemote("inkling-verify-snap")
+    let output = tmpPathForRemote("inkling-verify")
+    defer { cleanUpRemote([snapshotDir, output]) }
+    let snapshot = try SyntheticSnapshot.buildInkling(at: snapshotDir, seed: 0x7E57)
+    resetFakeHF()
+    FakeHFURLProtocol.files = try remoteFiles(snapshotDir: snapshotDir, snap: snapshot,
+                                              includeRequiredTokenizer: true,
+                                              includeOptionalTokenizer: false)
+    _ = try await RemoteStreamingRepacker(
+      options: remoteOptions(outputDir: output, session: fakeHFSession())).run()
+    _ = try VerifiedInstallTool.run(options: VerifyInstallOptions(inputGTurbo: output))
+
+    // Damage layer 0's metadata, keeping the manifest hash consistent.
+    let layoutPath = (output as NSString).appendingPathComponent("packed_experts/layout.json")
+    var layout = try jsonObject(output, "packed_experts/layout.json")
+    var layers = layout["layers"] as! [[String: Any]]
+    if damage == "quant" {
+      layers[0]["quant"] = nil
+    } else if damage == "global-scale" {
+      var experts = layers[0]["experts"] as! [[String: Any]]
+      for i in experts.indices {
+        var tensors = experts[i]["tensors"] as! [String: Any]
+        tensors["gate_up_global_scale"] = nil
+        experts[i]["tensors"] = tensors
+      }
+      layers[0]["experts"] = experts
+    }
+    layout["layers"] = layers
+    let data = try JSONSerialization.data(withJSONObject: layout, options: [.sortedKeys])
+    try data.write(to: URL(fileURLWithPath: layoutPath))
+    var manifest = try jsonObject(output, "manifest.json")
+    var files = manifest["files"] as! [String: Any]
+    files["packed_experts/layout.json"] = ["size": data.count,
+                                           "sha256": try Sha256Stream.hashFile(path: layoutPath)]
+    manifest["files"] = files
+    try JSONSerialization.data(withJSONObject: manifest, options: [.sortedKeys])
+      .write(to: URL(fileURLWithPath: (output as NSString).appendingPathComponent("manifest.json")))
+
+    if damage == "none" {
+      // Control: rewriting layout and manifest alone keeps the install valid.
+      _ = try VerifiedInstallTool.run(options: VerifyInstallOptions(inputGTurbo: output))
+    } else {
+      #expect(throws: RepackError.self) {
+        _ = try VerifiedInstallTool.run(options: VerifyInstallOptions(inputGTurbo: output))
+      }
+    }
+  }
+
   private func jsonObject(_ root: String, _ relative: String) throws -> [String: Any] {
     let data = try Data(contentsOf: URL(fileURLWithPath:
       (root as NSString).appendingPathComponent(relative)))

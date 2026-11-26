@@ -2,6 +2,12 @@ import Foundation
 
 struct SubTensorEntry: Sendable, Equatable {
     let offset: UInt64    // relative to the expert blob's start
+    let size: UInt64
+
+    init(offset: UInt64, size: UInt64 = 0) {
+        self.offset = offset
+        self.size = size
+    }
 }
 
 struct ExpertEntry: Sendable {
@@ -42,6 +48,25 @@ public struct ExpertQuantFormat: Sendable, Equatable {
 
     /// What layouts without a per-layer `quant` entry (Gemma, Qwen) use.
     public static let legacyAffine4 = ExpertQuantFormat(mode: .affine, bits: 4, groupSize: 64)
+
+    /// Sub-tensors every expert of a microscaled layer must carry.
+    var requiredRoles: [String] {
+        switch mode {
+        case .affine: []
+        case .nvfp4: ["gate_up", "gate_up_scales", "gate_up_global_scale",
+                      "down", "down_scales", "down_global_scale"]
+        case .mxfp8: ["gate_up", "gate_up_scales", "down", "down_scales"]
+        }
+    }
+
+    /// The bit width and group size the kernels implement for the mode.
+    var isSupported: Bool {
+        switch mode {
+        case .affine: true
+        case .nvfp4: bits == 4 && groupSize == 16
+        case .mxfp8: bits == 8 && groupSize == 32
+        }
+    }
 }
 
 struct LayerLayout: Sendable {
@@ -136,7 +161,7 @@ enum PackedExpertsLayoutReader {
                 for (role, t) in tensorsObj {
                     guard
                         let toff = (t["offset"] as? NSNumber)?.uint64Value,
-                        t["size"] is NSNumber,
+                        let tsize = (t["size"] as? NSNumber)?.uint64Value,
                         t["dtype"] is String,
                         t["shape"] is [Int]
                     else {
@@ -145,7 +170,7 @@ enum PackedExpertsLayoutReader {
                     if let bits = t["bits"], !(bits is Int) {
                         throw ModelError.indexCorrupt(detail: "layout.json: malformed tensor bits \(role)")
                     }
-                    subTensors[role] = SubTensorEntry(offset: toff)
+                    subTensors[role] = SubTensorEntry(offset: toff, size: tsize)
                 }
                 let expertID = expertObj["expert"] as? Int ?? experts.compactMap { $0 }.count
                 guard expertID >= 0 && expertID < expertsPerLayer else {
@@ -189,17 +214,55 @@ enum PackedExpertsLayoutReader {
             } else {
                 quant = .legacyAffine4
             }
+            let layerExperts = experts.map { $0! }
+            try validateMicroscaled(layer: layerIdx, experts: layerExperts,
+                                    quant: quant, stride: layerStride)
             layers.append(LayerLayout(layer: layerIdx,
                                       file: file,
-                                      experts: experts.map { $0! },
+                                      experts: layerExperts,
                                       expertStride: layerStride,
                                       quant: quant))
+        }
+
+        // Consumers index `layers` by layer number.
+        layers.sort { $0.layer < $1.layer }
+        for (position, layer) in layers.enumerated() where layer.layer != position {
+            throw ModelError.indexCorrupt(
+                detail: "layout.json: layer ids must be unique and start at 0 (found \(layer.layer) at \(position))")
+        }
+        guard layers.count <= numLayers else {
+            throw ModelError.indexCorrupt(detail: "layout.json: more layers than numLayers")
         }
 
         return PackedExpertsLayout(expertStride: expertStride,
                                    numLayers: numLayers,
                                    expertsPerLayer: expertsPerLayer,
                                    layers: layers)
+    }
+
+    /// Microscaled (NVFP4 / MXFP8) layers: supported bit width and group,
+    /// every required sub-tensor present inside the stride, and the same
+    /// sub-tensor offsets in every expert (kernels read expert 0's).
+    private static func validateMicroscaled(layer: Int, experts: [ExpertEntry],
+                                            quant: ExpertQuantFormat, stride: UInt64) throws {
+        guard quant.mode != .affine else { return }
+        guard quant.isSupported else {
+            throw ModelError.indexCorrupt(
+                detail: "layout.json: layer \(layer) \(quant.mode.rawValue) with \(quant.bits) bits "
+                    + "and group \(quant.groupSize) is not supported")
+        }
+        guard let reference = experts.first?.subTensors else { return }
+        for role in quant.requiredRoles {
+            guard let entry = reference[role], entry.size > 0,
+                  entry.offset.addingReportingOverflow(entry.size).partialValue <= stride else {
+                throw ModelError.indexCorrupt(
+                    detail: "layout.json: layer \(layer) \(quant.mode.rawValue) expert lacks a valid \(role)")
+            }
+        }
+        for expert in experts where expert.subTensors != reference {
+            throw ModelError.indexCorrupt(
+                detail: "layout.json: layer \(layer) expert \(expert.expert) sub-tensor offsets differ")
+        }
     }
 
     private static func metadataFileSize(_ url: URL) throws -> UInt64 {

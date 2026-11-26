@@ -475,6 +475,15 @@ extension Model {
             device: device)
 
         let layout = try PackedExpertsLayoutReader.load(directoryURL: directoryURL)
+        if expecting.family == .inkling2 {
+            // Inkling experts are always microscaled; a missing per-layer
+            // format would silently fall back to affine.
+            guard layout.layers.count == expecting.numLayers,
+                  layout.layers.allSatisfy({ $0.quant.mode == .nvfp4 || $0.quant.mode == .mxfp8 }) else {
+                throw ModelError.indexCorrupt(
+                    detail: "layout.json: every Inkling layer needs an nvfp4 or mxfp8 quant entry")
+            }
+        }
         if resolvedIntegrityPolicy == .sizeCheckTrustedReceipt {
             let receiptStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
             try validateTrustedReceiptLayerLayout(directoryURL: directoryURL,

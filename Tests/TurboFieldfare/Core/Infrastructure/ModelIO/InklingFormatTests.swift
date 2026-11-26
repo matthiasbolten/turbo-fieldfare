@@ -94,6 +94,33 @@ import Testing
         }
     }
 
+    @Test(arguments: ["bits", "global-scale", "offsets"])
+    func layoutReaderRejectsUnusableMicroscaledLayers(_ problem: String) throws {
+        let quant: [String: Any] = problem == "bits"
+            ? ["mode": "nvfp4", "bits": 8, "groupSize": 16]
+            : ["mode": "nvfp4", "bits": 4, "groupSize": 16]
+        let dir = try writeLayout(layers: [["expertStride": 16_384, "quant": quant]], topStride: 16_384,
+                                  experts: 2, omitGlobalScale: problem == "global-scale",
+                                  shiftSecondExpert: problem == "offsets")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        #expect(throws: ModelError.self) { _ = try PackedExpertsLayoutReader.load(directoryURL: dir) }
+    }
+
+    @Test func layoutReaderIndexesLayersByID() throws {
+        let nv: [String: Any] = ["expertStride": 16_384, "quant": ["mode": "nvfp4", "bits": 4, "groupSize": 16]]
+        let mx: [String: Any] = ["expertStride": 32_768, "quant": ["mode": "mxfp8", "bits": 8, "groupSize": 32]]
+        let swapped = try writeLayout(layers: [mx, nv], topStride: 32_768, layerIDs: [1, 0])
+        defer { try? FileManager.default.removeItem(at: swapped) }
+        let layout = try PackedExpertsLayoutReader.load(directoryURL: swapped)
+        #expect(layout.layers.map(\.layer) == [0, 1])
+        #expect(layout.layers[0].quant.mode == .nvfp4)
+        #expect(layout.layers[1].quant.mode == .mxfp8)
+
+        let duplicate = try writeLayout(layers: [nv, nv], topStride: 16_384, layerIDs: [0, 0])
+        defer { try? FileManager.default.removeItem(at: duplicate) }
+        #expect(throws: ModelError.self) { _ = try PackedExpertsLayoutReader.load(directoryURL: duplicate) }
+    }
+
     // MARK: - Helpers
 
     /// Encode a manifest with the installer's own writer for `arch` and no
@@ -139,23 +166,43 @@ import Testing
         return dir
     }
 
-    /// Two-layer, one-expert layout.json; `layers[i]` adds per-layer fields.
-    private func writeLayout(layers: [[String: Any]], topStride: UInt64) throws -> URL {
+    /// Sub-tensors of a microscaled expert at 64-byte offsets.
+    private static func microscaledTensors(globalScale: Bool, shift: Int = 0) -> [String: Any] {
+        var roles = ["gate_up", "gate_up_scales", "down", "down_scales"]
+        if globalScale { roles += ["gate_up_global_scale", "down_global_scale"] }
+        var tensors: [String: Any] = [:]
+        for (i, role) in roles.enumerated() {
+            tensors[role] = ["offset": i * 64 + shift, "size": 32, "dtype": "U8", "shape": [32]]
+        }
+        return tensors
+    }
+
+    /// Layout.json with one layer per entry of `layers` and `experts`
+    /// experts each; `layers[i]` adds per-layer fields, and microscaled
+    /// layers get their sub-tensors (`shiftSecondExpert` moves expert 1's).
+    private func writeLayout(layers: [[String: Any]], topStride: UInt64, experts: Int = 1,
+                             omitGlobalScale: Bool = false, shiftSecondExpert: Bool = false,
+                             layerIDs: [Int]? = nil) throws -> URL {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("inkling-layout-\(UUID().uuidString)", isDirectory: true)
-        let experts = dir.appendingPathComponent("packed_experts", isDirectory: true)
-        try FileManager.default.createDirectory(at: experts, withIntermediateDirectories: true)
+        let packedDir = dir.appendingPathComponent("packed_experts", isDirectory: true)
+        try FileManager.default.createDirectory(at: packedDir, withIntermediateDirectories: true)
         var layerEntries: [[String: Any]] = []
         for (index, extra) in layers.enumerated() {
+            let stride = (extra["expertStride"] as? Int).map(UInt64.init) ?? topStride
+            let mode = (extra["quant"] as? [String: Any])?["mode"] as? String
+            let expertEntries: [[String: Any]] = (0..<experts).map { e in
+                let tensors: [String: Any] = mode == nil || mode == "affine"
+                    ? ["down": ["offset": 0, "size": 16, "dtype": "U32", "shape": [4, 4]]]
+                    : Self.microscaledTensors(globalScale: mode == "nvfp4" && !omitGlobalScale,
+                                              shift: shiftSecondExpert && e == 1 ? 64 : 0)
+                return ["expert": e, "offset": UInt64(e) * stride, "size": stride, "tensors": tensors]
+            }
+            let id = layerIDs?[index] ?? index
             var entry: [String: Any] = [
-                "layer": index,
-                "file": String(format: "layer_%02d.bin", index),
-                "experts": [[
-                    "expert": 0,
-                    "offset": 0,
-                    "size": (extra["expertStride"] as? Int).map(UInt64.init) ?? topStride,
-                    "tensors": ["down": ["offset": 0, "size": 16, "dtype": "U32", "shape": [4, 4]]],
-                ]],
+                "layer": id,
+                "file": String(format: "layer_%02d.bin", id),
+                "experts": expertEntries,
             ]
             for (key, value) in extra { entry[key] = value }
             layerEntries.append(entry)
@@ -163,11 +210,11 @@ import Testing
         let root: [String: Any] = [
             "expertStride": topStride,
             "numLayers": layers.count,
-            "expertsPerLayer": 1,
+            "expertsPerLayer": experts,
             "layers": layerEntries,
         ]
         try JSONSerialization.data(withJSONObject: root, options: [.sortedKeys])
-            .write(to: experts.appendingPathComponent("layout.json"))
+            .write(to: packedDir.appendingPathComponent("layout.json"))
         return dir
     }
 }

@@ -78,7 +78,12 @@ public enum VerifiedInstallTool {
         let sha256: String
     }
 
+    private struct ManifestArch: Decodable {
+        let family: String?
+    }
+
     private struct Manifest: Decodable {
+        let arch: ManifestArch?
         let files: [String: ManifestFileEntry]
         let expertsPerLayer: Int
         let numLayers: Int
@@ -100,13 +105,35 @@ public enum VerifiedInstallTool {
         /// Present when layers differ in stride (Inkling 2); otherwise the
         /// top-level stride applies.
         let expertStride: UInt64?
+        let quant: LayerQuant?
+    }
+
+    private struct LayerQuant: Decodable, Hashable {
+        let mode: String
+        let bits: Int
+        let groupSize: Int
+    }
+
+    private struct SubTensor: Decodable, Equatable {
+        let offset: UInt64
+        let size: UInt64
     }
 
     private struct Expert: Decodable {
         let expert: Int?
         let offset: UInt64
         let size: UInt64
+        let tensors: [String: SubTensor]?
     }
+
+    /// Microscaled formats the runtime implements and the sub-tensors each
+    /// expert must carry for them.
+    private static let microscaledRoles: [LayerQuant: [String]] = [
+        LayerQuant(mode: "nvfp4", bits: 4, groupSize: 16):
+            ["gate_up", "gate_up_scales", "gate_up_global_scale", "down", "down_scales", "down_global_scale"],
+        LayerQuant(mode: "mxfp8", bits: 8, groupSize: 32):
+            ["gate_up", "gate_up_scales", "down", "down_scales"],
+    ]
 
     private static func loadManifest(path: String) throws -> Manifest {
         do {
@@ -154,6 +181,10 @@ public enum VerifiedInstallTool {
         guard layout.layers.count == layout.numLayers else {
             throw RepackError.configurationInvalid(detail: "packed expert layout layer count mismatch")
         }
+        guard Set(layout.layers.map(\.layer)) == Set(0..<layout.numLayers) else {
+            throw RepackError.configurationInvalid(detail: "packed expert layer ids must be 0..<numLayers, each once")
+        }
+        let inkling = manifest.arch?.family == "inkling2"
         for layer in layout.layers {
             guard layer.layer >= 0 && layer.layer < layout.numLayers else {
                 throw RepackError.configurationInvalid(detail: "packed expert layer index out of range")
@@ -164,6 +195,9 @@ public enum VerifiedInstallTool {
                     detail: "packed_experts/\(layer.file) expertStride \(layerStride) is invalid")
             }
             let expectedLayerSize = UInt64(layout.expertsPerLayer) * layerStride
+            if inkling || layer.quant != nil {
+                try validateMicroscaled(layer: layer, stride: layerStride)
+            }
             guard layer.experts.count == layout.expertsPerLayer else {
                 throw RepackError.configurationInvalid(
                     detail: "packed_experts/\(layer.file) expert count mismatch")
@@ -207,6 +241,30 @@ public enum VerifiedInstallTool {
                         detail: "\(relativePath) expert \(expertID) range exceeds file size")
                 }
             }
+        }
+    }
+
+    /// Inkling layers must name a supported microscaled format, carry every
+    /// sub-tensor it needs inside the stride, and use the same sub-tensor
+    /// offsets in every expert (the kernels read expert 0's).
+    private static func validateMicroscaled(layer: Layer, stride: UInt64) throws {
+        let name = "packed_experts/\(layer.file)"
+        guard let quant = layer.quant, let roles = microscaledRoles[quant] else {
+            throw RepackError.configurationInvalid(
+                detail: "\(name) lacks a supported nvfp4/mxfp8 quant entry")
+        }
+        guard let reference = layer.experts.first?.tensors else {
+            throw RepackError.configurationInvalid(detail: "\(name) experts lack tensor entries")
+        }
+        for role in roles {
+            guard let entry = reference[role], entry.size > 0,
+                  entry.offset.addingReportingOverflow(entry.size).partialValue <= stride else {
+                throw RepackError.configurationInvalid(detail: "\(name) expert lacks a valid \(role)")
+            }
+        }
+        for (index, expert) in layer.experts.enumerated() where expert.tensors != reference {
+            throw RepackError.configurationInvalid(
+                detail: "\(name) expert \(expert.expert ?? index) sub-tensor offsets differ")
         }
     }
 
