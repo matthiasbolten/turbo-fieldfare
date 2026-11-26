@@ -1,4 +1,5 @@
 import Foundation
+import TurboFieldfare
 
 struct MacAppSettings: Codable, Equatable, Sendable {
     static let fileName = "mac-app-settings.json"
@@ -13,6 +14,8 @@ struct MacAppSettings: Codable, Equatable, Sendable {
     var topPEnabled: Bool = true
     var topP: Double = 0.95
     var prefillEnabled: Bool = true
+    /// Inkling thinking effort; optional so files written before it decode.
+    var reasoningEffort: String?
 
     func isValid() -> Bool {
         version == Self.currentVersion
@@ -21,6 +24,7 @@ struct MacAppSettings: Codable, Equatable, Sendable {
             && temperature.isFinite && (0...2).contains(temperature)
             && (1...256).contains(topK)
             && topP.isFinite && (0.01...1).contains(topP)
+            && (reasoningEffort.map { ReasoningEffort(parsing: $0) != nil } ?? true)
     }
 }
 

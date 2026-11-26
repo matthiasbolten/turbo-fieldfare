@@ -5,21 +5,36 @@ import Foundation
 /// section headers and tool-call JSON; other dialects pass every token.
 struct AssistantTextStream {
     private var detok: GFDetokenizer
+    private var reasoningDetok: GFDetokenizer
     private var channels: InklingChannelTracker?
+    private var pendingReasoning = ""
 
     init(tokenizer: GFTokenizer) {
         self.detok = GFDetokenizer(tokenizer: tokenizer)
+        self.reasoningDetok = GFDetokenizer(tokenizer: tokenizer)
         self.channels = tokenizer.makeChannelTracker()
     }
 
-    /// Visible text delta for `tokenID` (empty for hidden tokens).
+    /// Visible text delta for `tokenID` (empty for hidden tokens). Inkling
+    /// thinking text goes to its own detokenizer; `takeReasoning()` returns it.
     mutating func push(_ tokenID: Int32) -> String {
-        let visible = channels?.classify(tokenID).isVisibleText ?? true
-        return visible ? detok.push(tokenID) : ""
+        guard let channel = channels?.classify(tokenID) else { return detok.push(tokenID) }
+        if channel == .reasoning {
+            pendingReasoning += reasoningDetok.push(tokenID)
+            return ""
+        }
+        return channel.isVisibleText ? detok.push(tokenID) : ""
+    }
+
+    /// Thinking text decoded since the last call (Inkling only).
+    mutating func takeReasoning() -> String {
+        defer { pendingReasoning = "" }
+        return pendingReasoning
     }
 
     mutating func flush() -> String {
-        detok.flush()
+        pendingReasoning += reasoningDetok.flush()
+        return detok.flush()
     }
 }
 

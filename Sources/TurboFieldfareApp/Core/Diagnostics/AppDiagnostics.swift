@@ -90,6 +90,17 @@ public struct AppTokenEvent: Equatable, Sendable {
     public var index: Int
     public var textDelta: String
     public var elapsedDecodeSeconds: Double
+    /// Thinking text produced since the last event (Inkling), shown apart
+    /// from the answer.
+    public var reasoningDelta: String
+
+    public init(index: Int, textDelta: String, elapsedDecodeSeconds: Double,
+                reasoningDelta: String = "") {
+        self.index = index
+        self.textDelta = textDelta
+        self.elapsedDecodeSeconds = elapsedDecodeSeconds
+        self.reasoningDelta = reasoningDelta
+    }
 }
 
 public enum AppInferenceEvent: Equatable, Sendable {

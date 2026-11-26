@@ -1,3 +1,5 @@
+import TurboFieldfare
+
 public struct Args: Equatable, Sendable {
     public var model: String
     public var prompt: String?
@@ -13,6 +15,8 @@ public struct Args: Equatable, Sendable {
     public var quiet: Bool
     public var expertCacheSlots: Int
     public var rdadvise: String
+    /// Inkling thinking effort for `--messages-file`; nil = template default.
+    public var reasoningEffort: String?
 
     public init(model: String,
                 prompt: String? = nil,
@@ -27,7 +31,9 @@ public struct Args: Equatable, Sendable {
                 stops: [String] = [],
                 quiet: Bool = false,
                 expertCacheSlots: Int = 16,
-                rdadvise: String = "off") {
+                rdadvise: String = "off",
+                reasoningEffort: String? = nil) {
+        self.reasoningEffort = reasoningEffort
         self.model = model
         self.prompt = prompt
         self.messagesFile = messagesFile
@@ -69,7 +75,7 @@ public enum ArgsError: Error, Equatable, CustomStringConvertible {
 
 extension Args {
     public static let usage = """
-    TurboFieldfareCLI — Gemma 4 26B-A4B / Qwen3.6 35B-A3B text generation
+    TurboFieldfareCLI — Gemma 4 26B-A4B / Qwen3.6 35B-A3B / Inkling 2 Mini text generation
 
     usage: TurboFieldfareCLI --model <dir> (--prompt <string> | --messages-file <path>) [options]
 
@@ -92,6 +98,10 @@ extension Args {
       --expert-cache-slots <n>  Routed-expert cache slots per layer: 8, 16,
                                 24, or 32 (default 16). More slots raise the
                                 hit rate but use more memory.
+      --reasoning-effort <lvl>  Inkling thinking effort for chat messages:
+                                none, minimal, low, medium, high, xhigh, max,
+                                or 0...0.99 (default high). Thinking text goes
+                                to stderr unless quiet.
       --quiet                   Suppress the timing footer.
       --help                    Show this message.
     """
@@ -111,6 +121,7 @@ extension Args {
         var quiet = false
         var expertCacheSlots = 16
         var rdadvise = "off"
+        var reasoningEffort: String?
 
         var index = 0
         while index < argv.count {
@@ -184,6 +195,12 @@ extension Args {
                 rdadvise = value
             case "--stop":
                 stops.append(try takeValue(argv, &index, flag: flag))
+            case "--reasoning-effort":
+                let value = try takeValue(argv, &index, flag: flag)
+                guard ReasoningEffort(parsing: value) != nil else {
+                    throw ArgsError.invalidValue(flag: flag, value: value)
+                }
+                reasoningEffort = value
             default:
                 throw ArgsError.unknownFlag(flag)
             }
@@ -212,7 +229,8 @@ extension Args {
                     stops: stops,
                     quiet: quiet,
                     expertCacheSlots: expertCacheSlots,
-                    rdadvise: rdadvise)
+                    rdadvise: rdadvise,
+                    reasoningEffort: reasoningEffort)
     }
 
     private static func takeValue(_ argv: [String],

@@ -103,7 +103,8 @@ import TurboFieldfareDecodeProtocol
                         maxContextTokens: request.maxContextTokens,
                         temperature: request.temperature,
                         repetitionPenalty: request.repetitionPenalty,
-                        runtimeOptions: options)
+                        runtimeOptions: options,
+                        reasoningEffort: request.reasoningEffort)
                     for try await event in client.generate(generation) {
                         outbox.publish(event)
                     }

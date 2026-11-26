@@ -5,6 +5,8 @@ import TurboFieldfare
 public enum ServerInferenceEvent: Equatable, Sendable {
     case content(String)
     case toolCall(ParsedToolCall)
+    /// Thinking text (Inkling), sent as `reasoning_content`.
+    case reasoning(String)
 }
 
 public struct ServerCompletion: Equatable, Sendable {
@@ -12,11 +14,15 @@ public struct ServerCompletion: Equatable, Sendable {
     public let toolCalls: [ParsedToolCall]
     public let finishReason: String
     public let usage: OpenAIUsage
+    /// Thinking text of the turn (Inkling); empty for other dialects.
+    public let reasoningContent: String
 
     public init(content: String,
                 toolCalls: [ParsedToolCall],
                 finishReason: String,
-                usage: OpenAIUsage) {
+                usage: OpenAIUsage,
+                reasoningContent: String = "") {
+        self.reasoningContent = reasoningContent
         self.content = content
         self.toolCalls = toolCalls
         self.finishReason = finishReason
@@ -227,9 +233,11 @@ public actor ServerModelSession: ServerInferenceBackend {
             }
         let promptIDs: [Int32]
         if needsToolTemplate {
-            promptIDs = try tokenizer.encodeToolChat(messages: request.messages, tools: request.tools)
+            promptIDs = try tokenizer.encodeToolChat(messages: request.messages, tools: request.tools,
+                                                     reasoningEffort: request.reasoningEffort)
         } else {
-            let rendered = try tokenizer.applyChatTemplate(request.messages)
+            let rendered = try tokenizer.applyChatTemplate(request.messages,
+                                                           reasoningEffort: request.reasoningEffort)
             promptIDs = tokenizer.encode(rendered, addBOS: false)
         }
         guard promptIDs.count < maxContext else {
@@ -280,6 +288,7 @@ public actor ServerModelSession: ServerInferenceBackend {
             : nil
         var stopMatcher = StreamingStopMatcher(stops: request.generationConfig.stopStrings)
         var content = ""
+        var reasoning = ""
         var calls: [ParsedToolCall] = []
         var decodingError: Error?
         var shouldStop = false
@@ -319,6 +328,9 @@ public actor ServerModelSession: ServerInferenceBackend {
                                 onEvent(.toolCall(call))
                             }
                         }
+                    case .reasoning(let text):
+                        reasoning += text
+                        onEvent(.reasoning(text))
                     case .tail(let text):
                         // Through the decoder: a tail held inside a hidden
                         // section must not become answer content.
@@ -371,6 +383,7 @@ public actor ServerModelSession: ServerInferenceBackend {
             usage: OpenAIUsage(promptTokens: result.prefillTokens,
                                completionTokens: result.newTokens,
                                totalTokens: result.prefillTokens + result.newTokens,
-                               cachedTokens: result.cachedPromptTokens))
+                               cachedTokens: result.cachedPromptTokens),
+            reasoningContent: reasoning)
     }
 }

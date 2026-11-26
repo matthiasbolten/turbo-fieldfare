@@ -31,7 +31,9 @@ public func run(args: Args,
                 }
                 return GFTokenizer.Message(role: role, content: row.content)
             }
-            let rendered = try tokenizer.applyChatTemplate(messages)
+            let rendered = try tokenizer.applyChatTemplate(
+                messages,
+                reasoningEffort: args.reasoningEffort.flatMap(ReasoningEffort.init(parsing:)) ?? .default)
             promptIds = tokenizer.encode(rendered, addBOS: false)
         } else {
             return errored(stderr, "one of --prompt or --messages-file is required", 2)
@@ -94,6 +96,9 @@ public func run(args: Args,
                 case .token(_, _, let delta):
                     if prefillCounters == nil { prefillCounters = runner.counters }
                     if !delta.isEmpty { stdout.write(Data(delta.utf8)) }
+                case .reasoning(let text):
+                    // Thinking stays off stdout, which carries only the answer.
+                    if !args.quiet { stderr.write(Data(text.utf8)) }
                 case .tail(let tail):
                     stdout.write(Data(tail.utf8))
                 }

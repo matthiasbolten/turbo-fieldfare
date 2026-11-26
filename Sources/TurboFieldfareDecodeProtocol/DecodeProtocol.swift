@@ -50,11 +50,15 @@ public struct DecodeGenerationRequest: Codable, Sendable {
     public var repetitionPenalty: Float
     public var runtimeOptions: DecodeRuntimeOptions
     public var generationID: UUID
+    /// Inkling thinking effort level name; nil uses the template default.
+    public var reasoningEffort: String?
 
     public init(prompt: String, maxNewTokens: Int, maxContextTokens: Int,
                 temperature: Float, repetitionPenalty: Float = 1,
                 runtimeOptions: DecodeRuntimeOptions = DecodeRuntimeOptions(),
-                generationID: UUID = UUID()) {
+                generationID: UUID = UUID(),
+                reasoningEffort: String? = nil) {
+        self.reasoningEffort = reasoningEffort
         self.prompt = prompt
         self.maxNewTokens = maxNewTokens
         self.maxContextTokens = maxContextTokens
@@ -139,6 +143,8 @@ public struct DecodeServiceEvent: Codable, Sendable {
     public var generationID: UUID
     public var sequence: UInt64
     public var textDelta: String
+    /// Thinking text since the previous snapshot (Inkling); nil when none.
+    public var reasoningDelta: String?
     public var tokenCount: Int
     public var promptTokenCount: Int?
     public var prefillDone: Int?
@@ -156,6 +162,7 @@ public struct DecodeServiceEvent: Codable, Sendable {
 
     public init(kind: DecodeServiceEventKind, generationID: UUID,
                 sequence: UInt64 = 0, textDelta: String = "",
+                reasoningDelta: String? = nil,
                 tokenCount: Int = 0, promptTokenCount: Int? = nil,
                 prefillDone: Int? = nil, prefillTotal: Int? = nil,
                 prefillSeconds: Double? = nil,
@@ -169,6 +176,7 @@ public struct DecodeServiceEvent: Codable, Sendable {
         self.generationID = generationID
         self.sequence = sequence
         self.textDelta = textDelta
+        self.reasoningDelta = reasoningDelta
         self.tokenCount = tokenCount
         self.promptTokenCount = promptTokenCount
         self.prefillDone = prefillDone

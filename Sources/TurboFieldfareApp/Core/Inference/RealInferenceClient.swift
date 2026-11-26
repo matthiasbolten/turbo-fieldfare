@@ -289,9 +289,9 @@ actor RealInferenceSession {
                 throw AppInferenceError.modelLoadFailed("session lost its loaded state")
             }
 
-            let renderedPrompt = try tokenizer.applyChatTemplate([
-                GFTokenizer.Message(role: .user, content: request.prompt)
-            ])
+            let renderedPrompt = try tokenizer.applyChatTemplate(
+                [GFTokenizer.Message(role: .user, content: request.prompt)],
+                reasoningEffort: request.reasoningEffort.flatMap(ReasoningEffort.init(parsing:)) ?? .default)
             let promptIds = tokenizer.encode(renderedPrompt, addBOS: false)
             progress.promptTokenCount = promptIds.count
             guard promptIds.count < runner.maxContext else {
@@ -329,6 +329,13 @@ actor RealInferenceSession {
                         index: index,
                         textDelta: delta,
                         elapsedDecodeSeconds: progress.elapsedDecodeSeconds)))
+                case .reasoning(let text):
+                    if progress.firstTokenDate == nil { progress.firstTokenDate = Date() }
+                    continuation.yield(.token(AppTokenEvent(
+                        index: max(progress.generated - 1, 0),
+                        textDelta: "",
+                        elapsedDecodeSeconds: progress.elapsedDecodeSeconds,
+                        reasoningDelta: text)))
                 case .tail(let text):
                     continuation.yield(.token(AppTokenEvent(
                         index: max(progress.generated - 1, 0),

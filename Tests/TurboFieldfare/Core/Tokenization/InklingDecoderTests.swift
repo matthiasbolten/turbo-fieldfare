@@ -78,6 +78,20 @@ struct InklingDecoderTests {
                              + "<|message_model|><|content_text|> there<|end_message|>") == "Hi there")
     }
 
+    @Test("Thinking text streams apart from the answer")
+    func reasoningStreamsSeparately() throws {
+        var stream = AssistantTextStream(tokenizer: tok)
+        var answer = "", reasoning = ""
+        for id in tok.encode(Self.thinkingThenAnswer, addBOS: false) {
+            answer += stream.push(id)
+            reasoning += stream.takeReasoning()
+        }
+        answer += stream.flush()
+        reasoning += stream.takeReasoning()
+        #expect(reasoning == "secret plan")
+        #expect(answer == "The answer is 4.")
+    }
+
     @Test("Decoder streams answer text and drops thinking")
     func decoderText() throws {
         let (events, decoder) = try decode(Self.thinkingThenAnswer)

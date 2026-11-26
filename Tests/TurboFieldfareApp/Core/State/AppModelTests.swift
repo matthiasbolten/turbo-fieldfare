@@ -22,6 +22,29 @@ import Testing
         #expect(request.runtimeOptions.prefillEnabled)
     }
 
+    /// Thinking deltas build a separate reasoning text; the effort travels
+    /// with the request and the default is the template's `high`.
+    @MainActor
+    @Test func reasoningIsKeptApartAndEffortTravelsWithTheRequest() throws {
+        let model = AppModel()
+        model.modelPathText = FileManager.default.temporaryDirectory.path
+        model.promptText = "go"
+        #expect(model.reasoningEffort == "high")
+        #expect(!model.supportsReasoning)
+        model.reasoningEffort = "low"
+        #expect(try model.makeRequest().reasoningEffort == "low")
+
+        model.apply(.token(AppTokenEvent(index: 0, textDelta: "", elapsedDecodeSeconds: 0,
+                                         reasoningDelta: "let me ")))
+        model.apply(.token(AppTokenEvent(index: 1, textDelta: "", elapsedDecodeSeconds: 0,
+                                         reasoningDelta: "think")))
+        model.apply(.token(AppTokenEvent(index: 2, textDelta: "Answer", elapsedDecodeSeconds: 0)))
+        #expect(model.outputReasoningText == "let me think")
+        #expect(model.outputText == "Answer")
+        model.clearOutput()
+        #expect(model.outputReasoningText.isEmpty)
+    }
+
     @MainActor
     @Test func runDisabledWhenPromptEmpty() {
         let model = AppModel()

@@ -112,6 +112,21 @@ struct InspectorView: View {
             Text("0 uses deterministic greedy decoding. Higher values make sampling more varied.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+            if model.supportsReasoning {
+                LabeledContent("Thinking effort") {
+                    Picker("Thinking effort", selection: $model.reasoningEffort) {
+                        ForEach(AppModel.reasoningEffortLevels, id: \.self) { level in
+                            Text(level).tag(level)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
+                    .fixedSize()
+                }
+                Text("How long Inkling thinks before it answers. \"none\" answers at once; the template default is \"high\".")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
             Toggle("Top-K", isOn: $model.topKEnabled)
                 .toggleStyle(.switch)
             if model.topKEnabled {

@@ -64,8 +64,7 @@ public struct AppModelInstallDescriptor: Equatable, Sendable, Identifiable {
         rangeStagingBytes: UInt64(RemoteChunkPolicy.defaultBytes),
         reserveBytes: 1_073_741_824)
 
-    /// Installable, but the runtime cannot generate with it yet, so it is not
-    /// offered in the model picker (`all`) until its forward runner lands.
+    /// Text-only Inkling 2 Mini (the vision tower is not installed).
     public static let inkling2 = AppModelInstallDescriptor(
         id: "inkling2",
         displayName: "Inkling 2 Mini 4-bit",
@@ -87,7 +86,7 @@ public struct AppModelInstallDescriptor: Equatable, Sendable, Identifiable {
     }
 
     /// Every model the app can install and select, in picker order.
-    public static let all: [AppModelInstallDescriptor] = [.default, .qwen36]
+    public static let all: [AppModelInstallDescriptor] = [.default, .qwen36, .inkling2]
 
     /// The shipped descriptor with the given selector, if any.
     public static func descriptor(id: String) -> AppModelInstallDescriptor? {

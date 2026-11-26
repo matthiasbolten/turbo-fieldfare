@@ -132,6 +132,7 @@ import TurboFieldfareValidationSupport
             case .prefill(let done, let total): collected.prefills.append((done, total))
             case .token(let index, let id, let delta): collected.tokens.append((index, id, delta))
             case .tail(let text): collected.tails.append(text)
+            case .reasoning: break
             }
         }
         return (collected, result)

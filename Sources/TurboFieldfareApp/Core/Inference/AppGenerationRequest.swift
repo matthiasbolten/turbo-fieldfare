@@ -10,6 +10,9 @@ public struct AppGenerationRequest: Equatable, Sendable {
     public var topP: Float?
     public var repetitionPenalty: Float
     public var runtimeOptions: AppRuntimeOptions
+    /// Inkling thinking effort (a template level name); nil uses the
+    /// template default. Ignored by other model families.
+    public var reasoningEffort: String?
 
     public init(modelDirectory: URL,
                 prompt: String,
@@ -19,7 +22,9 @@ public struct AppGenerationRequest: Equatable, Sendable {
                 topK: Int? = 64,
                 topP: Float? = 0.95,
                 repetitionPenalty: Float = 1.0,
-                runtimeOptions: AppRuntimeOptions = AppRuntimeOptions()) {
+                runtimeOptions: AppRuntimeOptions = AppRuntimeOptions(),
+                reasoningEffort: String? = nil) {
+        self.reasoningEffort = reasoningEffort
         self.modelDirectory = modelDirectory
         self.prompt = prompt
         self.maxNewTokens = maxNewTokens

@@ -2,6 +2,17 @@ import Testing
 @testable import TurboFieldfareCLICore
 
 @Suite struct CLIArgumentsTests {
+    @Test func reasoningEffortAcceptsTemplateLevels() throws {
+        #expect(try Args.parse(["--model", "m", "--prompt", "hi"]).reasoningEffort == nil)
+        let low = try Args.parse(["--model", "m", "--messages-file", "f.json", "--reasoning-effort", "low"])
+        #expect(low.reasoningEffort == "low")
+        let level = try Args.parse(["--model", "m", "--prompt", "hi", "--reasoning-effort", "0.4"])
+        #expect(level.reasoningEffort == "0.4")
+        #expect(throws: ArgsError.invalidValue(flag: "--reasoning-effort", value: "huge")) {
+            try Args.parse(["--model", "m", "--prompt", "hi", "--reasoning-effort", "huge"])
+        }
+    }
+
     @Test func defaultsUseProductionGenerationValues() throws {
         let arguments = try Args.parse(["--model", "m.gturbo", "--prompt", "hi"])
         #expect(arguments.model == "m.gturbo")
@@ -65,7 +76,7 @@ import Testing
             "--model", "--prompt", "--messages-file", "--max-new", "--max-context",
             "--temperature", "--top-k", "--top-p", "--repetition-penalty",
             "--seed", "--stop", "--quiet", "--help",
-            "--rdadvise", "--expert-cache-slots",
+            "--rdadvise", "--expert-cache-slots", "--reasoning-effort",
         ]
         let words = Args.usage.split { $0.isWhitespace || $0 == "(" || $0 == ")" }
         let options = Set(words.map(String.init).filter { $0.hasPrefix("--") })

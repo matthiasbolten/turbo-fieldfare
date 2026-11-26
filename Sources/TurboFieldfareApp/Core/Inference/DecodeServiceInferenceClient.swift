@@ -100,7 +100,8 @@ public final class DecodeServiceInferenceClient: AppModelLifecycleClient,
                         temperature: request.temperature,
                         repetitionPenalty: request.repetitionPenalty,
                         runtimeOptions: Self.decodeRuntimeOptions(request.runtimeOptions),
-                        generationID: generationID)
+                        generationID: generationID,
+                        reasoningEffort: request.reasoningEffort)
                     try handles.input.write(contentsOf: DecodeFrameCodec.encode(
                         DecodeServiceCommand.generate(command)))
 
@@ -128,6 +129,13 @@ public final class DecodeServiceInferenceClient: AppModelLifecycleClient,
                         }
                         if event.kind == .snapshot {
                             generationTranscriptMailbox.append(event.textDelta)
+                            if let reasoning = event.reasoningDelta, !reasoning.isEmpty {
+                                continuation.yield(.token(AppTokenEvent(
+                                    index: max(0, event.tokenCount - 1),
+                                    textDelta: "",
+                                    elapsedDecodeSeconds: event.decodeSeconds,
+                                    reasoningDelta: reasoning)))
+                            }
                             let now = Date()
                             let beginsVisibleText = !hasYieldedVisibleText
                                 && event.textDelta.contains { !$0.isWhitespace }

@@ -123,8 +123,64 @@ private actor CancellableServerBackend: ServerInferenceBackend {
     }
 }
 
+/// Thinks, then answers, and records the effort it was asked for.
+private actor ReasoningServerBackend: ServerInferenceBackend {
+    private(set) var efforts: [ReasoningEffort] = []
+
+    func generate(
+        _ request: ValidatedChatRequest,
+        onEvent: @escaping @Sendable (ServerInferenceEvent) -> Void
+    ) async throws -> ServerCompletion {
+        efforts.append(request.reasoningEffort)
+        onEvent(.reasoning("think"))
+        onEvent(.content("answer"))
+        return ServerCompletion(
+            content: "answer",
+            toolCalls: [],
+            finishReason: "stop",
+            usage: OpenAIUsage(promptTokens: 3, completionTokens: 2, totalTokens: 5),
+            reasoningContent: "think")
+    }
+}
+
 @Suite("OpenAI HTTP server", .serialized)
 struct HTTPServerTests {
+    @Test func reasoningIsReturnedApartFromContent() async throws {
+        let backend = ReasoningServerBackend()
+        let server = TurboFieldfareHTTPServer(modelID: "test-model", queueLimit: 1, backend: backend)
+        let channel = try await server.start(port: 0)
+        let port = try #require(channel.localAddress?.port)
+        func post(_ body: String) async throws -> (Data, Int?) {
+            var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/v1/chat/completions")!)
+            request.httpMethod = "POST"
+            request.setValue("application/json", forHTTPHeaderField: "content-type")
+            request.httpBody = Data(body.utf8)
+            let (data, response) = try await URLSession.shared.data(for: request)
+            return (data, (response as? HTTPURLResponse)?.statusCode)
+        }
+
+        let (plain, status) = try await post(
+            #"{"model":"test-model","messages":[{"role":"user","content":"hi"}],"reasoning_effort":"low"}"#)
+        #expect(status == 200)
+        let object = try #require(JSONSerialization.jsonObject(with: plain) as? [String: Any])
+        let message = try #require((object["choices"] as? [[String: Any]])?.first?["message"] as? [String: Any])
+        #expect(message["content"] as? String == "answer")
+        #expect(message["reasoning_content"] as? String == "think")
+
+        let (stream, _) = try await post(
+            #"{"model":"test-model","messages":[{"role":"user","content":"hi"}],"stream":true,"reasoning_effort":0.25}"#)
+        let text = String(decoding: stream, as: UTF8.self)
+        #expect(text.contains(#""reasoning_content":"think""#))
+        #expect(text.contains(#""content":"answer""#))
+
+        let (_, badStatus) = try await post(
+            #"{"model":"test-model","messages":[{"role":"user","content":"hi"}],"reasoning_effort":"huge"}"#)
+        #expect(badStatus == 400)
+        #expect(await backend.efforts == [.low, .level(0.25)])
+
+        try await server.shutdown()
+    }
+
     @Test func healthModelsAndNonStreamingCompletion() async throws {
         let server = TurboFieldfareHTTPServer(
             modelID: "test-model",

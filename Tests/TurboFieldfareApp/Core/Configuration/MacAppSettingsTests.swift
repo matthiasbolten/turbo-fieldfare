@@ -104,6 +104,17 @@ import Testing
         model.cancel()
     }
 
+    /// Files written before the reasoning effort existed still load.
+    @Test func settingsWithoutReasoningEffortDecode() throws {
+        let json = #"{"version":1,"contextTokens":4096,"expertCacheSlots":16,"temperature":0.2,"topKEnabled":true,"topK":64,"topPEnabled":true,"topP":0.95,"prefillEnabled":true}"#
+        let settings = try JSONDecoder().decode(MacAppSettings.self, from: Data(json.utf8))
+        #expect(settings.isValid())
+        #expect(settings.reasoningEffort == nil)
+        var bad = settings
+        bad.reasoningEffort = "huge"
+        #expect(!bad.isValid())
+    }
+
     private func makeTemporaryRoot() throws -> URL {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("MacAppSettingsTests-\(UUID().uuidString)",

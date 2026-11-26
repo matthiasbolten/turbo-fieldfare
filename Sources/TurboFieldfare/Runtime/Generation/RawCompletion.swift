@@ -10,6 +10,9 @@ public enum RawDecodeProgress: Sendable {
     case prefill(done: Int, total: Int)
     case token(index: Int, id: Int32, delta: String)
     case tail(String)
+    /// Thinking text (Inkling's `<|content_thinking|>` sections), kept out of
+    /// `token` deltas and stop-string matching.
+    case reasoning(String)
 }
 
 public enum RawCompletionStart: Sendable, Equatable {
@@ -126,6 +129,10 @@ public func runRawCompletion(producer: any LogitProducer,
     // Inkling turns interleave thinking, answer text and tool-call JSON;
     // only answer text reaches the detokenizer and the stop-string matcher.
     var detok = AssistantTextStream(tokenizer: tokenizer)
+    func emitReasoning(_ stream: inout AssistantTextStream) {
+        let text = stream.takeReasoning()
+        if !text.isEmpty { onProgress(.reasoning(text)) }
+    }
     var history = Array(promptIds.prefix(cachedPromptTokens))
     history.reserveCapacity(promptIds.count + config.maxNewTokens)
 
@@ -218,11 +225,13 @@ public func runRawCompletion(producer: any LogitProducer,
                 reason = .eos
             }
             let tail = stopMatcher.push(detok.flush()) + stopMatcher.finish()
+            emitReasoning(&detok)
             if !tail.isEmpty { onProgress(.tail(tail)) }
             break
         }
 
         let delta = detok.push(tokenID)
+        emitReasoning(&detok)
         let visible = stopMatcher.push(delta)
         onProgress(.token(index: generated - 1, id: tokenID, delta: visible))
 
@@ -230,6 +239,7 @@ public func runRawCompletion(producer: any LogitProducer,
         let hitMax = generated >= config.maxNewTokens
         if hitStopString || hitMax {
             let tail = stopMatcher.push(detok.flush()) + stopMatcher.finish()
+            emitReasoning(&detok)
             if !tail.isEmpty { onProgress(.tail(tail)) }
             reason = hitStopString ? .stopString : .maxTokens
             break

@@ -1,4 +1,5 @@
 import Foundation
+import TurboFieldfare
 import TurboFieldfareRepackCore
 import Observation
 
@@ -14,6 +15,8 @@ public final class AppModel {
     public var promptText: String = ""
     public private(set) var outputPromptText: String = ""
     public var outputText: String = ""
+    /// Thinking text of the current or last run (Inkling); empty otherwise.
+    public var outputReasoningText: String = ""
     public var runState: RunState = .idle
     public var runtimeOptions = AppRuntimeOptions()
     public var maxNewTokensOverride: Int?
@@ -23,6 +26,10 @@ public final class AppModel {
     public var topK: Int = 64
     public var topPEnabled: Bool = true
     public var topP: Double = 0.95
+    /// Inkling thinking effort (template level name), shown for Inkling only.
+    public var reasoningEffort: String = AppModel.defaultReasoningEffort
+    public static let defaultReasoningEffort = "high"
+    public static let reasoningEffortLevels = ReasoningEffort.namedLevels.map(\.name)
     public var diagnostics: AppDiagnostics?
     public var error: AppInferenceError?
     public var installState: AppModelInstallState = .idle
@@ -30,6 +37,13 @@ public final class AppModel {
     public private(set) var installETAText: String?
     public private(set) var installReadiness: AppModelInstallReadiness = .checking
     public private(set) var installationStatus: AppModelInstallationStatus
+    /// Family of the model installed at the current path (from its
+    /// manifest), nil when none is readable.
+    public private(set) var installedFamily: ModelFamily?
+
+    /// Inkling thinks before answering: its effort control and the
+    /// reasoning section apply.
+    public var supportsReasoning: Bool { installedFamily == .inkling2 }
 
     public var loadState: AppModelLoadState = .notLoaded
     public private(set) var loadedRuntimeKey: AppLoadedRuntimeKey?
@@ -94,6 +108,7 @@ public final class AppModel {
         self.temperature = settings.temperature
         self.topKEnabled = settings.topKEnabled
         self.topK = settings.topK
+        self.reasoningEffort = settings.reasoningEffort ?? Self.defaultReasoningEffort
         self.topPEnabled = settings.topPEnabled
         self.topP = settings.topP
         self.installationStatus = AppModelInstallationProbe.status(at: directory)
@@ -555,6 +570,7 @@ public final class AppModel {
     /// the family from the manifest at load).
     private func probeInstallation(at directory: URL) -> AppModelInstallationStatus {
         let directory = directory.standardizedFileURL
+        installedFamily = try? ManifestReader.peekFamily(directoryURL: directory)
         let picked = installer.descriptor
         if directory.path == modelDirectoryForDescriptor(picked).standardizedFileURL.path {
             return AppModelInstallationProbe.status(at: directory, descriptor: picked)
@@ -692,6 +708,7 @@ public final class AppModel {
         topK = settings.topK
         topPEnabled = settings.topPEnabled
         topP = settings.topP
+        reasoningEffort = settings.reasoningEffort ?? Self.defaultReasoningEffort
     }
 
     private func persistSettings() {
@@ -704,7 +721,8 @@ public final class AppModel {
             topK: topK,
             topPEnabled: topPEnabled,
             topP: topP,
-            prefillEnabled: runtimeOptions.prefillEnabled)
+            prefillEnabled: runtimeOptions.prefillEnabled,
+            reasoningEffort: reasoningEffort)
         let modelDirectory = URL(fileURLWithPath: modelPathText, isDirectory: true)
         try? MacAppSettingsFileStore.save(
             settings,
@@ -764,6 +782,7 @@ public final class AppModel {
         guard !isRunning else { return }
         outputPromptText = ""
         outputText = ""
+        outputReasoningText = ""
         generationTranscriptMailbox?.reset()
         diagnostics = nil
         error = nil
@@ -787,6 +806,7 @@ public final class AppModel {
         generationTranscriptMailbox?.reset()
         outputPromptText = request.prompt
         outputText = ""
+        outputReasoningText = ""
         diagnostics = nil
         error = nil
         hasHandledTerminalEvent = false
@@ -834,7 +854,8 @@ public final class AppModel {
             topK: topKEnabled ? topK : nil,
             topP: topKEnabled && topPEnabled ? Float(topP) : nil,
             repetitionPenalty: 1.0,
-            runtimeOptions: runtimeOptions)
+            runtimeOptions: runtimeOptions,
+            reasoningEffort: reasoningEffort)
         try request.validate(requireModelDirectory: true)
         return request
     }
@@ -856,6 +877,9 @@ public final class AppModel {
             }
             if !token.textDelta.isEmpty {
                 outputText += token.textDelta
+            }
+            if !token.reasoningDelta.isEmpty {
+                outputReasoningText += token.reasoningDelta
             }
         case .finished(let diagnostics):
             finishSuccessfully(diagnostics)

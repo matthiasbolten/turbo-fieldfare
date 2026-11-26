@@ -59,6 +59,17 @@ struct OutputPaneView: View {
     }
 
     private var transcript: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if !model.outputReasoningText.isEmpty {
+                ReasoningSectionView(
+                    text: model.outputReasoningText,
+                    isThinking: model.isRunning && model.outputResponsePlainText.isEmpty)
+            }
+            transcriptBody
+        }
+    }
+
+    private var transcriptBody: some View {
         IncrementalTranscriptView(
             prompt: model.outputPromptText,
             output: model.outputText,
@@ -179,6 +190,40 @@ struct OutputPaneView: View {
         withAnimation(.easeIn(duration: 0.15)) {
             responseCopyFeedbackID = UUID()
         }
+    }
+}
+
+/// Inkling's thinking, streamed live above the answer and collapsible.
+private struct ReasoningSectionView: View {
+    let text: String
+    let isThinking: Bool
+    @State private var isExpanded = true
+
+    var body: some View {
+        DisclosureGroup(isExpanded: $isExpanded) {
+            ScrollViewReader { proxy in
+                ScrollView {
+                    Text(text)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .id("reasoning-end")
+                }
+                .frame(maxHeight: 180)
+                .onChange(of: text) {
+                    guard isThinking else { return }
+                    proxy.scrollTo("reasoning-end", anchor: .bottom)
+                }
+            }
+        } label: {
+            Label(isThinking ? "Thinking…" : "Thought process", systemImage: "brain")
+                .font(.callout.weight(.medium))
+                .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 24)
+        .padding(.top, 16)
+        .accessibilityLabel(isThinking ? "Model is thinking" : "Model's thought process")
     }
 }
 

@@ -161,9 +161,13 @@ public struct OpenAIChatRequest: Codable, Equatable, Sendable {
     public let logprobs: Bool?
     public let presencePenalty: Float?
     public let frequencyPenalty: Float?
+    /// Inkling thinking effort: a template level name or a number in
+    /// `0...0.99`. Accepted and ignored for Gemma and Qwen.
+    public let reasoningEffort: JSONValue?
 
     enum CodingKeys: String, CodingKey {
         case model, messages, stream, temperature, stop, seed, tools, n, logprobs
+        case reasoningEffort = "reasoning_effort"
         case streamOptions = "stream_options"
         case topP = "top_p"
         case maxTokens = "max_tokens"
@@ -256,6 +260,8 @@ public struct ValidatedChatRequest: Sendable {
     public let includeUsage: Bool
     public let generationConfig: GenerationConfig
     public let maximumCompletionTokens: Int
+    /// Inkling only; other dialects render no effort entry.
+    public var reasoningEffort: ReasoningEffort = .default
 }
 
 public enum OpenAIRequestValidator {
@@ -324,6 +330,7 @@ public enum OpenAIRequestValidator {
             try validateTool($0, dialect: dialect)
         }
         let messages = try validateMessages(request.messages, dialect: dialect)
+        let reasoningEffort = try validateReasoningEffort(request.reasoningEffort)
         let config = GenerationConfig(maxNewTokens: maximum,
                                       temperature: temperature,
                                       topK: topK,
@@ -336,7 +343,28 @@ public enum OpenAIRequestValidator {
                                     stream: request.stream ?? false,
                                     includeUsage: request.streamOptions?.includeUsage ?? false,
                                     generationConfig: config,
-                                    maximumCompletionTokens: maximum)
+                                    maximumCompletionTokens: maximum,
+                                    reasoningEffort: reasoningEffort)
+    }
+
+    /// `reasoning_effort`: one of the template's level names (`none`,
+    /// `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) or a number in
+    /// `0...0.99`; absent means the template default (`high`).
+    static func validateReasoningEffort(_ value: JSONValue?) throws -> ReasoningEffort {
+        let parsed: ReasoningEffort?
+        switch value {
+        case nil, .some(.null): return .default
+        case .some(.string(let text)): parsed = ReasoningEffort(parsing: text)
+        case .some(.number(let number)): parsed = ReasoningEffort(parsing: String(number))
+        case .some(.decimal(let number)): parsed = ReasoningEffort(parsing: "\(number)")
+        case .some(.integer(let number)): parsed = ReasoningEffort(parsing: String(number))
+        default: parsed = nil
+        }
+        guard let parsed else {
+            throw invalid("reasoning_effort must be none, minimal, low, medium, high, xhigh, max "
+                          + "or a number from 0 to 0.99", "reasoning_effort", "invalid_value")
+        }
+        return parsed
     }
 
     private static func validateTool(_ tool: OpenAITool,
