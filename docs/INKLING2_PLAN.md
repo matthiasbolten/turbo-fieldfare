@@ -337,6 +337,46 @@ der Referenz. Alle elf Befunde sind behoben, jeweils mit Regressionstest:
 Zusätzlich getestet: Ein fehlgeschlagener Schritt blockiert Fortsetzen und
 Prefill bis `reset()`, auch wenn der Cursor noch stimmt.
 
+### Zweites Review (Codex) – Befunde behoben
+
+Codex hat `qwen36-support..b482fba` erneut geprüft. Sieben der elf Fixes
+waren vollständig. Die Lücken in den Fixes 1, 3, 4 und 7 sowie fünf neue
+Bugs sind behoben, jeweils mit Regressionstest:
+
+1. Detokenizer: Deltas werden über UTF-8-Bytes statt über Grapheme gebildet.
+   Ein Skalar, der ein schon ausgegebenes Zeichen erweitert (`e` + U+0301,
+   CR LF, Flaggen), geht nicht mehr verloren.
+2. GPU-Fehler: `reset()` gibt den Runner erst frei, wenn das Nullen der
+   Conv-States auf der GPU nachweislich fertig ist. `sampleOnce` wirft bei
+   einem fehlgeschlagenen oder übersprungenen Sample, statt das vorige Token
+   zu liefern. Fehlende Compute-Encoder in den Inkling-Kerneln lassen den
+   Schritt scheitern.
+3. App: Load und Unload laufen über eine FIFO-Sperre auf der
+   Decode-Service-Leitung. Unload wartet auf die Antwort zu seiner eigenen
+   Request-ID.
+4. Expert-Layout: Beim Laden und in `verify-install` gilt dieselbe
+   Geometrieprüfung (`MicroscaledExpertGeometry`): exakte Größen je Rolle,
+   Ausrichtung, disjunkte Bereiche, kein Überlauf, 32-Bit-Offsets und die
+   Expertenzahl gleich `numExperts`.
+5. Tokenizer: Für Qwen und Inkling gibt es keinen stillen Rückfall auf den
+   Gemma-Tokenizer mehr. Ein Tokenizer mit dem Dialekt einer anderen Familie
+   wird abgewiesen (CLI, Server, App). Token-IDs außerhalb der
+   Embedding-Tabelle lehnt der Runner vor jeder GPU-Arbeit ab.
+6. Expert-Cache: Ein Fetch-Paket ist auch durch die Cache-Slots je Layer
+   begrenzt. Der Chunked-Prefill-Test läuft zusätzlich mit zwei Slots, was
+   Evictions zwischen den Paketen erzwingt.
+7. Fortsetzen: Ein Download, der vor dem Fix für die Vision-Lücken pausiert
+   wurde, lässt sich weiter fortsetzen. Der Repacker erkennt den alten Plan,
+   prüft dessen fertige Bereiche und überträgt sie auf den neuen Plan.
+8. Tool-Calls: Ein offener Tool-Call endet nur mit `<|end_message|>`. Jeder
+   andere Strukturtoken bricht ab, bevor ein neuer Abschnitt Text streamen
+   kann.
+
+Offen sind die Risiken aus dem Review: die Dtype-Prüfung residenter
+Inkling-Tensoren, die Schlüsselreihenfolge verschachtelter Tool-Argumente,
+der Abgleich zwischen Picker-Auswahl und geladenem Modell sowie das
+Phasen-Timing im CLI.
+
 ### Phase 5 – Produktintegration
 
 - App: Descriptor `inkling2` (Name „Inkling 2 Mini 4-bit“), Picker-Eintrag,
