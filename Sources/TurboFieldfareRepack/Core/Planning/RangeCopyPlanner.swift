@@ -44,10 +44,14 @@ public struct RangeCopyPlan: Sendable {
 }
 
 public enum RangeCopyPlanner {
+    /// `bridgingExcludedGaps` reproduces the plan of installers before
+    /// excluded tensors split requests (their checkpoints carry its
+    /// fingerprint); only resume migration uses it.
     static func plan(repackPlan: RepackPlan,
                      rangeChunkBytes: Int,
                      layoutMode: String = "identity",
-                     layoutOrderSha256: String? = nil) throws -> RangeCopyPlan {
+                     layoutOrderSha256: String? = nil,
+                     bridgingExcludedGaps: Bool = false) throws -> RangeCopyPlan {
         var copies: [RangeCopy] = []
         copies.reserveCapacity(repackPlan.resident.entries.count * 3)
 
@@ -90,7 +94,7 @@ public enum RangeCopyPlanner {
 
         try validateDestinationIntervals(copies, outputRoot: outputRoot(for: repackPlan))
         let coalesced = try coalesce(copies: copies, rangeChunkBytes: rangeChunkBytes,
-                                     excluded: repackPlan.excludedSourceRanges)
+                                     excluded: bridgingExcludedGaps ? [] : repackPlan.excludedSourceRanges)
         let indexData = try ResidentWriter.encodeIndex(plan: repackPlan.resident)
         let indexSha = hashData(indexData)
         let expectedOutputs = expectedOutputList(for: repackPlan)

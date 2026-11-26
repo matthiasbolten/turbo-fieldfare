@@ -176,24 +176,12 @@ public final class StructuredAssistantDecoder: @unchecked Sendable {
         let channel = channels.classify(tokenID)
         inklingChannels = channels
 
-        if tokenID == marks.messageModel {
-            headerTokens = []
-            return []
-        }
-        if tokenID == marks.contentInvokeToolJSON {
-            guard toolTokens == nil else {
-                failed = true
-                throw ToolCallParserError.malformed
-            }
-            toolHeader = tokenizer.decode(headerTokens, skipSpecialTokens: true)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            toolTokens = []
-            return []
-        }
-        if channel == .control {
-            guard previous == .toolCall, let tokens = toolTokens else { return [] }
+        // An open tool call ends only with `<|end_message|>`; any other
+        // structural token (a new section included) fails before the next
+        // section could emit text.
+        if channel == .control, let tokens = toolTokens {
             toolTokens = nil
-            guard tokenID == marks.endMessage else {
+            guard tokenID == marks.endMessage, previous == .toolCall else {
                 failed = true
                 throw ToolCallParserError.malformed
             }
@@ -210,6 +198,17 @@ public final class StructuredAssistantDecoder: @unchecked Sendable {
                 throw error
             }
         }
+        if tokenID == marks.messageModel {
+            headerTokens = []
+            return []
+        }
+        if tokenID == marks.contentInvokeToolJSON {
+            toolHeader = tokenizer.decode(headerTokens, skipSpecialTokens: true)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            toolTokens = []
+            return []
+        }
+        if channel == .control { return [] }
         switch channel {
         case .header:
             headerTokens.append(tokenID)

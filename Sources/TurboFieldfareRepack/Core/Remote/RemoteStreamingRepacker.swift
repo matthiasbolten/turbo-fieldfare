@@ -230,7 +230,41 @@ public final class RemoteStreamingRepacker {
             sourceIndexSHA256: snapshot.metadata.indexSha256Hex,
             planFingerprint: rangePlan.canonicalFingerprint,
             totalSourceBytes: rangePlan.remoteBytesToDownload)
-        if saved != nil {
+        var migrated = false
+        if let saved, saved.planFingerprint != rangePlan.canonicalFingerprint,
+           !plan.excludedSourceRanges.isEmpty,
+           saved.resolvedCommit == snapshot.resolvedCommit {
+            // A download paused before excluded tensors split requests: its
+            // completed ranges belong to the older plan. Carry over what
+            // still verifies instead of refusing the resume.
+            let legacy = try RangeCopyPlanner.plan(repackPlan: plan,
+                                                   rangeChunkBytes: options.rangeChunkBytes,
+                                                   layoutMode: "identity",
+                                                   layoutOrderSha256: nil,
+                                                   bridgingExcludedGaps: true)
+            if saved.totalSourceBytes == legacy.remoteBytesToDownload,
+               saved.matches(repoID: options.repoID,
+                             requestedRevision: options.revision,
+                             sourceIndexSHA256: snapshot.metadata.indexSha256Hex,
+                             planFingerprint: legacy.canonicalFingerprint),
+               try outputFilesMatch(plan: plan, rangePlan: rangePlan) {
+                checkpoint = RemoteInstallCheckpoint(
+                    repoID: options.repoID,
+                    requestedRevision: options.revision,
+                    resolvedCommit: snapshot.resolvedCommit,
+                    sourceIndexSHA256: snapshot.metadata.indexSha256Hex,
+                    planFingerprint: rangePlan.canonicalFingerprint,
+                    totalSourceBytes: rangePlan.remoteBytesToDownload,
+                    completedRanges: try Self.migratedCompletedRanges(
+                        saved.completedRanges,
+                        legacy: legacy.coalescedCopies,
+                        current: rangePlan.coalescedCopies,
+                        partialDirectory: paths.partialDirectory))
+                try checkpoint.write(to: paths.checkpointFile, parentDirectory: paths.parentDirectory)
+                migrated = true
+            }
+        }
+        if saved != nil && !migrated {
             guard checkpoint.resolvedCommit == snapshot.resolvedCommit,
                   checkpoint.totalSourceBytes == rangePlan.remoteBytesToDownload,
                   checkpoint.matches(
@@ -488,6 +522,43 @@ public final class RemoteStreamingRepacker {
             }
             return true
         }
+    }
+
+    /// Completed ranges of a checkpoint made with the `legacy` plan, carried
+    /// over to `current`: legacy ranges whose destination bytes still verify
+    /// mark their scalar pieces done (both plans split copies identically),
+    /// and every current request made only of done pieces is recorded with a
+    /// fresh destination digest.
+    static func migratedCompletedRanges(
+        _ completed: [RemoteCompletedRange],
+        legacy: [CoalescedRangeCopy],
+        current: [CoalescedRangeCopy],
+        partialDirectory: String
+    ) throws -> [RemoteCompletedRange] {
+        struct Piece: Hashable {
+            let shard: String, source: UInt64, size: UInt64, path: String, destination: UInt64
+            init(_ copy: RangeCopy) {
+                shard = copy.shardID; source = copy.sourceOffset; size = copy.size
+                path = copy.destinationPath; destination = copy.destinationOffset
+            }
+        }
+        let valid = try validatedCompletedRanges(completed, copies: legacy,
+                                                 partialDirectory: partialDirectory)
+        let legacyByID = Dictionary(uniqueKeysWithValues: legacy.map { ($0.id, $0) })
+        var done = Set<Piece>()
+        for range in valid {
+            for destination in legacyByID[range.id]?.destinations ?? [] { done.insert(Piece(destination)) }
+        }
+        var carried: [RemoteCompletedRange] = []
+        for copy in current where copy.destinations.allSatisfy({ done.contains(Piece($0)) }) {
+            carried.append(RemoteCompletedRange(
+                id: copy.id,
+                destinationDigest: try HTTPRangeSourceByteProvider.destinationDigest(
+                    copy, partialDirectory: partialDirectory),
+                sourceBytes: copy.size,
+                destinationBytes: copy.destinations.reduce(UInt64(0)) { $0 + $1.size }))
+        }
+        return carried.sorted { $0.id < $1.id }
     }
 
     static func validatedCompletedRanges(

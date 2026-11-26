@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import Testing
 
 @testable import TurboFieldfareRepackCore
@@ -172,6 +173,86 @@ extension RemotePayloadCopyTests {
         _ = try VerifiedInstallTool.run(options: VerifyInstallOptions(inputGTurbo: output))
       }
     }
+  }
+
+  /// A download paused before excluded tensors split requests carries the
+  /// older plan's fingerprint; resuming carries its verified ranges over.
+  @Test func inklingResumesACheckpointOfTheBridgingPlan() async throws {
+    let snapshotDir = tmpDirForRemote("inkling-legacy-snap")
+    let output = tmpPathForRemote("inkling-legacy")
+    defer { cleanUpRemote([snapshotDir, output]) }
+    let snapshot = try SyntheticSnapshot.buildInkling(at: snapshotDir, seed: 0x1E6A)
+    resetFakeHF()
+    FakeHFURLProtocol.files = try remoteFiles(snapshotDir: snapshotDir, snap: snapshot,
+                                              includeRequiredTokenizer: true,
+                                              includeOptionalTokenizer: false)
+    let paths = try RemoteInstallPaths(outputDirectory: output)
+    let plan = try RepackPlanner.plan(
+      meta: try IndexLoader.load(snapshotDir: snapshotDir),
+      arch: try ArchInfo.load(configPath: (snapshotDir as NSString).appendingPathComponent("config.json")),
+      shardHeaders: [try safetensorsHeader(snapshot.shardPath)],
+      outputDir: paths.partialDirectory)
+    // The smallest request size at which the older planner bridged a vision gap.
+    let chunk = try #require(stride(from: 4096, through: 1 << 22, by: 4096).first { size in
+      let current = try? RangeCopyPlanner.plan(repackPlan: plan, rangeChunkBytes: size)
+      let bridging = try? RangeCopyPlanner.plan(repackPlan: plan, rangeChunkBytes: size,
+                                                bridgingExcludedGaps: true)
+      return current?.canonicalFingerprint != bridging?.canonicalFingerprint
+    })
+    let seen = Mutex(0)
+    let task = Task {
+      try await RemoteStreamingRepacker(
+        options: remoteOptions(outputDir: output, session: fakeHFSession(), rangeChunkBytes: chunk)
+      ).run { progress in
+        guard case .copyingPayload(_, let downloaded, _) = progress, downloaded > 0 else { return }
+        if seen.withLock({ $0 += 1; return $0 }) == 3 { withUnsafeCurrentTask { $0?.cancel() } }
+      }
+    }
+    await #expect(throws: CancellationError.self) { _ = try await task.value }
+
+    // Rewrite the checkpoint as the older installer would have written it.
+    let current = try RemoteInstallCheckpoint.load(from: paths.checkpointFile)
+    #expect(!current.completedRanges.isEmpty)
+    let newPlan = try RangeCopyPlanner.plan(repackPlan: plan, rangeChunkBytes: chunk)
+    let legacy = try RangeCopyPlanner.plan(repackPlan: plan, rangeChunkBytes: chunk, bridgingExcludedGaps: true)
+    #expect(legacy.canonicalFingerprint != newPlan.canonicalFingerprint)
+    #expect(current.planFingerprint == newPlan.canonicalFingerprint)
+    let doneIDs = Set(current.completedRanges.map(\.id))
+    let donePieces = Set(newPlan.coalescedCopies.filter { doneIDs.contains($0.id) }
+      .flatMap(\.destinations).map { "\($0.destinationPath)@\($0.destinationOffset)+\($0.size)" })
+    var legacyRanges: [RemoteCompletedRange] = []
+    for copy in legacy.coalescedCopies
+    where copy.destinations.allSatisfy({ donePieces.contains("\($0.destinationPath)@\($0.destinationOffset)+\($0.size)") }) {
+      legacyRanges.append(RemoteCompletedRange(
+        id: copy.id,
+        destinationDigest: try HTTPRangeSourceByteProvider.destinationDigest(
+          copy, partialDirectory: paths.partialDirectory),
+        sourceBytes: copy.size,
+        destinationBytes: copy.destinations.reduce(UInt64(0)) { $0 + $1.size }))
+    }
+    #expect(!legacyRanges.isEmpty)
+    try RemoteInstallCheckpoint(
+      repoID: current.repoID, requestedRevision: current.requestedRevision,
+      resolvedCommit: current.resolvedCommit, sourceIndexSHA256: current.sourceIndexSHA256,
+      planFingerprint: legacy.canonicalFingerprint, totalSourceBytes: legacy.remoteBytesToDownload,
+      completedRanges: legacyRanges
+    ).write(to: paths.checkpointFile, parentDirectory: paths.parentDirectory)
+
+    let result = try await RemoteStreamingRepacker(
+      options: remoteOptions(outputDir: output, session: fakeHFSession(), resume: true,
+                             rangeChunkBytes: chunk)).run()
+    #expect(result.reusedBytes > 0)
+    #expect(result.downloadedThisRunBytes < result.remoteBytesToDownload)
+    _ = try VerifiedInstallTool.run(options: VerifyInstallOptions(inputGTurbo: output))
+  }
+
+  private func safetensorsHeader(_ path: String) throws -> Safetensors.Header {
+    let data = try Data(contentsOf: URL(fileURLWithPath: path))
+    let length = data.prefix(8).withUnsafeBytes { UInt64(littleEndian: $0.loadUnaligned(as: UInt64.self)) }
+    // The installer names shards by file name, as the remote index does.
+    return try Safetensors.parseHeaderBytes(path: (path as NSString).lastPathComponent,
+                                            fileSize: UInt64(data.count),
+                                            headerBytes: data.subdata(in: 8..<(8 + Int(length))))
   }
 
   private func jsonObject(_ root: String, _ relative: String) throws -> [String: Any] {

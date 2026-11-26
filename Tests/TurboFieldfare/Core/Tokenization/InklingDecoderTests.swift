@@ -121,6 +121,31 @@ struct InklingDecoderTests {
         }
     }
 
+    /// A new section inside an open tool call fails at once; the answer text
+    /// that follows never reaches a streaming client.
+    @Test(arguments: ["<|message_model|><|content_text|>leaked<|end_message|>",
+                      "<|content_text|>leaked<|end_message|>",
+                      "<|content_invoke_tool_json|>{}<|end_message|>"])
+    func sectionInsideAToolCallFailsBeforeText(_ tail: String) throws {
+        let text = "<|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":" + tail
+        let decoder = StructuredAssistantDecoder(tokenizer: tok, allowedTools: ["get_weather"],
+                                                 idGenerator: { "call_fixed" })
+        var stream = AssistantTextStream(tokenizer: tok)
+        var events: [StructuredAssistantEvent] = []
+        var thrown = false
+        for id in tok.encode(text, addBOS: false) {
+            do {
+                events += try decoder.consume(tokenID: id, delta: stream.push(id))
+            } catch {
+                thrown = true
+                break
+            }
+        }
+        #expect(thrown)
+        #expect(visible(events).isEmpty, "leaked \(visible(events))")
+        #expect(throws: ToolCallParserError.malformed) { try decoder.finish() }
+    }
+
     @Test("An unterminated tool call fails at finish")
     func unterminatedToolCall() throws {
         let (_, decoder) = try decode("<|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":")
