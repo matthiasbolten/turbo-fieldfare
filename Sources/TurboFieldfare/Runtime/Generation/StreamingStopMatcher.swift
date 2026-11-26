@@ -1,51 +1,67 @@
 import Foundation
 
+/// Withholds streamed text that could still become a stop string and stops
+/// at the earliest match. Matching works on Unicode scalars, not graphemes:
+/// a stop string may begin or end inside what Swift considers one
+/// `Character` (a flag's regional indicators arriving in separate deltas,
+/// a combining mark after an emitted letter).
 public struct StreamingStopMatcher: Sendable {
-    private let stops: [String]
-    private var pending = ""
+    private let stops: [[Unicode.Scalar]]
+    private var pending: [Unicode.Scalar] = []
     public private(set) var isStopped = false
 
     public init(stops: [String]) {
-        self.stops = stops.filter { !$0.isEmpty }
+        self.stops = stops.filter { !$0.isEmpty }.map { Array($0.unicodeScalars) }
     }
 
     public mutating func push(_ text: String) -> String {
         guard !isStopped else { return "" }
-        pending += text
-        if let match = earliestMatch(in: pending) {
-            let output = String(pending[..<match])
-            pending = ""
+        pending.append(contentsOf: text.unicodeScalars)
+        if let match = earliestMatch() {
+            let output = Self.string(pending[..<match])
+            pending = []
             isStopped = true
             return output
         }
-        let retained = longestPossibleSuffix(in: pending)
-        let boundary = pending.index(pending.endIndex, offsetBy: -retained)
-        let output = String(pending[..<boundary])
-        pending = String(pending[boundary...])
+        let boundary = pending.count - longestPossibleSuffix()
+        let output = Self.string(pending[..<boundary])
+        pending.removeFirst(boundary)
         return output
     }
 
     public mutating func finish() -> String {
         guard !isStopped else { return "" }
-        defer { pending = "" }
-        return pending
+        defer { pending = [] }
+        return Self.string(pending[...])
     }
 
-    private func earliestMatch(in text: String) -> String.Index? {
-        stops.compactMap { text.range(of: $0)?.lowerBound }.min()
+    private func earliestMatch() -> Int? {
+        guard !stops.isEmpty, !pending.isEmpty else { return nil }
+        for start in pending.indices {
+            for stop in stops where pending.count - start >= stop.count
+                && pending[start..<(start + stop.count)].elementsEqual(stop) {
+                return start
+            }
+        }
+        return nil
     }
 
-    private func longestPossibleSuffix(in text: String) -> Int {
+    private func longestPossibleSuffix() -> Int {
         var best = 0
         for stop in stops {
-            let maximum = min(text.count, max(stop.count - 1, 0))
-            for length in stride(from: maximum, through: 1, by: -1) {
-                if text.suffix(length) == stop.prefix(length) {
-                    best = max(best, length)
-                    break
-                }
+            let maximum = min(pending.count, stop.count - 1)
+            for length in stride(from: maximum, through: 1, by: -1)
+            where pending.suffix(length).elementsEqual(stop.prefix(length)) {
+                best = max(best, length)
+                break
             }
         }
         return best
+    }
+
+    private static func string(_ scalars: ArraySlice<Unicode.Scalar>) -> String {
+        var view = String.UnicodeScalarView()
+        view.append(contentsOf: scalars)
+        return String(view)
     }
 }

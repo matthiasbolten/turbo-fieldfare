@@ -303,6 +303,10 @@ indirect enum InklingOrderedJSON: Equatable {
     case object([(String, InklingOrderedJSON)])
     case array([InklingOrderedJSON])
     case scalar(JSONValue)
+    /// A number as Python's `json.loads` + `tojson` writes it: a lexeme with
+    /// a fraction or exponent is a float (`1.0` stays `1.0`, shortest
+    /// round-trip repr), anything else an exact integer.
+    case number(python: String, value: JSONValue)
 
     static func == (lhs: Self, rhs: Self) -> Bool { lhs.value == rhs.value }
 
@@ -312,6 +316,7 @@ indirect enum InklingOrderedJSON: Equatable {
             return .object(Dictionary(members.map { ($0.0, $0.1.value) }, uniquingKeysWith: { _, last in last }))
         case .array(let values): return .array(values.map(\.value))
         case .scalar(let value): return value
+        case .number(_, let value): return value
         }
     }
 
@@ -324,6 +329,8 @@ indirect enum InklingOrderedJSON: Equatable {
             return "[" + (try values.map { try $0.serialized() }.joined(separator: ",")) + "]"
         case .scalar(let value):
             return try InklingJSON.string(value)
+        case .number(let python, _):
+            return python
         }
     }
 
@@ -405,6 +412,19 @@ indirect enum InklingOrderedJSON: Equatable {
             while i < b.count, !delimiters.contains(b[i]) { i += 1 }
             guard i > start else { throw Malformed() }
         }
-        return .scalar(try JSONDecoder().decode(JSONValue.self, from: Data(b[start..<i])))
+        let lexeme = Data(b[start..<i])
+        let value = try JSONDecoder().decode(JSONValue.self, from: lexeme)
+        guard b[start] == UInt8(ascii: "-") || (UInt8(ascii: "0")...UInt8(ascii: "9")).contains(b[start]),
+              let text = String(data: lexeme, encoding: .utf8) else {
+            return .scalar(value)
+        }
+        if text.contains(where: { $0 == "." || $0 == "e" || $0 == "E" }) {
+            // Swift's Double description matches Python's float repr
+            // (shortest round trip, `.0` for integral values, exponent from 1e16
+            // and below 1e-4).
+            guard let double = Double(text), double.isFinite else { throw Malformed() }
+            return .number(python: double.description, value: value)
+        }
+        return .number(python: text == "-0" ? "0" : text, value: value)
     }
 }

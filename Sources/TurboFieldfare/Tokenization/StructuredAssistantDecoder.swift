@@ -229,6 +229,17 @@ public final class StructuredAssistantDecoder: @unchecked Sendable {
         }
     }
 
+    /// Routes the detokenizer's final flush. Gemma and ChatML deltas carry
+    /// every token's text, so a tail held back inside a thought section or a
+    /// tool call stays hidden; Inkling's text stream already holds only
+    /// answer text.
+    public func tail(_ text: String) -> [StructuredAssistantEvent] {
+        guard !text.isEmpty, !failed else { return [] }
+        if tokenizer.dialect == .inkling { return [.content(text)] }
+        guard toolTokens == nil, channel == .visible else { return [] }
+        return [.content(text)]
+    }
+
     public func finish() throws {
         guard !failed, toolTokens == nil else {
             throw ToolCallParserError.malformed

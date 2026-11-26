@@ -221,6 +221,12 @@ struct InklingTemplateTests {
         #expect(try InklingChatTemplate.renderToolCall(name: "f", arguments: arguments,
                                                        argumentsJSON: #"{"a":"x","a":"x"}"#).contains(sorted))
 
+        // Numbers render as Python's json.loads + tojson does.
+        let numbers = #"{"n": {"f": 1.0, "e": 1E5, "small": 0.00001, "big": 1e16, "i": -0, "x": 12345678901234567890, "d": 2.50}}"#
+        let parsedNumbers = try JSONDecoder().decode(JSONValue.self, from: Data(numbers.utf8))
+        #expect(try InklingChatTemplate.renderToolCall(name: "f", arguments: parsedNumbers, argumentsJSON: numbers)
+            .contains(#""args":{"n":{"f":1.0,"e":100000.0,"small":1e-05,"big":1e+16,"i":0,"x":12345678901234567890,"d":2.5}}}"#))
+
         // The text's formatting is not part of the call's identity.
         #expect(GFTokenizer.HistoricalToolCall(id: "c", name: "f", arguments: arguments, argumentsJSON: raw)
                 == GFTokenizer.HistoricalToolCall(id: "c", name: "f", arguments: arguments))

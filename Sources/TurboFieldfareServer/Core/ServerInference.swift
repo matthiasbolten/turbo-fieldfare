@@ -320,10 +320,15 @@ public actor ServerModelSession: ServerInferenceBackend {
                             }
                         }
                     case .tail(let text):
-                        let visible = stopMatcher.push(text)
-                        if !visible.isEmpty {
-                            content += visible
-                            onEvent(.content(visible))
+                        // Through the decoder: a tail held inside a hidden
+                        // section must not become answer content.
+                        let shown = decoder.map { $0.tail(text) } ?? [.content(text)]
+                        for case .content(let piece) in shown {
+                            let visible = stopMatcher.push(piece)
+                            if !visible.isEmpty {
+                                content += visible
+                                onEvent(.content(visible))
+                            }
                         }
                     }
                 } catch {

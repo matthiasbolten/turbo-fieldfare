@@ -53,11 +53,11 @@ struct GFDetokenizer {
     /// character once it completes; `flush()` still emits anything left.
     @usableFromInline
     static func withoutTrailingReplacement(_ text: String) -> String {
-        var end = text.endIndex
-        while end > text.startIndex, text[text.index(before: end)] == "\u{FFFD}" {
-            end = text.index(before: end)
-        }
-        return String(text[..<end])
+        // Scalars, not Characters: U+FFFD can join a preceding scalar's
+        // grapheme (U+0600 + U+FFFD is one Character).
+        var scalars = text.unicodeScalars
+        while scalars.last == "\u{FFFD}" { scalars.removeLast() }
+        return String(scalars)
     }
 
     mutating func flush() -> String {

@@ -30,7 +30,8 @@ struct StreamingDetokenizerTests {
         let folder = try #require(Bundle.module.url(forResource: fixture, withExtension: nil,
                                                     subdirectory: "Fixtures"))
         let tok = try await GFTokenizer.load(from: folder)
-        for text in ["e\u{0301}x", "a\r\nb", "\u{1F1E9}\u{1F1EA}!", "ok\u{0301}\u{0302}"] {
+        for text in ["e\u{0301}x", "a\r\nb", "\u{1F1E9}\u{1F1EA}!", "ok\u{0301}\u{0302}",
+                     "\u{0600}é", "\u{0600}\u{0600}€!"] {
             let ids = tok.encode(text, addBOS: false)
             var detok = GFDetokenizer(tokenizer: tok)
             var deltas: [String] = []
@@ -49,5 +50,8 @@ struct StreamingDetokenizerTests {
             out += detok.commitDelta(step)
         }
         #expect(Array(out.utf8) == Array("e\u{0301}\r\n\u{1F1E9}\u{1F1EA}".utf8))
+
+        // A held replacement that forms one Character with the scalar before it.
+        #expect(GFDetokenizer.withoutTrailingReplacement("a\u{0600}\u{FFFD}") == "a\u{0600}")
     }
 }

@@ -36,6 +36,19 @@ struct ChatMLDecoderTests {
         }
     }
 
+    /// The detokenizer tail of a turn cut off inside `<think>` stays hidden;
+    /// after `</think>` it is answer text.
+    @Test("A tail held inside a think span stays hidden")
+    func hiddenTail() throws {
+        let thinking = decoder()
+        _ = try feed("<think>still thinking", into: thinking)
+        #expect(thinking.tail("é").isEmpty)
+
+        let answering = decoder()
+        _ = try feed("<think>done</think>Answer", into: answering)
+        #expect(answering.tail("é") == [.content("é")])
+    }
+
     @Test("Visible text streams through unchanged")
     func plainText() throws {
         let d = decoder()
