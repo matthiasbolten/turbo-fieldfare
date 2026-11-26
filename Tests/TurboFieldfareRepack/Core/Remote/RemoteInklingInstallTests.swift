@@ -190,7 +190,10 @@ extension RemotePayloadCopyTests {
 
   /// A download paused before excluded tensors split requests carries the
   /// older plan's fingerprint; resuming carries its verified ranges over.
-  @Test func inklingResumesACheckpointOfTheBridgingPlan() async throws {
+  /// With `damaged`, a partial layer file is truncated first: the resume
+  /// then repairs the output like a current checkpoint would.
+  @Test(arguments: [false, true])
+  func inklingResumesACheckpointOfTheBridgingPlan(damaged: Bool) async throws {
     let snapshotDir = tmpDirForRemote("inkling-legacy-snap")
     let output = tmpPathForRemote("inkling-legacy")
     defer { cleanUpRemote([snapshotDir, output]) }
@@ -250,12 +253,20 @@ extension RemotePayloadCopyTests {
       planFingerprint: legacy.canonicalFingerprint, totalSourceBytes: legacy.remoteBytesToDownload,
       completedRanges: legacyRanges
     ).write(to: paths.checkpointFile, parentDirectory: paths.parentDirectory)
+    if damaged {
+      let layer = (paths.partialDirectory as NSString).appendingPathComponent("packed_experts/layer_00.bin")
+      try FileHandle(forWritingTo: URL(fileURLWithPath: layer)).truncate(atOffset: 16)
+    }
 
     let result = try await RemoteStreamingRepacker(
       options: remoteOptions(outputDir: output, session: fakeHFSession(), resume: true,
                              rangeChunkBytes: chunk)).run()
-    #expect(result.reusedBytes > 0)
-    #expect(result.downloadedThisRunBytes < result.remoteBytesToDownload)
+    if damaged {
+      #expect(result.reusedBytes == 0)
+    } else {
+      #expect(result.reusedBytes > 0)
+      #expect(result.downloadedThisRunBytes < result.remoteBytesToDownload)
+    }
     _ = try VerifiedInstallTool.run(options: VerifyInstallOptions(inputGTurbo: output))
   }
 

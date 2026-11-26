@@ -392,6 +392,48 @@ Auch die Risiken und der Nit aus dem Review sind behoben:
   zwischen Prefill und Decode festgehalten, sodass nur Decode-Zeit gegen
   Decode-Zeit gerechnet wird.
 
+### Drittes Review (Codex) – Bugs behoben
+
+Codex hat `qwen36-support..4d0a95d` geprüft. In den normalen Gemma- und
+Qwen-Pfaden fand es keine Regression. Alle gemeldeten Bugs sind behoben,
+jeweils mit Test, wo sich der Fehler ohne GPU-Ausfall erzeugen lässt:
+
+1. App: Der Start des Decode-Service gehört zur Load-Sperre, und der
+   geladene Zustand wird darin veröffentlicht. Unload liest die Handles
+   ebenfalls unter der Sperre und wartet auf seine `.unloaded`-Antwort. Ein
+   abgebrochener Kaltstart lässt kein Modell mehr geladen zurück.
+2. GPU: Alle Sampler-Stufen (Softcap/Softmax, Sample, die drei Top-64-Stufen)
+   melden fehlende Encoder; `sampleOnce` wirft dann. Embedding, GEMV und QMM
+   melden fehlende Encoder an den Inkling-Runner, dessen Command-Buffer und
+   Blit-Encoder werfen statt abzustürzen.
+3. Unicode: Zurückgehaltene U+FFFD werden als Skalare entfernt, nicht als
+   Zeichen (U+0600 + U+FFFD).
+4. Stop-Strings: Der Matcher arbeitet auf Unicode-Skalaren und findet auch
+   eine Flagge, deren Hälften in getrennten Deltas ankommen.
+5. Server: Der Detokenizer-Rest läuft durch den strukturierten Decoder und
+   bleibt in einem Thought-Abschnitt oder Tool-Call verborgen.
+6. Tokenizer: Der Cache ist nach Pfad und Datei-Identität geschlüsselt; ein
+   ersetzter Sidecar wird neu geladen. Ein unlesbares Manifest ist ein
+   Fehler statt eines Rückfalls auf den Gemma-Tokenizer, und die App prüft
+   den Dialekt bei jedem Laden.
+7. Experten: Jeder Experte besitzt genau einen Slot der Layer-Datei
+   (Laufzeit und `verify-install`). Rollen, die das Format nicht hat, werden
+   abgewiesen; globale Skalen werden nur für NVFP4 gelesen.
+8. Metadaten: Zählwerte werden vor jeder Allokation begrenzt, doppelte
+   Experten-IDs und Stride 0 abgewiesen, Größenprodukte überlaufgeprüft.
+9. Residente Tensoren: Jede Elementzahl und jeder Bytebereich wird geprüft,
+   bei 4-Bit-Projektionen auch Scale- und Bias-Länge. Embedding, LM-Head und
+   finale Norm laufen über werfende Lookups.
+10. Fortsetzen: Ein alter Checkpoint mit beschädigter Teilausgabe wird wie
+    ein aktueller repariert statt abgewiesen.
+11. Tool-Argumente: Zahlen behalten Pythons Unterscheidung von int und float
+    (`1.0` bleibt `1.0`).
+
+Nicht umgesetzt (Risiko und Nits): `verify-install` für ungleichmäßige
+affine Layouts (die gepinnten Modelle sind gleichmäßig), `textParts` im
+semantischen Prompt-Cache von Gemma/Qwen, die Modellanzeige bei selbst
+gewähltem Verzeichnis und die Bezeichnungen der CLI-Phasen.
+
 ### Phase 5 – Produktintegration
 
 - App: Descriptor `inkling2` (Name „Inkling 2 Mini 4-bit“), Picker-Eintrag,

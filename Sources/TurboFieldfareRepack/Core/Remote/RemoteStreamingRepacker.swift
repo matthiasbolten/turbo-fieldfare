@@ -246,8 +246,22 @@ public final class RemoteStreamingRepacker {
                saved.matches(repoID: options.repoID,
                              requestedRevision: options.revision,
                              sourceIndexSHA256: snapshot.metadata.indexSha256Hex,
-                             planFingerprint: legacy.canonicalFingerprint),
-               try outputFilesMatch(plan: plan, rangePlan: rangePlan) {
+                             planFingerprint: legacy.canonicalFingerprint) {
+                // Same repair policy as a current checkpoint: damaged output
+                // files are recreated and nothing is carried over.
+                let carried: [RemoteCompletedRange]
+                if try outputFilesMatch(plan: plan, rangePlan: rangePlan) {
+                    carried = try Self.migratedCompletedRanges(
+                        saved.completedRanges,
+                        legacy: legacy.coalescedCopies,
+                        current: rangePlan.coalescedCopies,
+                        partialDirectory: paths.partialDirectory)
+                } else {
+                    carried = []
+                    try FileManager.default.removeItem(atPath: paths.partialDirectory)
+                    try Posix.mkdirP(paths.partialDirectory)
+                    try createOutputFiles(plan: plan, paths: paths)
+                }
                 checkpoint = RemoteInstallCheckpoint(
                     repoID: options.repoID,
                     requestedRevision: options.revision,
@@ -255,11 +269,7 @@ public final class RemoteStreamingRepacker {
                     sourceIndexSHA256: snapshot.metadata.indexSha256Hex,
                     planFingerprint: rangePlan.canonicalFingerprint,
                     totalSourceBytes: rangePlan.remoteBytesToDownload,
-                    completedRanges: try Self.migratedCompletedRanges(
-                        saved.completedRanges,
-                        legacy: legacy.coalescedCopies,
-                        current: rangePlan.coalescedCopies,
-                        partialDirectory: paths.partialDirectory))
+                    completedRanges: carried)
                 try checkpoint.write(to: paths.checkpointFile, parentDirectory: paths.parentDirectory)
                 migrated = true
             }
