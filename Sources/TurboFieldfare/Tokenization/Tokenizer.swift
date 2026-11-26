@@ -378,6 +378,10 @@ public struct GFTokenizer: @unchecked Sendable {
         public let toolCalls: [HistoricalToolCall]
         public let toolCallID: String?
         public let name: String?
+        /// The separate text parts of an array-valued message content, when
+        /// the request had them; `content` holds them joined. Inkling renders
+        /// each part as its own section, other dialects use `content`.
+        public let textParts: [String]?
 
         public init(role: Role, content: String) {
             self.role = role
@@ -385,18 +389,21 @@ public struct GFTokenizer: @unchecked Sendable {
             self.toolCalls = []
             self.toolCallID = nil
             self.name = nil
+            self.textParts = nil
         }
 
         public init(role: Role,
                     content: String?,
                     toolCalls: [HistoricalToolCall] = [],
                     toolCallID: String? = nil,
-                    name: String? = nil) {
+                    name: String? = nil,
+                    textParts: [String]? = nil) {
             self.role = role
             self.content = content
             self.toolCalls = toolCalls
             self.toolCallID = toolCallID
             self.name = name
+            self.textParts = textParts
         }
     }
 

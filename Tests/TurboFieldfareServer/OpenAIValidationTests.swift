@@ -5,6 +5,14 @@ import Testing
 
 @Suite("OpenAI request validation")
 struct OpenAIValidationTests {
+    @Test func arrayContentKeepsItsTextParts() throws {
+        let json = #"{"model":"inkling-2-mini","messages":[{"role":"user","content":[{"type":"text","text":"one"},{"type":"text","text":"two"}]}]}"#
+        let request = try JSONDecoder().decode(OpenAIChatRequest.self, from: Data(json.utf8))
+        let validated = try OpenAIRequestValidator.validate(request, modelID: "inkling-2-mini", dialect: .inkling)
+        #expect(validated.messages[0].content == "onetwo")
+        #expect(validated.messages[0].textParts == ["one", "two"])
+    }
+
     @Test func capturedOpenCodeInitialRequestValidates() throws {
         let request = try fixture("opencode-1.15.11-initial.json")
         let validated = try OpenAIRequestValidator.validate(

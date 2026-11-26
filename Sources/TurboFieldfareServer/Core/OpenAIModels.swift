@@ -59,6 +59,13 @@ public enum OpenAIMessageContent: Codable, Equatable, Sendable {
             return parts.compactMap(\.text).joined()
         }
     }
+
+    /// The individual text parts of array content (nil for plain text).
+    func textParts() throws -> [String]? {
+        guard case .parts(let parts) = self else { return nil }
+        _ = try textValue()
+        return parts.compactMap(\.text)
+    }
 }
 
 public struct OpenAIFunctionCall: Codable, Equatable, Sendable {
@@ -460,7 +467,8 @@ public enum OpenAIRequestValidator {
                                               content: content,
                                               toolCalls: calls,
                                               toolCallID: message.toolCallID,
-                                              name: message.name))
+                                              name: message.name,
+                                              textParts: try message.content?.textParts()))
         }
         return result
     }

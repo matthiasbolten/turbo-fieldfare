@@ -116,20 +116,15 @@ enum InklingChatTemplate {
         let effort = Marks.messageSystemMark + Marks.contentTextMark
             + "Thinking effort level: " + (try reasoningEffort.renderedValue())
             + Marks.endMessageMark
+        // As the template: the effort entry precedes the first non-system
+        // message; later system messages render in place. Role-order policy
+        // belongs to the API boundary (the server rejects it there).
         var effortEmitted = false
-        var sawConversation = false
         for message in messages {
             let isSystem = message.role == .system || message.role == .developer
-            if isSystem && sawConversation {
-                throw GFTokenizerError.invalidChatTemplate(
-                    "system messages must precede the conversation")
-            }
-            if !isSystem {
-                sawConversation = true
-                if !effortEmitted {
-                    out += effort
-                    effortEmitted = true
-                }
+            if !isSystem && !effortEmitted {
+                out += effort
+                effortEmitted = true
             }
             out += try renderMessage(message, history: messages)
         }
@@ -141,9 +136,9 @@ enum InklingChatTemplate {
                                       history: [GFTokenizer.Message]) throws -> String {
         switch message.role {
         case .system, .developer:
-            return Marks.messageSystemMark + (try textSection(message))
+            return try textSections(header: Marks.messageSystemMark, message)
         case .user:
-            return Marks.messageUserMark + (try textSection(message))
+            return try textSections(header: Marks.messageUserMark, message)
         case .tool:
             var header = Marks.messageToolMark
             if let name = message.name, !name.isEmpty {
@@ -156,23 +151,30 @@ enum InklingChatTemplate {
                     }
                 }
             }
-            return header + (try textSection(message))
+            return try textSections(header: header, message)
         case .assistant:
             return try renderAssistant(message)
         }
     }
 
-    private static func textSection(_ message: GFTokenizer.Message) throws -> String {
+    /// `header<|content_text|>text<|end_message|>` once per text part (array
+    /// content) or once for string content.
+    private static func textSections(header: String, _ message: GFTokenizer.Message) throws -> String {
+        if let parts = message.textParts {
+            return parts.map { header + Marks.contentTextMark + $0 + Marks.endMessageMark }.joined()
+        }
         guard let content = message.content else {
             throw GFTokenizerError.invalidChatTemplate("\(message.role.rawValue) messages require content")
         }
-        return Marks.contentTextMark + content + Marks.endMessageMark
+        return header + Marks.contentTextMark + content + Marks.endMessageMark
     }
 
     private static func renderAssistant(_ message: GFTokenizer.Message) throws -> String {
         let header = Marks.messageModelMark + (message.name ?? "")
         var out = ""
-        if let content = message.content, !content.isEmpty || message.toolCalls.isEmpty {
+        if let parts = message.textParts {
+            out += parts.map { header + Marks.contentTextMark + $0 + Marks.endMessageMark }.joined()
+        } else if let content = message.content, !content.isEmpty || message.toolCalls.isEmpty {
             out += header + Marks.contentTextMark + content + Marks.endMessageMark
         }
         for call in message.toolCalls {

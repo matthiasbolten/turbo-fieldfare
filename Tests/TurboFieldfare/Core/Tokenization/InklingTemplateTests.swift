@@ -90,14 +90,28 @@ struct InklingTemplateTests {
         #expect(rendered == "<|message_system|><|content_text|>S<|end_message|>" + Self.effort)
     }
 
-    @Test("A system message after the conversation is rejected")
-    func lateSystemRejected() {
-        #expect(throws: GFTokenizerError.self) {
-            _ = try tok.applyChatTemplate([
-                Message(role: .user, content: "Hi"),
-                Message(role: .system, content: "late"),
-            ])
-        }
+    @Test("A system message after the conversation renders in place, as the template does")
+    func lateSystemRendersInPlace() throws {
+        let rendered = try tok.applyChatTemplate([
+            Message(role: .user, content: "Hi"),
+            Message(role: .system, content: "late"),
+        ])
+        #expect(rendered == Self.effort
+            + "<|message_user|><|content_text|>Hi<|end_message|>"
+            + "<|message_system|><|content_text|>late<|end_message|>")
+    }
+
+    @Test("Array content renders one section per text part")
+    func textPartsRenderSeparately() throws {
+        let rendered = try tok.applyChatTemplate([
+            Message(role: .user, content: "onetwo", textParts: ["one", "two"]),
+            Message(role: .assistant, content: "ab", textParts: ["a", "b"]),
+        ])
+        #expect(rendered == Self.effort
+            + "<|message_user|><|content_text|>one<|end_message|>"
+            + "<|message_user|><|content_text|>two<|end_message|>"
+            + "<|message_model|><|content_text|>a<|end_message|>"
+            + "<|message_model|><|content_text|>b<|end_message|><|content_model_end_sampling|>")
     }
 
     @Test("Effort levels render like the template", arguments: [
