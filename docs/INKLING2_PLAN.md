@@ -237,7 +237,35 @@ Ursprünglicher Plan:
 8. **Message-Gate**: RMSNorm(h) ‖ RMSNorm(m) → down (64) → tanh-Gates →
    `(1−f)·h + g·m`.
 
-### Phase 4 – `InklingForwardRunner`
+### Phase 4 – `InklingForwardRunner` – Decode erledigt
+
+Umgesetzt auf `inkling2-support`:
+
+- `InklingForwardRunner` bildet den Layer-Graph von mlx-lm ab: Prelude,
+  geloopter Core, wobei Durchläufe ab dem zweiten von der Prelude-Ausgabe
+  neu starten und Messages aus einer Bank des Vordurchlaufs einmischen,
+  dann Coda und `final_input`. Pro Layer-Durchlauf gibt es eigene KV-Caches
+  (Ringpuffer für SWA) und vier Conv-States. Die Experten streamen pro
+  physischem Layer, sodass sich die Durchläufe den Expert-Cache teilen.
+- `makeForwardRunner` wählt den Runner nach Familie; CLI, Server und App
+  nutzen ihn über das Protokoll `ForwardRunner`.
+- Validierung: Ein Toy-Checkpoint mit allen Mechanismen (globaler Layer mit
+  dynamischer Conv und τ > 1, Loop mit Message-Gates, Block-Residuals,
+  überlaufender Ringpuffer, NVFP4 und MXFP8) wird vom echten
+  `RepackPlanner` umgepackt. Der GPU-Runner stimmt über 7 Positionen und 3
+  Seeds mit einer CPU-Referenz des kompletten Forwards überein: maximal
+  0,4 % der Logit-Skala Abweichung, identische Experten in jedem
+  Durchlauf. Prefill gefolgt von Decode ist bitgleich mit tokenweisem
+  Decode.
+- Befund: Bei knappen Router-Entscheidungen (Abstand ≈ 10⁻⁴) können GPU und
+  CPU verschiedene Experten wählen. Der Test prüft deshalb den Mindestabstand
+  der Testdaten.
+- **Noch offen:** echtes chunked Prefill (der Prompt läuft vorerst Token für
+  Token durch alle 48 Durchläufe), Überlappen von Experten-I/O und GPU,
+  Prefetch für den nächsten Durchlauf. Golden-Werte aus mlx-lm statt der
+  eigenen CPU-Referenz folgen in Phase 6.
+
+Ursprünglicher Plan:
 
 - Eigener Runner, der `LogitProducer`/`ContinuableLogitProducer`/
   `ChunkedPrefillRunner` erfüllt und Streaming, Expert-Cache und

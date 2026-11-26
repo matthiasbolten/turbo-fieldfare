@@ -75,6 +75,8 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
     private let moeOut, moeHalf, postMLP, finalHidden, finalHalf: MTLBuffer
 
     private var position = 0
+    /// Experts routed at each layer visit of the last token (diagnostics).
+    private(set) var lastRoutedExperts: [[Int]] = []
 
     private var d: Int { cfg.hiddenSize }
     private var floatRow: Int { cfg.hiddenSize * MemoryLayout<Float>.stride }
@@ -291,6 +293,7 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
 
         var blockCount = 0
         var preludeBlocks = 0
+        lastRoutedExperts = []
         for (index, visit) in visits.enumerated() {
             if let pass = visit.startsPass {
                 if pass == 0 {
@@ -515,6 +518,7 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
         let tIO = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
         let indices = routerIndices.contents().bindMemory(to: UInt32.self, capacity: cfg.topKExperts)
         let experts = (0..<cfg.topKExperts).map { min(Int(indices[$0]), cfg.numExperts - 1) }
+        lastRoutedExperts.append(experts)
         let blobs = try await model.fetchRoutedExperts(layer: L, experts: experts)
         counters.ioNanos &+= clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - tIO
 
