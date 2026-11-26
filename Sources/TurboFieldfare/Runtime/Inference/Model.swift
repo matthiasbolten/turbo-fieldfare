@@ -361,6 +361,11 @@ public struct Model {
             cachePolicy: expertCachePolicy)
     }
 
+    /// Test hook: experts evicted from the per-layer caches so far.
+    public func expertEvictionCount() -> Int {
+        streamersQueue.sync { streamersBox.streamers.compactMap { $0?.evictionCount }.reduce(0, +) }
+    }
+
     /// Test hook: how many layer files have been opened so far.
     public func openLayerFileCount() -> Int {
         streamersQueue.sync { streamersBox.streamers.compactMap { $0 }.count }

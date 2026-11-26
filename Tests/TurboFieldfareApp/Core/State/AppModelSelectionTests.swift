@@ -159,6 +159,33 @@ import Testing
         #expect(model.modelPathText == gemma.standardizedFileURL.path)
     }
 
+    /// The picked model's directory must hold that model: a Gemma install
+    /// where Qwen is expected does not count as installed, so the picker
+    /// cannot show Qwen while Gemma loads. A directory chosen explicitly
+    /// accepts any supported model.
+    @MainActor
+    @Test func pickedDirectoryMustHoldThePickedModel() throws {
+        let gemma = try makeCompleteModelInstall("picked-gemma")
+        defer { try? FileManager.default.removeItem(at: gemma) }
+        let custom = try makeCompleteModelInstall("picked-custom")
+        defer { try? FileManager.default.removeItem(at: custom) }
+        let model = AppModel(
+            client: MockInferenceClient(),
+            installer: MockModelInstallerClient(descriptor: .default),
+            makeInstaller: { MockModelInstallerClient(descriptor: $0) },
+            modelDirectoryForDescriptor: { _ in gemma })
+        #expect(model.isModelInstalled)
+
+        model.selectModel(.qwen36)
+        #expect(model.installDescriptor == .qwen36)
+        #expect(model.modelPathText == gemma.standardizedFileURL.path)
+        #expect(!model.isModelInstalled)
+        #expect(!model.canLoadModel)
+
+        model.setModelURL(custom)
+        #expect(model.isModelInstalled)
+    }
+
     @MainActor
     private func makeModel(client: any AppInferenceClient,
                            store: AppModelSelectionStore) -> AppModel {

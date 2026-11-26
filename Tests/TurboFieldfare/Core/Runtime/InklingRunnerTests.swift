@@ -87,6 +87,10 @@ import Testing
                                                      outputMode: .logits, config: .defaultChunked,
                                                      into: logits) { progress.append($0) }
         #expect(result == PrefillResult(newPosition: prompt.count, seed: .logitsWritten))
+        if slots < InklingKernels.maxSlots {
+            // Batches smaller than a visit's experts reuse slots within the chunk.
+            #expect(model.expertEvictionCount() > 0)
+        }
         #expect(progress == stride(from: chunk, to: prompt.count, by: chunk).map { $0 } + [prompt.count])
         #expect(expertSets(runner.lastRoutedExperts) == expertSets(reference.lastRoutedExperts))
         expectClose(readHalf(logits, count: InklingToy.vocab), expected, "prefill")

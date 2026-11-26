@@ -73,6 +73,14 @@ public final class PreadExpertStreamer: @unchecked Sendable {
     private var slotLastUse: [Int]
     private var expertUseCount: [Int]
     private var useClock = 0
+    private var evictions = 0
+
+    /// Cached experts replaced by another expert so far (diagnostics, tests).
+    public var evictionCount: Int {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        return evictions
+    }
     private let cacheLock = NSLock()
 
     public init(layout: StreamLayout,
@@ -232,6 +240,7 @@ public final class PreadExpertStreamer: @unchecked Sendable {
             let slot = evictable[offset]
             assignedSlots[index] = slot
             reserved[slot] = true
+            if slotExpert[slot] >= 0 { evictions &+= 1 }
             slotExpert[slot] = -1
             slotLastUse[slot] = clock
         }

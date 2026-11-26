@@ -77,6 +77,9 @@ public func run(args: Args,
                                                vocab: model.config.vocabSize,
                                                samplingVocab: model.config.samplingVocabSize,
                                                logitSoftcap: Float(model.config.finalLogitSoftcap))
+        // Runner counters accumulate over prefill and decode; the first
+        // token event marks the boundary (no decode step has run yet).
+        var prefillCounters: ForwardRunnerCounters?
         let stats = try await runRawCompletion(
             producer: runner,
             tokenizer: tokenizer,
@@ -89,6 +92,7 @@ public func run(args: Args,
                 case .prefill:
                     break
                 case .token(_, _, let delta):
+                    if prefillCounters == nil { prefillCounters = runner.counters }
                     if !delta.isEmpty { stdout.write(Data(delta.utf8)) }
                 case .tail(let tail):
                     stdout.write(Data(tail.utf8))
@@ -98,7 +102,11 @@ public func run(args: Args,
         if ProcessInfo.processInfo.environment["TURBO_FIELDFARE_PHASES"] == "1" {
             let ms = { (n: UInt64) in String(format: "%.1f", Double(n) / 1e6) }
             let total = stats.decodeSeconds * 1000
-            let phases = runner.counters
+            let end = runner.counters, start = prefillCounters ?? end
+            var phases = ForwardRunnerCounters()
+            phases.cb1Nanos = end.cb1Nanos &- start.cb1Nanos
+            phases.ioNanos = end.ioNanos &- start.ioNanos
+            phases.cb2Nanos = end.cb2Nanos &- start.cb2Nanos
             let accounted = Double(phases.cb1Nanos + phases.ioNanos
                                    + phases.cb2Nanos) / 1e6
             var lines = "\n[phases over \(stats.newTokens) tokens, decode "

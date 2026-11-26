@@ -372,10 +372,25 @@ Bugs sind behoben, jeweils mit Regressionstest:
    andere Strukturtoken bricht ab, bevor ein neuer Abschnitt Text streamen
    kann.
 
-Offen sind die Risiken aus dem Review: die Dtype-Prüfung residenter
-Inkling-Tensoren, die Schlüsselreihenfolge verschachtelter Tool-Argumente,
-der Abgleich zwischen Picker-Auswahl und geladenem Modell sowie das
-Phasen-Timing im CLI.
+Auch die Risiken und der Nit aus dem Review sind behoben:
+
+- Residente Tensoren: Der Runner bindet jeden Tensor mit einer Typprüfung
+  (FP32, BF16 oder 4-Bit-affin `[out, in]`, dazu die Elementzahl, wo der
+  Kernel sie festlegt). Ein anders konvertierter Checkpoint scheitert beim
+  Laden, statt auf der GPU falsch gelesen zu werden.
+- Tool-Argumente: Historische Tool-Calls tragen ihren JSON-Text mit. Das
+  Inkling-Template sortiert nur die oberste Schlüsselebene und behält die
+  Reihenfolge verschachtelter Objekte, wie `tojson` im gepinnten Jinja. Die
+  Gleichheit von Calls ignoriert die Formatierung des Textes, damit der
+  semantische Prompt-Cache-Abgleich unverändert bleibt.
+- App: Das Verzeichnis des im Picker gewählten Modells muss genau dieses
+  Modell enthalten. Ein explizit gewähltes Verzeichnis akzeptiert weiter
+  jedes unterstützte Modell.
+- Expert-Cache-Test: Mit zwei Slots wird jetzt geprüft, dass tatsächlich
+  Experten verdrängt werden (Zähler `expertEvictionCount()`).
+- CLI-Phasen (`TURBO_FIELDFARE_PHASES=1`): Die Zähler werden an der Grenze
+  zwischen Prefill und Decode festgehalten, sodass nur Decode-Zeit gegen
+  Decode-Zeit gerechnet wird.
 
 ### Phase 5 – Produktintegration
 

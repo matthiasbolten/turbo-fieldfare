@@ -351,7 +351,7 @@ public final class AppModel {
         diagnostics = nil
         error = nil
         phase = .idle
-        installationStatus = AppModelInstallationProbe.status(at: URL(fileURLWithPath: path))
+        installationStatus = probeInstallation(at: URL(fileURLWithPath: path))
         refreshInstallReadiness()
 
         if let lifecycle = client as? AppModelLifecycleClient {
@@ -549,11 +549,21 @@ public final class AppModel {
         refreshInstallReadiness(at: directory)
     }
 
+    /// The picked model's own directory must hold exactly that model, so the
+    /// picker never shows one model while another loads. A directory the
+    /// user chose explicitly accepts any supported model (the runtime detects
+    /// the family from the manifest at load).
+    private func probeInstallation(at directory: URL) -> AppModelInstallationStatus {
+        let directory = directory.standardizedFileURL
+        let picked = installer.descriptor
+        if directory.path == modelDirectoryForDescriptor(picked).standardizedFileURL.path {
+            return AppModelInstallationProbe.status(at: directory, descriptor: picked)
+        }
+        return AppModelInstallationProbe.status(at: directory)
+    }
+
     private func refreshInstallReadiness(at outputDirectory: URL) {
-        // Accept whichever supported model is installed here; the runtime
-        // detects the family from the manifest at load. Only the post-install
-        // check below pins the result to the descriptor we downloaded.
-        installationStatus = AppModelInstallationProbe.status(at: outputDirectory)
+        installationStatus = probeInstallation(at: outputDirectory)
         guard !isModelInstalled else { return }
         installReadiness = .checking
         do {
