@@ -13,6 +13,7 @@ enum GeneratorError: Error, CustomStringConvertible, Equatable {
     case invalidGenerationConfig(String)
     case invalidContinuation(String)
     case emptyPrompt
+    case samplingFailed(String)
 
     public var description: String {
         switch self {
@@ -24,6 +25,8 @@ enum GeneratorError: Error, CustomStringConvertible, Equatable {
             return reason
         case .emptyPrompt:
             return "empty prompt"
+        case .samplingFailed(let reason):
+            return "sampling failed: \(reason)"
         }
     }
 }

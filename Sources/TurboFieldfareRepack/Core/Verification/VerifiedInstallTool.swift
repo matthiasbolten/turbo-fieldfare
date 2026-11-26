@@ -80,6 +80,9 @@ public enum VerifiedInstallTool {
 
     private struct ManifestArch: Decodable {
         let family: String?
+        let hiddenSize: Int?
+        let moeIntermediateSize: Int?
+        let numExperts: Int?
     }
 
     private struct Manifest: Decodable {
@@ -185,6 +188,13 @@ public enum VerifiedInstallTool {
             throw RepackError.configurationInvalid(detail: "packed expert layer ids must be 0..<numLayers, each once")
         }
         let inkling = manifest.arch?.family == "inkling2"
+        if inkling {
+            guard let experts = manifest.arch?.numExperts, layout.expertsPerLayer == experts,
+                  manifest.expertsPerLayer == experts else {
+                throw RepackError.configurationInvalid(detail:
+                    "packed expert count \(layout.expertsPerLayer) does not match the architecture's numExperts")
+            }
+        }
         for layer in layout.layers {
             guard layer.layer >= 0 && layer.layer < layout.numLayers else {
                 throw RepackError.configurationInvalid(detail: "packed expert layer index out of range")
@@ -196,7 +206,7 @@ public enum VerifiedInstallTool {
             }
             let expectedLayerSize = UInt64(layout.expertsPerLayer) * layerStride
             if inkling || layer.quant != nil {
-                try validateMicroscaled(layer: layer, stride: layerStride)
+                try validateMicroscaled(layer: layer, stride: layerStride, arch: manifest.arch)
             }
             guard layer.experts.count == layout.expertsPerLayer else {
                 throw RepackError.configurationInvalid(
@@ -247,20 +257,23 @@ public enum VerifiedInstallTool {
     /// Inkling layers must name a supported microscaled format, carry every
     /// sub-tensor it needs inside the stride, and use the same sub-tensor
     /// offsets in every expert (the kernels read expert 0's).
-    private static func validateMicroscaled(layer: Layer, stride: UInt64) throws {
+    private static func validateMicroscaled(layer: Layer, stride: UInt64, arch: ManifestArch?) throws {
         let name = "packed_experts/\(layer.file)"
-        guard let quant = layer.quant, let roles = microscaledRoles[quant] else {
+        guard let quant = layer.quant, microscaledRoles[quant] != nil else {
             throw RepackError.configurationInvalid(
                 detail: "\(name) lacks a supported nvfp4/mxfp8 quant entry")
         }
         guard let reference = layer.experts.first?.tensors else {
             throw RepackError.configurationInvalid(detail: "\(name) experts lack tensor entries")
         }
-        for role in roles {
-            guard let entry = reference[role], entry.size > 0,
-                  entry.offset.addingReportingOverflow(entry.size).partialValue <= stride else {
-                throw RepackError.configurationInvalid(detail: "\(name) expert lacks a valid \(role)")
-            }
+        guard let d = arch?.hiddenSize, let f = arch?.moeIntermediateSize else {
+            throw RepackError.configurationInvalid(
+                detail: "manifest arch lacks hiddenSize/moeIntermediateSize for \(name)")
+        }
+        if let problem = MicroscaledExpertGeometry.problem(
+            mode: quant.mode, d: d, f: f, stride: stride,
+            roles: reference.mapValues { (offset: $0.offset, size: $0.size) }) {
+            throw RepackError.configurationInvalid(detail: "\(name) \(problem)")
         }
         for (index, expert) in layer.experts.enumerated() where expert.tensors != reference {
             throw RepackError.configurationInvalid(

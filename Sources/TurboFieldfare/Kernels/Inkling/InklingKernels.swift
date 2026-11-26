@@ -71,6 +71,18 @@ final class InklingKernels {
     private let relativeBias, attention: MTLComputePipelineState
     private let maskPadded, addF32, toHalf: MTLComputePipelineState
 
+    /// Dispatches skipped because Metal returned no compute encoder. The
+    /// runner compares it across a step and fails the step if it grew.
+    private(set) var missingEncoders = 0
+
+    private func makeEncoder(_ commandBuffer: MTLCommandBuffer) -> MTLComputeCommandEncoder? {
+        guard let encoder = commandBuffer.makeComputeCommandEncoder() else {
+            missingEncoders &+= 1
+            return nil
+        }
+        return encoder
+    }
+
     init(context: MetalContext) throws {
         gateUpNVFP4 = try context.pipeline("inkling_expert_gate_up_nvfp4")
         gateUpMXFP8 = try context.pipeline("inkling_expert_gate_up_mxfp8")
@@ -112,7 +124,7 @@ final class InklingKernels {
                             x: MTLBuffer, acts: MTLBuffer,
                             d: Int, f: Int,
                             gateSoftcap: Float, upSoftcap: Float) {
-        guard let encoder = commandBuffer.makeComputeCommandEncoder() else { return }
+        guard let encoder = makeEncoder(commandBuffer) else { return }
         encoder.setComputePipelineState(format.mode == .nvfp4 ? gateUpNVFP4 : gateUpMXFP8)
         bindSlots(encoder, slots: slots, format: format)
         var off = offsets
@@ -135,7 +147,7 @@ final class InklingKernels {
                           offsets: InklingExpertOffsets,
                           acts: MTLBuffer, weights: MTLBuffer, out: MTLBuffer,
                           d: Int, f: Int) {
-        guard let encoder = commandBuffer.makeComputeCommandEncoder() else { return }
+        guard let encoder = makeEncoder(commandBuffer) else { return }
         encoder.setComputePipelineState(format.mode == .nvfp4 ? downNVFP4 : downMXFP8)
         bindSlots(encoder, slots: slots, format: format)
         var off = offsets
@@ -165,7 +177,7 @@ final class InklingKernels {
                                    assignments: MTLBuffer, assignmentsOffset: Int, count: Int,
                                    d: Int, f: Int, k: Int,
                                    gateSoftcap: Float, upSoftcap: Float) {
-        guard count > 0, let encoder = commandBuffer.makeComputeCommandEncoder() else { return }
+        guard count > 0, let encoder = makeEncoder(commandBuffer) else { return }
         encoder.setComputePipelineState(format.mode == .nvfp4 ? groupedGateUpNVFP4 : groupedGateUpMXFP8)
         bindSlots(encoder, slots: slots, format: format)
         var off = offsets
@@ -190,7 +202,7 @@ final class InklingKernels {
                                  acts: MTLBuffer, weights: MTLBuffer, partial: MTLBuffer,
                                  assignments: MTLBuffer, assignmentsOffset: Int, count: Int,
                                  d: Int, f: Int, k: Int) {
-        guard count > 0, let encoder = commandBuffer.makeComputeCommandEncoder() else { return }
+        guard count > 0, let encoder = makeEncoder(commandBuffer) else { return }
         encoder.setComputePipelineState(format.mode == .nvfp4 ? groupedDownNVFP4 : groupedDownMXFP8)
         bindSlots(encoder, slots: slots, format: format)
         var off = offsets
@@ -210,7 +222,7 @@ final class InklingKernels {
     /// `out[t, :] = sum_j partial[t * k + j, :]` for `rows` tokens.
     func encodeMoEReduce(commandBuffer: MTLCommandBuffer, partial: MTLBuffer, out: MTLBuffer,
                          d: Int, k: Int, rows: Int) {
-        guard let encoder = commandBuffer.makeComputeCommandEncoder() else { return }
+        guard let encoder = makeEncoder(commandBuffer) else { return }
         var dim = UInt32(d), kk = UInt32(k), r = UInt32(rows)
         encoder.setComputePipelineState(moeReduce)
         encoder.setBuffer(partial, offset: 0, index: 0)
@@ -250,7 +262,7 @@ final class InklingKernels {
                       indices: MTLBuffer, weights: MTLBuffer,
                       experts: Int, d: Int, topK: Int, routeScale: Float, rows: Int = 1) {
         precondition(experts <= Self.maxRouterExperts && topK <= Self.maxSlots && d % 4 == 0)
-        guard let encoder = commandBuffer.makeComputeCommandEncoder() else { return }
+        guard let encoder = makeEncoder(commandBuffer) else { return }
         var e = UInt32(experts), dim = UInt32(d), k = UInt32(topK), scale = routeScale, r = UInt32(rows)
         encoder.setComputePipelineState(routerLogits)
         encoder.setBuffer(w, offset: wOffset, index: 0)
@@ -283,7 +295,7 @@ final class InklingKernels {
                              x: MTLBuffer, xOffset: Int = 0, xStride: Int? = nil,
                              gamma: (buffer: MTLBuffer, offset: Int)?,
                              out: MTLBuffer, d: Int, rows: Int = 1, eps: Float) {
-        guard let encoder = commandBuffer.makeComputeCommandEncoder() else { return }
+        guard let encoder = makeEncoder(commandBuffer) else { return }
         var dim = UInt32(d), epsilon = eps, hasGamma: UInt32 = gamma == nil ? 0 : 1
         var stride = UInt32(xStride ?? d)
         encoder.setComputePipelineState(rmsNormToHalf)
@@ -303,7 +315,7 @@ final class InklingKernels {
     func encodeRMSNorm(commandBuffer: MTLCommandBuffer, x: MTLBuffer, xOffset: Int = 0,
                        xStride: Int? = nil, out: MTLBuffer, outOffset: Int = 0,
                        d: Int, rows: Int = 1, eps: Float) {
-        guard let encoder = commandBuffer.makeComputeCommandEncoder() else { return }
+        guard let encoder = makeEncoder(commandBuffer) else { return }
         var dim = UInt32(d), epsilon = eps, stride = UInt32(xStride ?? d)
         encoder.setComputePipelineState(rmsNorm)
         encoder.setBuffer(x, offset: xOffset, index: 0)
@@ -320,7 +332,7 @@ final class InklingKernels {
     func encodeRMSNormHalfToFloat(commandBuffer: MTLCommandBuffer, x: MTLBuffer,
                                   gamma: (buffer: MTLBuffer, offset: Int),
                                   out: MTLBuffer, d: Int, rows: Int = 1, eps: Float) {
-        guard let encoder = commandBuffer.makeComputeCommandEncoder() else { return }
+        guard let encoder = makeEncoder(commandBuffer) else { return }
         var dim = UInt32(d), epsilon = eps
         encoder.setComputePipelineState(embedNorm)
         encoder.setBuffer(x, offset: 0, index: 0)
@@ -340,7 +352,7 @@ final class InklingKernels {
                       out: MTLBuffer, heads: Int, dim: Int,
                       threshold: Float, taus: [Float]) {
         precondition(dim <= Self.maxHeadDim && !taus.isEmpty)
-        guard let encoder = commandBuffer.makeComputeCommandEncoder() else { return }
+        guard let encoder = makeEncoder(commandBuffer) else { return }
         var d = UInt32(dim), hasScale: UInt32 = scale == nil ? 0 : 1, thr = threshold
         var perRow = UInt32(heads), t = taus
         encoder.setComputePipelineState(l2Clip)
@@ -365,7 +377,7 @@ final class InklingKernels {
                        kvHeads: Int, dim: Int, capacity: Int, p0: Int, rows: Int = 1,
                        threshold: Float, eps: Float) {
         precondition(dim <= Self.maxHeadDim && rows <= capacity)
-        guard let encoder = commandBuffer.makeComputeCommandEncoder() else { return }
+        guard let encoder = makeEncoder(commandBuffer) else { return }
         var d = UInt32(dim), cap = UInt32(capacity), start = UInt32(p0), thr = threshold, e = eps
         var heads = UInt32(kvHeads)
         encoder.setComputePipelineState(kvStore)
@@ -395,7 +407,7 @@ final class InklingKernels {
                                state: MTLBuffer, stateOffset: Int = 0,
                                out: MTLBuffer, channels: Int, kernel: Int, rows: Int = 1) {
         precondition(kernel <= Self.maxConvKernel)
-        guard let encoder = commandBuffer.makeComputeCommandEncoder() else { return }
+        guard let encoder = makeEncoder(commandBuffer) else { return }
         let pso = inputIsFloat ? convStaticF32 : convStatic
         var c = UInt32(channels), k = UInt32(kernel), r = UInt32(rows)
         encoder.setComputePipelineState(pso)
@@ -420,7 +432,7 @@ final class InklingKernels {
                                 out: MTLBuffer, channels: Int, kernel: Int, heads: Int,
                                 rows: Int = 1) {
         precondition(channels % heads == 0 && kernel <= Self.maxConvKernel)
-        guard let encoder = commandBuffer.makeComputeCommandEncoder() else { return }
+        guard let encoder = makeEncoder(commandBuffer) else { return }
         var c = UInt32(channels), k = UInt32(kernel), h = UInt32(heads), r = UInt32(rows)
         encoder.setComputePipelineState(convDynamic)
         encoder.setBuffer(x, offset: 0, index: 0)
@@ -450,7 +462,7 @@ final class InklingKernels {
                               d: Int, rows: Int = 1) {
         precondition(count >= 1 && count <= Self.maxDepthSources)
         precondition(queryCount >= 1 && queryCount <= Self.maxDepthQueries)
-        guard let encoder = commandBuffer.makeComputeCommandEncoder() else { return }
+        guard let encoder = makeEncoder(commandBuffer) else { return }
         var n = UInt32(count), q = UInt32(queryCount), dim = UInt32(d)
         var sStride = UInt32(sourceStride ?? d), oStride = UInt32(outStride ?? queryCount * d)
         encoder.setComputePipelineState(depthAttention)
@@ -479,7 +491,7 @@ final class InklingKernels {
                            states: MTLBuffer,
                            out: MTLBuffer, outOffset: Int = 0, outStride: Int? = nil,
                            d: Int, rank: Int, rows: Int = 1, eps: Float) {
-        guard let encoder = commandBuffer.makeComputeCommandEncoder() else { return }
+        guard let encoder = makeEncoder(commandBuffer) else { return }
         var dim = UInt32(d), r = UInt32(rank), e = eps, rowCount = UInt32(rows)
         var strides = InklingGateStrides(h: UInt32(hStride ?? d), m: UInt32(mStride ?? d),
                                          out: UInt32(outStride ?? d))
@@ -516,7 +528,7 @@ final class InklingKernels {
     func encodeRelativeBias(commandBuffer: MTLCommandBuffer,
                             rel: MTLBuffer, proj: MTLBuffer, projOffset: Int,
                             bias: MTLBuffer, heads: Int, dRel: Int, buckets: Int) {
-        guard let encoder = commandBuffer.makeComputeCommandEncoder() else { return }
+        guard let encoder = makeEncoder(commandBuffer) else { return }
         var h = UInt32(heads), dr = UInt32(dRel), r = UInt32(buckets)
         encoder.setComputePipelineState(relativeBias)
         encoder.setBuffer(rel, offset: 0, index: 0)
@@ -545,7 +557,7 @@ final class InklingKernels {
         let lastPosition = p0 + rows - 1
         let span = window > 0 ? min(lastPosition + 1, window + rows - 1) : lastPosition + 1
         precondition(span <= capacity, "cache capacity \(capacity) below the attended span \(span)")
-        guard let encoder = commandBuffer.makeComputeCommandEncoder() else { return }
+        guard let encoder = makeEncoder(commandBuffer) else { return }
         var params = InklingAttentionParams(
             numQHeads: UInt32(qHeads), numKVHeads: UInt32(kvHeads), headDim: UInt32(headDim),
             capacity: UInt32(capacity), p0: UInt32(p0), window: UInt32(window),
@@ -569,7 +581,7 @@ final class InklingKernels {
     /// Sets FP16 logits `unpadded ..< vocab` (embedding padding rows) to -inf.
     func encodeMaskPaddedLogits(commandBuffer: MTLCommandBuffer, logits: MTLBuffer,
                                 unpadded: Int, vocab: Int) {
-        guard vocab > unpadded, let encoder = commandBuffer.makeComputeCommandEncoder() else { return }
+        guard vocab > unpadded, let encoder = makeEncoder(commandBuffer) else { return }
         var u = UInt32(unpadded), v = UInt32(vocab)
         encoder.setComputePipelineState(maskPadded)
         encoder.setBuffer(logits, offset: 0, index: 0)
@@ -582,7 +594,7 @@ final class InklingKernels {
     /// `out = a + b` over `count` FP32 values; `out` may be `a`.
     func encodeAdd(commandBuffer: MTLCommandBuffer, a: MTLBuffer, b: MTLBuffer,
                    out: MTLBuffer, count: Int) {
-        guard let encoder = commandBuffer.makeComputeCommandEncoder() else { return }
+        guard let encoder = makeEncoder(commandBuffer) else { return }
         var n = UInt32(count)
         encoder.setComputePipelineState(addF32)
         encoder.setBuffer(a, offset: 0, index: 0)
@@ -595,7 +607,7 @@ final class InklingKernels {
 
     /// FP32 to FP16 for GEMV inputs.
     func encodeToHalf(commandBuffer: MTLCommandBuffer, x: MTLBuffer, out: MTLBuffer, count: Int) {
-        guard let encoder = commandBuffer.makeComputeCommandEncoder() else { return }
+        guard let encoder = makeEncoder(commandBuffer) else { return }
         var n = UInt32(count)
         encoder.setComputePipelineState(toHalf)
         encoder.setBuffer(x, offset: 0, index: 0)

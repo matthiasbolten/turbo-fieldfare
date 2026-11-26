@@ -17,6 +17,8 @@ public final class DecodeServiceInferenceClient: AppModelLifecycleClient,
     private let connection = Mutex(Connection())
     private let serviceURL: URL
     private let inferenceMemory = Mutex<UInt64?>(nil)
+    /// Serializes load and unload exchanges on the service pipe.
+    private let pipeLock = PipeExchangeLock()
     public let generationTranscriptMailbox = GenerationTranscriptMailbox()
 
     public var currentInferenceMemoryBytes: UInt64? {
@@ -38,9 +40,11 @@ public final class DecodeServiceInferenceClient: AppModelLifecycleClient,
             modelPath: modelDirectory.path, maxContextTokens: maxContextTokens,
             runtimeOptions: Self.decodeRuntimeOptions(options),
             forceLogitsHead: forceLogitsHead)
-        try handles.input.write(contentsOf: DecodeFrameCodec.encode(
-            DecodeServiceCommand.load(request)))
-        let event = try await readEvent(from: handles.output)
+        let event = try await pipeLock.withExchange { [self] in
+            try handles.input.write(contentsOf: DecodeFrameCodec.encode(
+                DecodeServiceCommand.load(request)))
+            return try await readEvent(from: handles.output)
+        }
         guard event.generationID == request.requestID, event.kind == .ready else {
             throw AppInferenceError.modelLoadFailed(
                 event.error ?? "decode service load failed")
@@ -53,9 +57,17 @@ public final class DecodeServiceInferenceClient: AppModelLifecycleClient,
     public func unload() async {
         guard let handles = currentHandles() else { return }
         let requestID = UUID()
-        try? handles.input.write(contentsOf: DecodeFrameCodec.encode(
-            DecodeServiceCommand.unload(requestID)))
-        _ = try? await readEvent(from: handles.output)
+        await pipeLock.withExchange { [self] in
+            do {
+                try handles.input.write(contentsOf: DecodeFrameCodec.encode(
+                    DecodeServiceCommand.unload(requestID)))
+                // Skip replies to earlier requests; the service answers in order.
+                for _ in 0..<64 {
+                    let event = try await readEvent(from: handles.output)
+                    if event.generationID == requestID { break }
+                }
+            } catch {}
+        }
         connection.withLock { $0.loadedDirectory = nil }
         inferenceMemory.withLock { $0 = nil }
     }

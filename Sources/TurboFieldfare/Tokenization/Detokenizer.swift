@@ -70,16 +70,20 @@ struct GFDetokenizer {
         return commitDelta(fullText)
     }
 
+    /// Emits what `current` adds to the text emitted so far. Compares UTF-8
+    /// bytes, not `Character`s: a later scalar may extend an emitted grapheme
+    /// (`e` + U+0301, CR + LF, two regional indicators), which would break a
+    /// grapheme-wise prefix check and lose the new scalar.
     @usableFromInline
     mutating func commitDelta(_ current: String) -> String {
-        guard current.hasPrefix(emitted) else {
+        guard current.utf8.starts(with: emitted.utf8) else {
             // Decoder altered the prefix — extremely rare in append-only streams.
             // Resync rather than emit garbage; the user-visible loss is bounded
             // to whatever was retokenized.
             emitted = current
             return ""
         }
-        let delta = String(current.dropFirst(emitted.count))
+        let delta = String(decoding: current.utf8.dropFirst(emitted.utf8.count), as: UTF8.self)
         emitted = current
         return delta
     }

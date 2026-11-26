@@ -197,13 +197,13 @@ public func runRawCompletion(producer: any LogitProducer,
             case .greedyToken(let token):
                 tokenID = Int32(bitPattern: token)
             case .logitsWritten:
-                tokenID = sampleOnce(scratch: scratch, context: context,
+                tokenID = try sampleOnce(scratch: scratch, context: context,
                                      history: history, config: config, position: generated)
             }
         } else if fusedGreedy {
             tokenID = Int32(bitPattern: fusedRunner!.lastGreedyToken)
         } else {
-            tokenID = sampleOnce(scratch: scratch, context: context,
+            tokenID = try sampleOnce(scratch: scratch, context: context,
                                  history: history, config: config, position: generated)
         }
         generated += 1
@@ -253,12 +253,29 @@ public func runRawCompletion(producer: any LogitProducer,
                            uncommittedBoundaryTokenIDs: uncommittedBoundaryTokenIDs)
 }
 
+/// Samples one token. The output slot is poisoned first and the command
+/// buffer checked, so a failed or skipped GPU sample throws instead of
+/// returning the previous token.
 private func sampleOnce(scratch: RawCompletionScratch, context: MetalContext,
-                        history: [Int32], config: GenerationConfig, position: Int) -> Int32 {
-    let cb = context.queue.makeCommandBuffer()!
+                        history: [Int32], config: GenerationConfig, position: Int) throws -> Int32 {
+    guard let cb = context.queue.makeCommandBuffer() else {
+        throw GeneratorError.samplingFailed("could not create the sampling command buffer")
+    }
+    let out = scratch.outToken.contents()
+    out.storeBytes(of: UInt32.max, as: UInt32.self)
     scratch.sampler.sample(commandBuffer: cb, logits: scratch.logits, probs: scratch.probs,
                            history: history, config: config, position: position,
                            outToken: scratch.outToken)
     cb.commit(); cb.waitUntilCompleted()
-    return Int32(bitPattern: scratch.outToken.contents().load(as: UInt32.self))
+    if let error = cb.error {
+        throw GeneratorError.samplingFailed(error.localizedDescription)
+    }
+    guard cb.status == .completed else {
+        throw GeneratorError.samplingFailed("command buffer ended with status \(cb.status.rawValue)")
+    }
+    let token = out.load(as: UInt32.self)
+    guard Int(token) < scratch.sampler.vocab else {
+        throw GeneratorError.samplingFailed("sampler wrote no valid token (\(token))")
+    }
+    return Int32(bitPattern: token)
 }

@@ -251,10 +251,13 @@ enum PackedExpertsLayoutReader {
                 detail: "layout.json: layer \(layer) \(quant.mode.rawValue) with \(quant.bits) bits "
                     + "and group \(quant.groupSize) is not supported")
         }
-        guard let reference = experts.first?.subTensors else { return }
+        guard let reference = experts.first?.subTensors else {
+            throw ModelError.indexCorrupt(detail: "layout.json: layer \(layer) has no experts")
+        }
         for role in quant.requiredRoles {
             guard let entry = reference[role], entry.size > 0,
-                  entry.offset.addingReportingOverflow(entry.size).partialValue <= stride else {
+                  case let (end, overflow) = entry.offset.addingReportingOverflow(entry.size),
+                  !overflow, end <= stride else {
                 throw ModelError.indexCorrupt(
                     detail: "layout.json: layer \(layer) \(quant.mode.rawValue) expert lacks a valid \(role)")
             }

@@ -88,6 +88,8 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
     private var inconsistent = false
     /// Committed command buffers whose errors are not yet checked.
     private var unchecked: [MTLCommandBuffer] = []
+    /// Why the last `reset()` could not clear the state, if it failed.
+    private var resetFailure: String?
     /// Experts routed at each layer visit of the last row of the last step
     /// (diagnostics).
     private(set) var lastRoutedExperts: [[Int]] = []
@@ -250,24 +252,41 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
 
     // MARK: - LogitProducer
 
+    /// Clears the convolution states. The runner stays unusable (every step
+    /// throws) until a reset whose GPU clear provably completed.
     public func reset() {
+        inconsistent = true
         position = 0
-        inconsistent = false
+        // Command buffers of an abandoned step must not write after the clear.
+        for cb in unchecked { Self.wait(cb) }
         unchecked.removeAll()
-        let cb = ctx.queue.makeCommandBuffer()!
-        let blit = cb.makeBlitCommandEncoder()!
+        guard let cb = ctx.queue.makeCommandBuffer(), let blit = cb.makeBlitCommandEncoder() else {
+            resetFailure = "could not create the reset command buffer"
+            return
+        }
         for states in convStates {
             for state in states { blit.fill(buffer: state, range: 0..<state.length, value: 0) }
         }
         blit.endEncoding()
         cb.commit()
         cb.waitUntilCompleted()
+        if let error = cb.error {
+            resetFailure = "reset failed: \(error.localizedDescription)"
+        } else if cb.status != .completed {
+            resetFailure = "reset command buffer ended with status \(cb.status.rawValue)"
+        } else {
+            resetFailure = nil
+            inconsistent = false
+        }
+    }
+
+    private func inconsistentError() -> PrefillError {
+        .prefillCursorMismatch(resetFailure.map { "the runner is unusable: \($0); reset again" }
+                               ?? "a failed step left the runner inconsistent; reset first")
     }
 
     public func prepareForContinuation(expectedPosition: Int) throws {
-        guard !inconsistent else {
-            throw PrefillError.prefillCursorMismatch("a failed step left the runner inconsistent; reset first")
-        }
+        guard !inconsistent else { throw inconsistentError() }
         guard expectedPosition == position else {
             throw PrefillError.prefillCursorMismatch(
                 "continuation expects \(expectedPosition) but the runner is at \(position)")
@@ -310,9 +329,7 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
     private func step(tokens: [Int32], startPosition: Int, logits: MTLBuffer?) async throws {
         let rows = tokens.count
         precondition(rows >= 1 && rows <= chunkTokens)
-        guard !inconsistent else {
-            throw PrefillError.prefillCursorMismatch("a failed step left the runner inconsistent; reset first")
-        }
+        guard !inconsistent else { throw inconsistentError() }
         guard startPosition == position else {
             throw PrefillError.prefillCursorMismatch(
                 "produce cursor \(position) != position \(startPosition)")
@@ -322,6 +339,7 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
                 "positions up to \(startPosition + rows - 1) exceed maxContext \(maxContext)")
         }
         inconsistent = true
+        let missingEncoders = kernels.missingEncoders
         let D = d, eps = Float(ink.rmsNormEps)
         let blockStride = rows * D          // elements between block sources
 
@@ -380,6 +398,10 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
             counters.headNanos &+= clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - tHead
         }
         try drain()
+        guard kernels.missingEncoders == missingEncoders else {
+            throw PrefillError.prefillCursorMismatch(
+                "\(kernels.missingEncoders - missingEncoders) dispatches had no compute encoder")
+        }
         position = startPosition + rows
         inconsistent = false
     }

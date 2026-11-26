@@ -483,6 +483,7 @@ extension Model {
                 throw ModelError.indexCorrupt(
                     detail: "layout.json: every Inkling layer needs an nvfp4 or mxfp8 quant entry")
             }
+            try validateInklingExpertGeometry(layout: layout, config: expecting)
         }
         if resolvedIntegrityPolicy == .sizeCheckTrustedReceipt {
             let receiptStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
@@ -589,6 +590,29 @@ extension Model {
                         detail: "\(relativePath) expert \(expert.expert) range exceeds file size")
                 }
             }
+        }
+    }
+}
+
+/// Inkling expert storage must match the architecture exactly: one entry per
+/// configured expert in every layer, and sub-tensors whose sizes, alignment
+/// and ranges match the kernels' reads (otherwise the GPU would interpret
+/// weight bytes as scales, or read past a short projection).
+func validateInklingExpertGeometry(layout: PackedExpertsLayout, config: ArchConfig) throws {
+    guard layout.expertsPerLayer == config.numExperts else {
+        throw ModelError.indexCorrupt(detail:
+            "layout.json: \(layout.expertsPerLayer) experts per layer, the model has \(config.numExperts)")
+    }
+    for layer in layout.layers {
+        guard layer.experts.count == config.numExperts else {
+            throw ModelError.indexCorrupt(detail:
+                "layout.json: layer \(layer.layer) has \(layer.experts.count) experts, expected \(config.numExperts)")
+        }
+        let roles = layer.experts[0].subTensors.mapValues { (offset: $0.offset, size: $0.size) }
+        if let problem = MicroscaledExpertGeometry.problem(
+            mode: layer.quant.mode.rawValue, d: config.hiddenSize, f: config.moeIntermediateSize,
+            stride: layer.expertStride, roles: roles) {
+            throw ModelError.indexCorrupt(detail: "layout.json: layer \(layer.layer) \(problem)")
         }
     }
 }

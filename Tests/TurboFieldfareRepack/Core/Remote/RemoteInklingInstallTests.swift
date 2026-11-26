@@ -104,7 +104,8 @@ extension RemotePayloadCopyTests {
     #expect(verify.unexpectedEntries.isEmpty)
   }
 
-  @Test(arguments: ["none", "quant", "global-scale"])
+  @Test(arguments: ["none", "quant", "global-scale", "aliased-global-scale", "short-down",
+                    "overflow"])
   func inklingVerificationRejectsUnusableExpertMetadata(_ damage: String) async throws {
     let snapshotDir = tmpDirForRemote("inkling-verify-snap")
     let output = tmpPathForRemote("inkling-verify")
@@ -129,6 +130,25 @@ extension RemotePayloadCopyTests {
       for i in experts.indices {
         var tensors = experts[i]["tensors"] as! [String: Any]
         tensors["gate_up_global_scale"] = nil
+        experts[i]["tensors"] = tensors
+      }
+      layers[0]["experts"] = experts
+    } else if damage != "none" {
+      var experts = layers[0]["experts"] as! [[String: Any]]
+      let stride = (layers[0]["expertStride"] as? NSNumber)?.uint64Value
+        ?? (layout["expertStride"] as! NSNumber).uint64Value
+      for i in experts.indices {
+        var tensors = experts[i]["tensors"] as! [String: [String: Any]]
+        switch damage {
+        case "aliased-global-scale":
+          // The scale would be read from the first gate/up weight bytes.
+          tensors["gate_up_global_scale"]!["offset"] = tensors["gate_up"]!["offset"]
+        case "short-down":
+          tensors["down"]!["size"] = 64
+          tensors["down"]!["offset"] = stride - 64
+        default:
+          tensors["down"]!["offset"] = UInt64.max - 8
+        }
         experts[i]["tensors"] = tensors
       }
       layers[0]["experts"] = experts
