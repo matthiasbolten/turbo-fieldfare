@@ -42,7 +42,13 @@ public struct RawCompletionScratch: @unchecked Sendable {
     let outToken: MTLBuffer
     let sampler: Sampler
 
-    public init(context: MetalContext, vocab: Int, logitSoftcap: Float = 30.0) throws {
+    /// `vocab` sizes the logits buffers (the LM head's full row count);
+    /// `samplingVocab` (default `vocab`) bounds the ids the sampler may pick,
+    /// so padded embedding rows are never sampled.
+    public init(context: MetalContext, vocab: Int, samplingVocab: Int? = nil,
+                logitSoftcap: Float = 30.0) throws {
+        let sampled = samplingVocab ?? vocab
+        precondition(sampled >= 1 && sampled <= vocab)
         guard let logits = context.device.makeBuffer(length: vocab * MemoryLayout<Float16>.size,
                                                      options: .storageModeShared),
               let probs = context.device.makeBuffer(length: vocab * MemoryLayout<Float16>.size,
@@ -55,7 +61,7 @@ public struct RawCompletionScratch: @unchecked Sendable {
         self.logits = logits
         self.probs = probs
         self.outToken = outToken
-        self.sampler = try Sampler(context: context, vocab: vocab,
+        self.sampler = try Sampler(context: context, vocab: sampled,
                                    logitSoftcap: logitSoftcap)
     }
 }

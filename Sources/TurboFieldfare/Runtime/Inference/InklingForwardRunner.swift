@@ -83,6 +83,11 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
     private let acts, partial, moeOut, moeHalf, postMLP, finalHidden, finalHalf: MTLBuffer
 
     private var position = 0
+    /// Set while a step runs; still set when a step failed midway, which
+    /// leaves some visit states advanced. Only `reset()` clears it.
+    private var inconsistent = false
+    /// Committed command buffers whose errors are not yet checked.
+    private var unchecked: [MTLCommandBuffer] = []
     /// Experts routed at each layer visit of the last row of the last step
     /// (diagnostics).
     private(set) var lastRoutedExperts: [[Int]] = []
@@ -247,6 +252,8 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
 
     public func reset() {
         position = 0
+        inconsistent = false
+        unchecked.removeAll()
         let cb = ctx.queue.makeCommandBuffer()!
         let blit = cb.makeBlitCommandEncoder()!
         for states in convStates {
@@ -258,6 +265,9 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
     }
 
     public func prepareForContinuation(expectedPosition: Int) throws {
+        guard !inconsistent else {
+            throw PrefillError.prefillCursorMismatch("a failed step left the runner inconsistent; reset first")
+        }
         guard expectedPosition == position else {
             throw PrefillError.prefillCursorMismatch(
                 "continuation expects \(expectedPosition) but the runner is at \(position)")
@@ -268,8 +278,9 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
         try await step(tokens: [token], startPosition: position, logits: logits)
     }
 
-    /// Prefill in chunks of up to `chunkTokens` rows; only the last chunk
-    /// computes logits (for its last row).
+    /// Prefill in chunks of up to `config.chunkTokens` rows (capped by the
+    /// runner's `chunkTokens` capacity); only the last chunk computes logits
+    /// (for its last row).
     func prefillChunked(tokens: ArraySlice<Int32>,
                         startPosition: Int,
                         outputMode: PrefillOutputMode,
@@ -279,9 +290,10 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
         var cursor = startPosition
         var done = 0
         let all = Array(tokens)
+        let limit = max(1, min(config.chunkTokens, chunkTokens))
         while done < all.count {
             try Task.checkCancellation()
-            let chunk = Array(all[done..<min(done + chunkTokens, all.count)])
+            let chunk = Array(all[done..<min(done + limit, all.count)])
             let last = done + chunk.count == all.count
             try await step(tokens: chunk, startPosition: cursor, logits: last ? logits : nil)
             cursor += chunk.count
@@ -298,6 +310,9 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
     private func step(tokens: [Int32], startPosition: Int, logits: MTLBuffer?) async throws {
         let rows = tokens.count
         precondition(rows >= 1 && rows <= chunkTokens)
+        guard !inconsistent else {
+            throw PrefillError.prefillCursorMismatch("a failed step left the runner inconsistent; reset first")
+        }
         guard startPosition == position else {
             throw PrefillError.prefillCursorMismatch(
                 "produce cursor \(position) != position \(startPosition)")
@@ -306,6 +321,7 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
             throw PrefillError.prefillCursorMismatch(
                 "positions up to \(startPosition + rows - 1) exceed maxContext \(maxContext)")
         }
+        inconsistent = true
         let D = d, eps = Float(ink.rmsNormEps)
         let blockStride = rows * D          // elements between block sources
 
@@ -322,7 +338,7 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
         }
         kernels.encodeRMSNormHalfToFloat(commandBuffer: cb, x: embHalf, gamma: view(embedNorm),
                                          out: hidden, d: D, rows: rows, eps: eps)
-        cb.commit()
+        submit(cb)
 
         var blockCount = 0
         var preludeBlocks = 0
@@ -359,11 +375,13 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
             project(cb, model.lmHead, x: finalHalf, y: logits, rows: 1, outFeatures: cfg.vocabSize, inFeatures: D)
             kernels.encodeMaskPaddedLogits(commandBuffer: cb, logits: logits,
                                            unpadded: ink.unpaddedVocabSize, vocab: cfg.vocabSize)
-            cb.commit()
-            Self.wait(cb)
+            submit(cb)
+            try drain()
             counters.headNanos &+= clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - tHead
         }
+        try drain()
         position = startPosition + rows
+        inconsistent = false
     }
 
     /// Bank for the next pass, per row: the blocks recorded after the previous
@@ -391,7 +409,7 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
                 queryCount: 4, out: messages, outOffset: i * rows * 4 * floatRow, outStride: 4 * D,
                 d: D, rows: rows)
         }
-        cb.commit()
+        submit(cb)
     }
 
     /// One decoder-layer visit over `rows` tokens. Returns the updated block
@@ -557,9 +575,8 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
                              x: normedMLP, logits: routerLogits, indices: routerIndices,
                              weights: routerWeights, experts: cfg.numExperts, d: D,
                              topK: cfg.topKExperts, routeScale: Float(ink.routeScale), rows: rows)
-        cb.commit()
-        Self.wait(cb)
-        if let error = cb.error { throw error }
+        submit(cb)
+        try drain()
         counters.cb1Nanos &+= clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - tCb1
 
         try await runExperts(layer: L, weights: w, rows: rows)
@@ -570,7 +587,7 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
                                       w: w.postMLPConv.buffer, wOffset: Int(w.postMLPConv.offset),
                                       state: states[3], out: postMLP, channels: D, kernel: K, rows: rows)
         kernels.encodeAdd(commandBuffer: cb2, a: residualStream, b: postMLP, out: hidden, count: rows * D)
-        cb2.commit()
+        submit(cb2)
         return blockCount
     }
 
@@ -621,9 +638,8 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
                 kernels.encodeMoEReduce(commandBuffer: cb, partial: partial, out: moeOut,
                                         d: D, k: K, rows: rows)
             }
-            cb.commit()
-            Self.wait(cb)
-            if let error = cb.error { throw error }
+            submit(cb)
+            try drain()
             counters.cb2Nanos &+= clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - tCb
         }
     }
@@ -663,6 +679,24 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
         let blit = cb.makeBlitCommandEncoder()!
         blit.copy(from: source, sourceOffset: 0, to: destination, destinationOffset: 0, size: bytes)
         blit.endEncoding()
+        submit(cb)
+    }
+
+    private func submit(_ cb: MTLCommandBuffer) {
         cb.commit()
+        unchecked.append(cb)
+    }
+
+    /// Waits for every submitted command buffer and throws the first error.
+    private func drain() throws {
+        let pending = unchecked
+        unchecked.removeAll()
+        for cb in pending {
+            Self.wait(cb)
+            if let error = cb.error { throw error }
+            if cb.status != .completed {
+                throw PrefillError.prefillCursorMismatch("command buffer ended with status \(cb.status.rawValue)")
+            }
+        }
     }
 }

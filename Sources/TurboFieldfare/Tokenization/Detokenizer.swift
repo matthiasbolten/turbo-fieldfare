@@ -44,7 +44,20 @@ struct GFDetokenizer {
         stableIDs.append(tokenID)
 
         let current = tokenizer.decode(tokens: stableIDs, skipSpecialTokens: true)
-        return commitDelta(current)
+        return commitDelta(Self.withoutTrailingReplacement(current))
+    }
+
+    /// Byte-level BPE (ChatML, Inkling) splits a multi-byte UTF-8 character
+    /// across tokens; until its last byte arrives the decoded text ends in
+    /// U+FFFD. Holding trailing replacement characters back emits the real
+    /// character once it completes; `flush()` still emits anything left.
+    @usableFromInline
+    static func withoutTrailingReplacement(_ text: String) -> String {
+        var end = text.endIndex
+        while end > text.startIndex, text[text.index(before: end)] == "\u{FFFD}" {
+            end = text.index(before: end)
+        }
+        return String(text[..<end])
     }
 
     mutating func flush() -> String {

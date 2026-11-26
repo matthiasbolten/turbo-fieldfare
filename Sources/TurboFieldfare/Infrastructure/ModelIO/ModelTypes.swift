@@ -424,6 +424,10 @@ public struct ArchConfig: Sendable, Equatable {
         return shapes
     }
 
+    /// Token ids the sampler may produce: the real vocabulary, without the
+    /// LM head's padding rows (Inkling 2 pads 200 058 to 201 024).
+    public var samplingVocabSize: Int { inkling?.unpaddedVocabSize ?? vocabSize }
+
     /// Layer kind helpers over the mask encoding.
     public func layerIsFull(_ layer: Int) -> Bool { fullAttentionLayerMask[layer] == 1 }
     public func layerIsLinear(_ layer: Int) -> Bool { fullAttentionLayerMask[layer] == 2 }

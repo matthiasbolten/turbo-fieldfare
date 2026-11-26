@@ -210,6 +210,7 @@ actor RealInferenceSession {
                 runtimeConfiguration: runtimeConfiguration)
             let loadedScratch = try RawCompletionScratch(context: context,
                                                          vocab: loadedModel.config.vocabSize,
+                                                         samplingVocab: loadedModel.config.samplingVocabSize,
                                                          logitSoftcap: Float(loadedModel.config.finalLogitSoftcap))
             try Task.checkCancellation()
 

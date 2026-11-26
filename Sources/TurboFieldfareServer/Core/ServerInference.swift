@@ -152,6 +152,7 @@ public actor ServerModelSession: ServerInferenceBackend {
                                            maxContext: maxContext,
                                            runtimeConfiguration: runtime)
         let scratch = try RawCompletionScratch(context: context, vocab: model.config.vocabSize,
+                                               samplingVocab: model.config.samplingVocabSize,
                                                logitSoftcap: Float(model.config.finalLogitSoftcap))
         let templateDigest = SHA256.hash(data: try Data(contentsOf: templateURL))
             .map { String(format: "%02x", $0) }
