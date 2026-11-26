@@ -181,6 +181,9 @@ public enum VerifiedInstallTool {
             throw RepackError.configurationInvalid(
                 detail: "expertStride \(layout.expertStride) is not page-aligned")
         }
+        guard (0...(1 << 16)).contains(layout.expertsPerLayer), (0...(1 << 16)).contains(layout.numLayers) else {
+            throw RepackError.configurationInvalid(detail: "packed expert layout counts are out of range")
+        }
         guard layout.layers.count == layout.numLayers else {
             throw RepackError.configurationInvalid(detail: "packed expert layout layer count mismatch")
         }
@@ -200,11 +203,16 @@ public enum VerifiedInstallTool {
                 throw RepackError.configurationInvalid(detail: "packed expert layer index out of range")
             }
             let layerStride = layer.expertStride ?? layout.expertStride
-            guard layerStride % pageSize == 0, layerStride <= layout.expertStride else {
+            guard layerStride > 0, layerStride % pageSize == 0, layerStride <= layout.expertStride else {
                 throw RepackError.configurationInvalid(
                     detail: "packed_experts/\(layer.file) expertStride \(layerStride) is invalid")
             }
-            let expectedLayerSize = UInt64(layout.expertsPerLayer) * layerStride
+            let (expectedLayerSize, sizeOverflow) = UInt64(layout.expertsPerLayer)
+                .multipliedReportingOverflow(by: layerStride)
+            guard !sizeOverflow else {
+                throw RepackError.configurationInvalid(
+                    detail: "packed_experts/\(layer.file) size overflows")
+            }
             if inkling || layer.quant != nil {
                 try validateMicroscaled(layer: layer, stride: layerStride, arch: manifest.arch)
             }
@@ -227,6 +235,7 @@ public enum VerifiedInstallTool {
                     detail: "\(relativePath) size \(actualSize) != \(expectedLayerSize)")
             }
             var seenExperts = Set<Int>()
+            var seenSlots = Set<UInt64>()
             for (index, expert) in layer.experts.enumerated() {
                 let expertID = expert.expert ?? index
                 guard expertID >= 0 && expertID < layout.expertsPerLayer else {
@@ -240,6 +249,11 @@ public enum VerifiedInstallTool {
                 guard expert.size == layerStride else {
                     throw RepackError.configurationInvalid(
                         detail: "\(relativePath) expert \(expertID) size mismatch")
+                }
+                // One stride-sized slot per expert: no two experts share weights.
+                guard expert.offset % layerStride == 0, seenSlots.insert(expert.offset).inserted else {
+                    throw RepackError.configurationInvalid(
+                        detail: "\(relativePath) expert \(expertID) does not own its own stride slot")
                 }
                 guard expert.offset % pageSize == 0 else {
                     throw RepackError.configurationInvalid(

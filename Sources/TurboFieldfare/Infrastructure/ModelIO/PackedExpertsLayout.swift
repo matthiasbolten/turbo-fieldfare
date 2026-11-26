@@ -137,6 +137,14 @@ enum PackedExpertsLayoutReader {
         else {
             throw ModelError.indexCorrupt(detail: "layout.json: missing top-level keys")
         }
+        // Bounded before anything is allocated from them.
+        guard (0...Self.maximumCount).contains(numLayers),
+              (0...Self.maximumCount).contains(expertsPerLayer),
+              layersArr.count <= numLayers,
+              expertsPerLayer == 0 || expertStride > 0 else {
+            throw ModelError.indexCorrupt(detail:
+                "layout.json: \(numLayers) layers x \(expertsPerLayer) experts is out of range")
+        }
 
         var layers: [LayerLayout] = []
         layers.reserveCapacity(layersArr.count)
@@ -175,6 +183,9 @@ enum PackedExpertsLayoutReader {
                 let expertID = expertObj["expert"] as? Int ?? experts.compactMap { $0 }.count
                 guard expertID >= 0 && expertID < expertsPerLayer else {
                     throw ModelError.indexCorrupt(detail: "layout.json: expert id out of range")
+                }
+                guard experts[expertID] == nil else {
+                    throw ModelError.indexCorrupt(detail: "layout.json: duplicate expert \(expertID)")
                 }
                 let physicalRank = expertObj["physicalRank"] as? Int
                 if let physicalRank,
@@ -215,6 +226,16 @@ enum PackedExpertsLayoutReader {
                 quant = .legacyAffine4
             }
             let layerExperts = experts.map { $0! }
+            // Every logical expert owns its own stride-sized blob: the
+            // offsets are a permutation of the layer file's slots, so no two
+            // experts can read the same weights.
+            let slots = Set(layerExperts.map(\.offset))
+            guard slots.count == layerExperts.count,
+                  layerExperts.allSatisfy({ $0.size == layerStride && $0.offset % layerStride == 0
+                                            && $0.offset / layerStride < UInt64(layerExperts.count) }) else {
+                throw ModelError.indexCorrupt(
+                    detail: "layout.json: layer \(layerIdx) expert blobs are not one stride-sized slot each")
+            }
             try validateMicroscaled(layer: layerIdx, experts: layerExperts,
                                     quant: quant, stride: layerStride)
             layers.append(LayerLayout(layer: layerIdx,
@@ -239,6 +260,9 @@ enum PackedExpertsLayoutReader {
                                    expertsPerLayer: expertsPerLayer,
                                    layers: layers)
     }
+
+    /// Upper bound for layer and expert counts read from disk.
+    static let maximumCount = 1 << 16
 
     /// Microscaled (NVFP4 / MXFP8) layers: supported bit width and group,
     /// every required sub-tensor present inside the stride, and the same

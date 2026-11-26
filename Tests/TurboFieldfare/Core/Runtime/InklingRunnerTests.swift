@@ -172,6 +172,19 @@ import Testing
         }
     }
 
+    /// A tensor whose shape agrees with its own bytes but is shorter than
+    /// the kernel reads is rejected too.
+    @Test(arguments: ["message_input.query", "final_input.query", "mlp_input.query"])
+    func residentTensorsShorterThanTheKernelReadAreRejected(_ suffix: String) async throws {
+        let toy = try InklingToy.build(seed: 0xC4, storeShort: [suffix])
+        defer { try? FileManager.default.removeItem(at: toy.root) }
+        let ctx = try MetalContext()
+        let model = try Model.load(directoryURL: toy.model, device: ctx.device, expecting: InklingToy.arch)
+        #expect(throws: ModelError.self) {
+            _ = try InklingForwardRunner(model: model, context: ctx, maxContext: 8)
+        }
+    }
+
     /// Ids outside the embedding table are rejected before any GPU work and
     /// leave the runner usable.
     @Test func outOfRangeTokenIdsAreRejected() async throws {

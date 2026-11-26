@@ -63,8 +63,10 @@ enum InklingToy {
     /// Writes snapshot and `.gturbo` under a fresh temporary root.
     /// `storeAsBF16` writes those FP32 tensors as BF16 instead (a checkpoint
     /// converted with other dtypes than the kernels read).
+    /// `storeShort` writes only the first element of those FP32 tensors.
     static func build(seed: UInt64 = 0x1A4C_7011,
-                      storeAsBF16: Set<String> = []) throws -> (root: URL, model: URL, weights: Weights) {
+                      storeAsBF16: Set<String> = [],
+                      storeShort: Set<String> = []) throws -> (root: URL, model: URL, weights: Weights) {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("inkling-toy-\(UUID().uuidString)", isDirectory: true)
         let snapshot = root.appendingPathComponent("snapshot", isDirectory: true)
@@ -84,6 +86,10 @@ enum InklingToy {
         func f32(_ name: String, _ key: String, _ shape: [Int], _ range: ClosedRange<Float>) {
             let values = (0..<shape.reduce(1, *)).map { _ in Float.random(in: range, using: &rng) }
             weights.vectors[key] = values
+            if storeShort.contains(where: name.hasSuffix) {
+                tensors.append((name, "F32", [1], [values[0]].withUnsafeBytes { [UInt8]($0) }))
+                return
+            }
             if storeAsBF16.contains(where: name.hasSuffix) {
                 tensors.append((name, "BF16", shape, bytesBF16(values)))
                 return

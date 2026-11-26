@@ -38,11 +38,17 @@ enum MicroscaledExpertGeometry {
     static func problem(mode: String, d: Int, f: Int, stride: UInt64,
                         roles: [String: (offset: UInt64, size: UInt64)]) -> String? {
         let group = mode == "nvfp4" ? 16 : 32
-        guard d > 0, f > 0, d % group == 0, f % group == 0 else {
+        // Bounded so the size products below cannot overflow.
+        guard d > 0, f > 0, d <= 1 << 20, f <= 1 << 20, d % group == 0, f % group == 0 else {
             return "hidden size \(d) and expert size \(f) must be multiples of \(group) for \(mode)"
         }
         guard let required = requirements(mode: mode, d: d, f: f) else {
             return "unsupported expert format \(mode)"
+        }
+        // Exactly the roles the format has: an extra one (an NVFP4 global
+        // scale in an MXFP8 layer) would still be read as an offset.
+        if let extra = Set(roles.keys).subtracting(required.keys).sorted().first {
+            return "unexpected sub-tensor \(extra) for \(mode)"
         }
         var ranges: [(role: String, start: UInt64, end: UInt64)] = []
         for (role, need) in required.sorted(by: { $0.key < $1.key }) {

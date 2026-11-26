@@ -106,7 +106,7 @@ extension RemotePayloadCopyTests {
   }
 
   @Test(arguments: ["none", "quant", "global-scale", "aliased-global-scale", "short-down",
-                    "overflow"])
+                    "overflow", "shared-slot", "extra-role"])
   func inklingVerificationRejectsUnusableExpertMetadata(_ damage: String) async throws {
     let snapshotDir = tmpDirForRemote("inkling-verify-snap")
     let output = tmpPathForRemote("inkling-verify")
@@ -131,6 +131,19 @@ extension RemotePayloadCopyTests {
       for i in experts.indices {
         var tensors = experts[i]["tensors"] as! [String: Any]
         tensors["gate_up_global_scale"] = nil
+        experts[i]["tensors"] = tensors
+      }
+      layers[0]["experts"] = experts
+    } else if damage == "shared-slot" {
+      // Expert 1 reads expert 0's blob; expert 1's own slot is left unused.
+      var experts = layers[0]["experts"] as! [[String: Any]]
+      experts[1]["offset"] = experts[0]["offset"]
+      layers[0]["experts"] = experts
+    } else if damage == "extra-role" {
+      var experts = layers[0]["experts"] as! [[String: Any]]
+      for i in experts.indices {
+        var tensors = experts[i]["tensors"] as! [String: [String: Any]]
+        tensors["unused_scale"] = tensors["down_scales"]
         experts[i]["tensors"] = tensors
       }
       layers[0]["experts"] = experts

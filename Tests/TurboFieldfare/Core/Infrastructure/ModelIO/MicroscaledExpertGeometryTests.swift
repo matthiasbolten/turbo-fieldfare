@@ -51,6 +51,39 @@ import Testing
                                                   roles: roles) != nil, "\(damage)")
     }
 
+    @Test func anExtraRoleIsRejected() {
+        var roles = Self.installerRoles("mxfp8")
+        roles["gate_up_global_scale"] = (UInt64(UInt32.max) + 64, 4)
+        #expect(MicroscaledExpertGeometry.problem(mode: "mxfp8", d: Self.d, f: Self.f, stride: 16_384,
+                                                  roles: roles) != nil)
+        #expect(MicroscaledExpertGeometry.problem(mode: "nvfp4", d: 1 << 40, f: 1 << 40, stride: 16_384,
+                                                  roles: Self.installerRoles("nvfp4")) != nil)
+    }
+
+    /// Two logical experts on one blob, or malformed counts, fail with an
+    /// error instead of sharing weights or trapping.
+    @Test(arguments: ["shared-slot", "negative-count", "short-blob"])
+    func layoutReaderRejectsInconsistentExpertBlobs(_ damage: String) throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("inkling-blobs-\(UUID().uuidString)", isDirectory: true)
+        let packed = dir.appendingPathComponent("packed_experts", isDirectory: true)
+        try FileManager.default.createDirectory(at: packed, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let stride = 16_384
+        let experts: [[String: Any]] = (0..<2).map { e in
+            ["expert": e, "offset": damage == "shared-slot" ? 0 : e * stride,
+             "size": damage == "short-blob" && e == 1 ? stride / 2 : stride,
+             "tensors": ["down": ["offset": 0, "size": 16, "dtype": "U32", "shape": [4, 4]]]]
+        }
+        let root: [String: Any] = [
+            "expertStride": stride, "numLayers": 1,
+            "expertsPerLayer": damage == "negative-count" ? -1 : 2,
+            "layers": [["layer": 0, "file": "layer_00.bin", "experts": experts]],
+        ]
+        try JSONSerialization.data(withJSONObject: root).write(to: packed.appendingPathComponent("layout.json"))
+        #expect(throws: ModelError.self) { _ = try PackedExpertsLayoutReader.load(directoryURL: dir) }
+    }
+
     @Test func layoutReaderRejectsALayerWithoutExperts() throws {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("inkling-empty-\(UUID().uuidString)", isDirectory: true)
