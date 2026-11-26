@@ -260,33 +260,37 @@ kernel void inkling_expert_down_mxfp8(
 }
 
 // ----------------------------------------------------------------------------
-// Router
+// Router (rows = tokens)
 // ----------------------------------------------------------------------------
 
-// logits[e] = dot(W[e, :], x). W is FP32 [E, D]; one SIMD group per expert.
+// logits[t, e] = dot(W[e, :], x[t, :]). W is FP32 [E, D]; one SIMD group per
+// (token, expert).
 kernel void inkling_router_logits(
     device const float* W [[buffer(0)]],
     device const half* x [[buffer(1)]],
     device float* logits [[buffer(2)]],
     constant uint& E [[buffer(3)]],
     constant uint& D [[buffer(4)]],
+    constant uint& rows [[buffer(5)]],
     uint tg [[threadgroup_position_in_grid]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint sgs [[simdgroups_per_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
-    const uint e = tg * sgs + sg;
-    if (e >= E) return;
+    const uint index = tg * sgs + sg;
+    if (index >= rows * E) return;
+    const uint t = index / E;
+    const uint e = index % E;
     device const float4* w = (device const float4*)(W + e * D);
-    device const half4* xv = (device const half4*)x;
+    device const half4* xv = (device const half4*)(x + t * D);
     float acc = 0.0f;
     for (uint i = lane; i < D / 4u; i += 32u) {
         acc += dot(w[i], float4(xv[i]));
     }
     acc = simd_sum(acc);
-    if (lane == 0) logits[e] = acc;
+    if (lane == 0) logits[index] = acc;
 }
 
-// Single SIMD group. E <= 256, K <= 8.
+// One SIMD group per token. E <= 256, K <= 8.
 kernel void inkling_router_select(
     device const float* logits [[buffer(0)]],
     device const float* bias [[buffer(1)]],
@@ -295,8 +299,10 @@ kernel void inkling_router_select(
     constant uint& E [[buffer(4)]],
     constant uint& K [[buffer(5)]],
     constant float& route_scale [[buffer(6)]],
+    uint t [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]]) {
     constexpr uint R = 8;   // 256 / 32
+    device const float* row = logits + t * E;
     float score[R];
     float biased[R];
     for (uint i = 0; i < R; ++i) {
@@ -304,7 +310,7 @@ kernel void inkling_router_select(
         score[i] = 0.0f;
         biased[i] = -INFINITY;
         if (e < E) {
-            const float x = logits[e];
+            const float x = row[e];
             const float y = 1.0f / (1.0f + precise::exp(abs(x)));
             score[i] = x < 0.0f ? y : 1.0f - y;
             biased[i] = score[i] + bias[e];
@@ -331,17 +337,17 @@ kernel void inkling_router_select(
             }
         }
         w[k] = simd_sum(s);
-        if (lane == 0) indices[k] = winner;
+        if (lane == 0) indices[t * K + k] = winner;
     }
     float total = 0.0f;
     for (uint k = 0; k < K; ++k) total += w[k];
     if (lane == 0) {
-        for (uint k = 0; k < K; ++k) weights[k] = w[k] / (total + 1e-20f) * route_scale;
+        for (uint k = 0; k < K; ++k) weights[t * K + k] = w[k] / (total + 1e-20f) * route_scale;
     }
 }
 
 // ----------------------------------------------------------------------------
-// Norms and clipping
+// Norms and clipping (rows = tokens; x rows may be strided)
 // ----------------------------------------------------------------------------
 
 static inline float inkling_tg_sum(float v, threadgroup float* scratch,
@@ -355,8 +361,8 @@ static inline float inkling_tg_sum(float v, threadgroup float* scratch,
     return total;
 }
 
-// out = x * rsqrt(mean(x^2) + eps) * (gamma or 1), one threadgroup per row.
-// `has_gamma == 0` gives the unweighted norm (block states, values).
+// out[r] = x[r] * rsqrt(mean(x[r]^2) + eps) * (gamma or 1), one threadgroup
+// per row; x row r starts at r * x_stride, out rows are contiguous.
 kernel void inkling_rms_norm_f32_to_half(
     device const float* x [[buffer(0)]],
     device const bfloat* gamma [[buffer(1)]],
@@ -364,6 +370,7 @@ kernel void inkling_rms_norm_f32_to_half(
     constant uint& D [[buffer(3)]],
     constant float& eps [[buffer(4)]],
     constant uint& has_gamma [[buffer(5)]],
+    constant uint& x_stride [[buffer(6)]],
     uint row [[threadgroup_position_in_grid]],
     uint tid [[thread_position_in_threadgroup]],
     uint tgs [[threads_per_threadgroup]],
@@ -371,7 +378,7 @@ kernel void inkling_rms_norm_f32_to_half(
     uint sgs [[simdgroups_per_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
     threadgroup float scratch[32];
-    device const float* xr = x + row * D;
+    device const float* xr = x + row * x_stride;
     float ss = 0.0f;
     for (uint i = tid; i < D; i += tgs) ss += xr[i] * xr[i];
     const float inv = rsqrt(inkling_tg_sum(ss, scratch, sg, sgs, lane) / float(D) + eps);
@@ -386,6 +393,7 @@ kernel void inkling_rms_norm_f32(
     device float* out [[buffer(1)]],
     constant uint& D [[buffer(2)]],
     constant float& eps [[buffer(3)]],
+    constant uint& x_stride [[buffer(4)]],
     uint row [[threadgroup_position_in_grid]],
     uint tid [[thread_position_in_threadgroup]],
     uint tgs [[threads_per_threadgroup]],
@@ -393,16 +401,16 @@ kernel void inkling_rms_norm_f32(
     uint sgs [[simdgroups_per_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
     threadgroup float scratch[32];
-    device const float* xr = x + row * D;
+    device const float* xr = x + row * x_stride;
     float ss = 0.0f;
     for (uint i = tid; i < D; i += tgs) ss += xr[i] * xr[i];
     const float inv = rsqrt(inkling_tg_sum(ss, scratch, sg, sgs, lane) / float(D) + eps);
     for (uint i = tid; i < D; i += tgs) out[row * D + i] = xr[i] * inv;
 }
 
-// Per-head L2 clip with an optional BF16 [heads, dim] scale and a
-// temperature applied after clipping (queries / relative features of global
-// layers). One SIMD group per head; dim <= 256.
+// Per-head L2 clip with an optional BF16 [heads, dim] scale and a per-token
+// temperature taus[head / heads_per_row] applied after clipping. One SIMD
+// group per (token, head); dim <= 256.
 kernel void inkling_l2_clip_heads(
     device const half* x [[buffer(0)]],
     device const bfloat* scale [[buffer(1)]],
@@ -410,30 +418,33 @@ kernel void inkling_l2_clip_heads(
     constant uint& dim [[buffer(3)]],
     constant uint& has_scale [[buffer(4)]],
     constant float& threshold [[buffer(5)]],
-    constant float& tau [[buffer(6)]],
+    device const float* taus [[buffer(6)]],
+    constant uint& heads_per_row [[buffer(7)]],
     uint head [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]]) {
+    const uint h = head % heads_per_row;
     float v[8];
     float ss = 0.0f;
     for (uint j = 0; j < 8u; ++j) {
         const uint i = lane + 32u * j;
         v[j] = 0.0f;
         if (i < dim) {
-            const float s = has_scale != 0 ? float(scale[head * dim + i]) : 1.0f;
+            const float s = has_scale != 0 ? float(scale[h * dim + i]) : 1.0f;
             v[j] = float(x[head * dim + i]) * s;
             ss += v[j] * v[j];
         }
     }
     const float norm = sqrt(simd_sum(ss));
-    const float factor = min(threshold / (norm + 1e-6f), 1.0f) * tau;
+    const float factor = min(threshold / (norm + 1e-6f), 1.0f) * taus[head / heads_per_row];
     for (uint j = 0; j < 8u; ++j) {
         const uint i = lane + 32u * j;
         if (i < dim) out[head * dim + i] = v[j] * factor;
     }
 }
 
-// Writes one token into the KV cache: keys L2-clipped (no scale), values
-// RMS-normalized without gamma. One SIMD group per KV head; dim <= 256.
+// Writes token rows into the KV cache: keys L2-clipped (no scale), values
+// RMS-normalized without gamma. Grid (KV head, row); row r lands in slot
+// (p0 + r) % capacity. dim <= 256.
 kernel void inkling_kv_store(
     device const float* k [[buffer(0)]],
     device const float* v [[buffer(1)]],
@@ -441,19 +452,25 @@ kernel void inkling_kv_store(
     device half* v_cache [[buffer(3)]],
     constant uint& dim [[buffer(4)]],
     constant uint& capacity [[buffer(5)]],
-    constant uint& slot [[buffer(6)]],
+    constant uint& p0 [[buffer(6)]],
     constant float& threshold [[buffer(7)]],
     constant float& eps [[buffer(8)]],
-    uint head [[threadgroup_position_in_grid]],
+    constant uint& kv_heads [[buffer(9)]],
+    uint2 tg [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]]) {
+    const uint head = tg.x;
+    const uint row = tg.y;
+    const uint slot = (p0 + row) % capacity;
+    device const float* kr = k + (row * kv_heads + head) * dim;
+    device const float* vr = v + (row * kv_heads + head) * dim;
     float kv[8], vv[8];
     float kss = 0.0f, vss = 0.0f;
     for (uint j = 0; j < 8u; ++j) {
         const uint i = lane + 32u * j;
         kv[j] = 0.0f; vv[j] = 0.0f;
         if (i < dim) {
-            kv[j] = k[head * dim + i];
-            vv[j] = v[head * dim + i];
+            kv[j] = kr[i];
+            vv[j] = vr[i];
             kss += kv[j] * kv[j];
             vss += vv[j] * vv[j];
         }
@@ -472,9 +489,32 @@ kernel void inkling_kv_store(
 }
 
 // ----------------------------------------------------------------------------
-// Short convolutions (decode). `state` holds the K - 1 previous input rows,
-// oldest first ([K - 1, C], FP32) and is shifted in place.
+// Short convolutions over `rows` consecutive tokens. `state` holds the K - 1
+// input rows before the first one, oldest first ([K - 1, C], FP32); it ends
+// holding the last K - 1 inputs. One thread per channel walks the rows.
+// K <= 8.
 // ----------------------------------------------------------------------------
+
+template <typename In>
+static inline void inkling_short_conv_static_rows(device const In* x,
+                                                  device const bfloat* w,
+                                                  device float* state,
+                                                  device float* out,
+                                                  uint C, uint K, uint rows, uint c) {
+    float hist[8];
+    for (uint j = 0; j + 1u < K; ++j) hist[j] = state[j * C + c];
+    const float norm = rsqrt(float(K + 1u));
+    for (uint t = 0; t < rows; ++t) {
+        const float cur = float(x[t * C + c]);
+        float acc = 0.0f;
+        for (uint j = 0; j + 1u < K; ++j) acc = fma(float(w[c * K + j]), hist[j], acc);
+        acc = fma(float(w[c * K + K - 1u]), cur, acc);
+        out[t * C + c] = (acc + cur) * norm;
+        for (uint j = 0; j + 2u < K; ++j) hist[j] = hist[j + 1u];
+        if (K > 1u) hist[K - 2u] = cur;
+    }
+    for (uint j = 0; j + 1u < K; ++j) state[j * C + c] = hist[j];
+}
 
 kernel void inkling_short_conv_static(
     device const half* x [[buffer(0)]],
@@ -483,18 +523,12 @@ kernel void inkling_short_conv_static(
     device float* out [[buffer(3)]],
     constant uint& C [[buffer(4)]],
     constant uint& K [[buffer(5)]],
+    constant uint& rows [[buffer(6)]],
     uint c [[thread_position_in_grid]]) {
     if (c >= C) return;
-    const float cur = float(x[c]);
-    float acc = 0.0f;
-    for (uint j = 0; j + 1u < K; ++j) acc = fma(float(w[c * K + j]), state[j * C + c], acc);
-    acc = fma(float(w[c * K + K - 1u]), cur, acc);
-    out[c] = (acc + cur) * rsqrt(float(K + 1u));
-    for (uint j = 0; j + 2u < K; ++j) state[j * C + c] = state[(j + 1u) * C + c];
-    if (K > 1u) state[(K - 2u) * C + c] = cur;
+    inkling_short_conv_static_rows<half>(x, w, state, out, C, K, rows, c);
 }
 
-// Same for an FP32 input row (post-attention / post-MLP convolutions).
 kernel void inkling_short_conv_static_f32(
     device const float* x [[buffer(0)]],
     device const bfloat* w [[buffer(1)]],
@@ -502,46 +536,49 @@ kernel void inkling_short_conv_static_f32(
     device float* out [[buffer(3)]],
     constant uint& C [[buffer(4)]],
     constant uint& K [[buffer(5)]],
+    constant uint& rows [[buffer(6)]],
     uint c [[thread_position_in_grid]]) {
     if (c >= C) return;
-    const float cur = x[c];
-    float acc = 0.0f;
-    for (uint j = 0; j + 1u < K; ++j) acc = fma(float(w[c * K + j]), state[j * C + c], acc);
-    acc = fma(float(w[c * K + K - 1u]), cur, acc);
-    out[c] = (acc + cur) * rsqrt(float(K + 1u));
-    for (uint j = 0; j + 2u < K; ++j) state[j * C + c] = state[(j + 1u) * C + c];
-    if (K > 1u) state[(K - 2u) * C + c] = cur;
+    inkling_short_conv_static_rows<float>(x, w, state, out, C, K, rows, c);
 }
 
 // Dynamic conv of global layers: per KV head h the lag weights are
-// static_w[lag, c] + dyn[h * K + lag], lag 0 = current row.
+// static_w[lag, c] + dyn[t, h * K + lag], lag 0 = current row.
 kernel void inkling_short_conv_dynamic(
     device const half* x [[buffer(0)]],
     device const bfloat* static_w [[buffer(1)]],   // [K, C]
-    device const half* dyn [[buffer(2)]],          // [H * K]
+    device const half* dyn [[buffer(2)]],          // [rows, H * K]
     device float* state [[buffer(3)]],
     device float* out [[buffer(4)]],
     constant uint& C [[buffer(5)]],
     constant uint& K [[buffer(6)]],
     constant uint& H [[buffer(7)]],
+    constant uint& rows [[buffer(8)]],
     uint c [[thread_position_in_grid]]) {
     if (c >= C) return;
     const uint h = c / (C / H);
-    const float cur = float(x[c]);
-    float acc = (float(static_w[c]) + float(dyn[h * K])) * cur;
-    for (uint lag = 1; lag < K; ++lag) {
-        const float wlag = float(static_w[lag * C + c]) + float(dyn[h * K + lag]);
-        acc = fma(wlag, state[(K - 1u - lag) * C + c], acc);
+    float hist[8];
+    for (uint j = 0; j + 1u < K; ++j) hist[j] = state[j * C + c];
+    const float norm = rsqrt(float(2u * K + 1u));
+    for (uint t = 0; t < rows; ++t) {
+        device const half* d = dyn + t * H * K + h * K;
+        const float cur = float(x[t * C + c]);
+        float acc = (float(static_w[c]) + float(d[0])) * cur;
+        for (uint lag = 1; lag < K; ++lag) {
+            acc = fma(float(static_w[lag * C + c]) + float(d[lag]), hist[K - 1u - lag], acc);
+        }
+        out[t * C + c] = (acc + cur) * norm;
+        for (uint j = 0; j + 2u < K; ++j) hist[j] = hist[j + 1u];
+        if (K > 1u) hist[K - 2u] = cur;
     }
-    out[c] = (acc + cur) * rsqrt(float(2u * K + 1u));
-    for (uint j = 0; j + 2u < K; ++j) state[j * C + c] = state[(j + 1u) * C + c];
-    if (K > 1u) state[(K - 2u) * C + c] = cur;
+    for (uint j = 0; j + 1u < K; ++j) state[j * C + c] = hist[j];
 }
 
 // ----------------------------------------------------------------------------
-// Depth attention: Q learned queries attend over N sources (the recorded
-// block states and the current partial state). One threadgroup; N <= 8,
-// Q <= 4. `sources` points at N rows of D floats (contiguous).
+// Depth attention: per token row, Q learned queries attend over N sources
+// (recorded block states and the current partial state). Source i of row r
+// sits at sources + i * source_stride + r * D; output row r at
+// out + r * out_stride (Q rows of D). One threadgroup per row; N <= 8, Q <= 4.
 // ----------------------------------------------------------------------------
 
 kernel void inkling_depth_attention(
@@ -551,6 +588,9 @@ kernel void inkling_depth_attention(
     constant uint& N [[buffer(3)]],
     constant uint& Q [[buffer(4)]],
     constant uint& D [[buffer(5)]],
+    constant uint& source_stride [[buffer(6)]],
+    constant uint& out_stride [[buffer(7)]],
+    uint row [[threadgroup_position_in_grid]],
     uint tid [[thread_position_in_threadgroup]],
     uint tgs [[threads_per_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
@@ -559,10 +599,11 @@ kernel void inkling_depth_attention(
     threadgroup float scratch[32];
     threadgroup float weights[8 * 4];
     const float scale = rsqrt(float(D));
+    device const float* src = sources + row * D;
     for (uint i = 0; i < N; ++i) {
         for (uint j = 0; j < Q; ++j) {
             float acc = 0.0f;
-            for (uint d = tid; d < D; d += tgs) acc += sources[i * D + d] * queries[j * D + d];
+            for (uint d = tid; d < D; d += tgs) acc += src[i * source_stride + d] * queries[j * D + d];
             const float total = inkling_tg_sum(acc, scratch, sg, sgs, lane);
             if (tid == 0) weights[i * 4u + j] = total * scale;
         }
@@ -581,49 +622,61 @@ kernel void inkling_depth_attention(
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    device float* o = out + row * out_stride;
     for (uint d = tid; d < D; d += tgs) {
         for (uint j = 0; j < Q; ++j) {
-            float o = 0.0f;
-            for (uint i = 0; i < N; ++i) o += weights[i * 4u + j] * sources[i * D + d];
-            out[j * D + d] = o;
+            float acc = 0.0f;
+            for (uint i = 0; i < N; ++i) acc += weights[i * 4u + j] * src[i * source_stride + d];
+            o[j * D + d] = acc;
         }
     }
 }
 
 // ----------------------------------------------------------------------------
-// Loop message gate (two dispatches).
+// Loop message gate (two dispatches), per token row; h, m and out rows are
+// strided.
 //   1. states[r] = down[r, :] . [rms(h); rms(m)]      (BF16 down, rank rows)
 //   2. y = (1 - tanh(Wf[d] . s)) * h + tanh(Wm[d] . s) * m   (FP32 [D, rank])
 // ----------------------------------------------------------------------------
+
+struct InklingGateStrides {
+    uint h;
+    uint m;
+    uint out;
+};
 
 kernel void inkling_message_gate_down(
     device const float* h [[buffer(0)]],
     device const float* m [[buffer(1)]],
     device const bfloat* down [[buffer(2)]],       // [rank, 2D]
-    device float* states [[buffer(3)]],
+    device float* states [[buffer(3)]],            // [rows, rank]
     constant uint& D [[buffer(4)]],
     constant uint& rank [[buffer(5)]],
     constant float& eps [[buffer(6)]],
+    constant InklingGateStrides& strides [[buffer(7)]],
+    uint row [[threadgroup_position_in_grid]],
     uint tid [[thread_position_in_threadgroup]],
     uint tgs [[threads_per_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint sgs [[simdgroups_per_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
     threadgroup float scratch[32];
+    device const float* hr = h + row * strides.h;
+    device const float* mr = m + row * strides.m;
     float hs = 0.0f, ms = 0.0f;
-    for (uint i = tid; i < D; i += tgs) { hs += h[i] * h[i]; ms += m[i] * m[i]; }
+    for (uint i = tid; i < D; i += tgs) { hs += hr[i] * hr[i]; ms += mr[i] * mr[i]; }
     const float hinv = rsqrt(inkling_tg_sum(hs, scratch, sg, sgs, lane) / float(D) + eps);
     const float minv = rsqrt(inkling_tg_sum(ms, scratch, sg, sgs, lane) / float(D) + eps);
     for (uint r = sg; r < rank; r += sgs) {
-        device const bfloat* row = down + r * 2u * D;
+        device const bfloat* w = down + r * 2u * D;
         float acc = 0.0f;
         for (uint i = lane; i < D; i += 32u) {
             // The reference feeds BF16 activations to the BF16 projection.
-            acc += float(row[i]) * float(bfloat(h[i] * hinv));
-            acc += float(row[D + i]) * float(bfloat(m[i] * minv));
+            acc += float(w[i]) * float(bfloat(hr[i] * hinv));
+            acc += float(w[D + i]) * float(bfloat(mr[i] * minv));
         }
         acc = simd_sum(acc);
-        if (lane == 0) states[r] = float(bfloat(acc));
+        if (lane == 0) states[row * rank + r] = float(bfloat(acc));
     }
 }
 
@@ -636,21 +689,28 @@ kernel void inkling_message_gate_apply(
     device float* out [[buffer(5)]],
     constant uint& D [[buffer(6)]],
     constant uint& rank [[buffer(7)]],
-    uint d [[thread_position_in_grid]]) {
-    if (d >= D) return;
+    constant InklingGateStrides& strides [[buffer(8)]],
+    constant uint& rows [[buffer(9)]],
+    uint gid [[thread_position_in_grid]]) {
+    if (gid >= rows * D) return;
+    const uint row = gid / D;
+    const uint d = gid % D;
+    device const float* s = states + row * rank;
     float f = 0.0f, g = 0.0f;
     for (uint r = 0; r < rank; ++r) {
-        f = fma(forget_w[d * rank + r], states[r], f);
-        g = fma(message_w[d * rank + r], states[r], g);
+        f = fma(forget_w[d * rank + r], s[r], f);
+        g = fma(message_w[d * rank + r], s[r], g);
     }
-    out[d] = (1.0f - inkling_tanh(f)) * h[d] + inkling_tanh(g) * m[d];
+    out[row * strides.out + d] = (1.0f - inkling_tanh(f)) * h[row * strides.h + d]
+        + inkling_tanh(g) * m[row * strides.m + d];
 }
 
 // ----------------------------------------------------------------------------
-// Relative-position attention, decode (one query token).
+// Relative-position attention for token rows at positions p0 + row.
 // ----------------------------------------------------------------------------
 
-// bias[h, r] = rel[h, :] . proj[:, r] for the R distance buckets.
+// bias[h, r] = rel[h, :] . proj[:, r] for the R distance buckets (h runs over
+// rows * heads).
 kernel void inkling_relative_bias(
     device const float* rel [[buffer(0)]],         // [H, dRel]
     device const bfloat* proj [[buffer(1)]],       // [dRel, R]
@@ -671,29 +731,30 @@ struct InklingAttentionParams {
     uint num_q_heads;
     uint num_kv_heads;
     uint head_dim;     // multiple of 32, <= 256
-    uint capacity;     // cache rows per KV head (ring size for sliding layers)
-    uint position;     // query position
-    uint num_keys;     // keys at distances 0 ..< num_keys
+    uint capacity;     // cache rows per KV head
+    uint p0;           // position of row 0
+    uint window;       // 0 = global; else keys at distances < window
     uint R;            // bias buckets
     float scale;
 };
 
-// One threadgroup per query head with at most 8 SIMD groups, which split the
-// keys and merge their online-softmax partials. Key at distance j sits at
-// position - j, slot (position - j) % capacity. The sink logit joins the
-// softmax without a value.
+// Grid (query head, row), at most 8 SIMD groups per threadgroup, which split
+// the keys and merge their online-softmax partials. The query at position p
+// sees distances 0 ..< min(p + 1, window or p + 1); the key at distance j
+// sits in slot (p - j) % capacity. The sink logit joins the softmax without
+// a value. The cache must already hold every row's key.
 constant constexpr uint kInklingAttentionMaxSimdgroups = 8;
 
-kernel void inkling_attention_decode(
-    device const float* q [[buffer(0)]],           // [Hq, Dh]
+kernel void inkling_attention(
+    device const float* q [[buffer(0)]],           // [rows, Hq, Dh]
     device const half* k_cache [[buffer(1)]],      // [Hkv, capacity, Dh]
     device const half* v_cache [[buffer(2)]],
-    device const float* bias [[buffer(3)]],        // [Hq, R]
-    device const half* sinks [[buffer(4)]],        // [Hq]
-    device const half* gate [[buffer(5)]],         // [Hq * Dh]
-    device half* out [[buffer(6)]],                // [Hq * Dh]
+    device const float* bias [[buffer(3)]],        // [rows, Hq, R]
+    device const half* sinks [[buffer(4)]],        // [rows, Hq]
+    device const half* gate [[buffer(5)]],         // [rows, Hq * Dh]
+    device half* out [[buffer(6)]],                // [rows, Hq * Dh]
     constant InklingAttentionParams& p [[buffer(7)]],
-    uint head [[threadgroup_position_in_grid]],
+    uint2 tg [[threadgroup_position_in_grid]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint sgs [[simdgroups_per_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
@@ -701,24 +762,29 @@ kernel void inkling_attention_decode(
     threadgroup float tg_sum[kInklingAttentionMaxSimdgroups];
     threadgroup float tg_acc[kInklingAttentionMaxSimdgroups * 256];
 
+    const uint head = tg.x;
+    const uint row = tg.y;
+    const uint position = p.p0 + row;
+    const uint num_keys = p.window > 0u ? min(position + 1u, p.window) : position + 1u;
     const uint Dh = p.head_dim;
     const uint per_lane = Dh / 32u;
+    const uint hq = row * p.num_q_heads + head;
     const uint kv_head = head / (p.num_q_heads / p.num_kv_heads);
     float qv[8], acc[8];
     for (uint e = 0; e < per_lane; ++e) {
-        qv[e] = q[head * Dh + lane + 32u * e];
+        qv[e] = q[hq * Dh + lane + 32u * e];
         acc[e] = 0.0f;
     }
     float m = -INFINITY;
     float l = 0.0f;
     device const half* kh = k_cache + kv_head * p.capacity * Dh;
     device const half* vh = v_cache + kv_head * p.capacity * Dh;
-    for (uint j = sg; j < p.num_keys; j += sgs) {
-        const uint slot = (p.position - j) % p.capacity;
+    for (uint j = sg; j < num_keys; j += sgs) {
+        const uint slot = (position - j) % p.capacity;
         float dotv = 0.0f;
         for (uint e = 0; e < per_lane; ++e) dotv += qv[e] * float(kh[slot * Dh + lane + 32u * e]);
         float s = simd_sum(dotv) * p.scale;
-        if (j < p.R) s += bias[head * p.R + j];
+        if (j < p.R) s += bias[hq * p.R + j];
         const float m_new = max(m, s);
         const float factor = (m == -INFINITY) ? 0.0f : exp(m - m_new);
         const float w = exp(s - m_new);
@@ -733,7 +799,7 @@ kernel void inkling_attention_decode(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg != 0) return;
 
-    const float sink = float(sinks[head]);
+    const float sink = float(sinks[hq]);
     float M = sink;
     for (uint i = 0; i < sgs; ++i) M = max(M, tg_max[i]);
     float L = exp(sink - M);
@@ -747,11 +813,118 @@ kernel void inkling_attention_decode(
         float o = 0.0f;
         for (uint i = 0; i < sgs; ++i) o += tg_acc[i * Dh + idx] * scales[i];
         o /= L;
-        const float g = float(gate[head * Dh + idx]);
-        out[head * Dh + idx] = half(o * inkling_sigmoid(g));
+        const float g = float(gate[hq * Dh + idx]);
+        out[hq * Dh + idx] = half(o * inkling_sigmoid(g));
     }
 }
 
+// ----------------------------------------------------------------------------
+// Grouped routed experts for a chunk. Assignment g = t * K + k is token t's
+// k-th expert; each dispatch covers the assignments whose expert is in the
+// current slot table (assign[a] = (g, slot)). acts are [T * K, F],
+// partial [T * K, D] (already times the routing weight).
+// ----------------------------------------------------------------------------
+
+struct InklingGroupedParams {
+    uint D;
+    uint F;
+    uint K;          // experts per token
+    uint count;      // assignments in this dispatch
+    float gate_softcap;
+    float up_softcap;
+};
+
+template <bool NVFP4>
+static inline void inkling_grouped_gate_up_body(device const InklingRoutedBlobs& routed,
+                                                constant InklingExpertOffsets& off,
+                                                device const half* x,
+                                                device half* acts,
+                                                device const uint2* assign,
+                                                constant InklingGroupedParams& p,
+                                                uint rowg, uint lane) {
+    if (rowg >= p.count * p.F) return;
+    const uint2 a = assign[rowg / p.F];
+    const uint f = rowg % p.F;
+    device const uint8_t* base = routed.blob[a.y];
+    device const half* xr = x + (a.x / p.K) * p.D;
+    const float g = inkling_expert_row<NVFP4>(base, off.gate_up_w, off.gate_up_s, off.gate_up_g,
+                                              xr, 2u * f, p.D, lane);
+    const float u = inkling_expert_row<NVFP4>(base, off.gate_up_w, off.gate_up_s, off.gate_up_g,
+                                              xr, 2u * f + 1u, p.D, lane);
+    if (lane == 0) {
+        const float gc = inkling_tanh(g / p.gate_softcap) * p.gate_softcap;
+        const float uc = inkling_tanh(u / p.up_softcap) * p.up_softcap;
+        acts[a.x * p.F + f] = half(gc * inkling_sigmoid(g) * uc);
+    }
+}
+
+template <bool NVFP4>
+static inline void inkling_grouped_down_body(device const InklingRoutedBlobs& routed,
+                                             constant InklingExpertOffsets& off,
+                                             device const half* acts,
+                                             device const float* weights,
+                                             device float* partial,
+                                             device const uint2* assign,
+                                             constant InklingGroupedParams& p,
+                                             uint rowg, uint lane) {
+    if (rowg >= p.count * p.D) return;
+    const uint2 a = assign[rowg / p.D];
+    const uint d = rowg % p.D;
+    const float value = inkling_expert_row<NVFP4>(routed.blob[a.y], off.down_w, off.down_s, off.down_g,
+                                                  acts + a.x * p.F, d, p.F, lane);
+    if (lane == 0) partial[a.x * p.D + d] = weights[a.x] * value;
+}
+
+#define INKLING_GROUPED_KERNELS(SUFFIX, NV)                                              \
+kernel void inkling_expert_gate_up_grouped_##SUFFIX(                                     \
+    device const InklingRoutedBlobs& routed [[buffer(0)]],                               \
+    constant InklingExpertOffsets& off [[buffer(1)]],                                    \
+    device const half* x [[buffer(2)]],                                                  \
+    device half* acts [[buffer(3)]],                                                     \
+    device const uint2* assign [[buffer(4)]],                                            \
+    constant InklingGroupedParams& p [[buffer(5)]],                                      \
+    uint tg [[threadgroup_position_in_grid]],                                            \
+    uint sg [[simdgroup_index_in_threadgroup]],                                          \
+    uint sgs [[simdgroups_per_threadgroup]],                                             \
+    uint lane [[thread_index_in_simdgroup]]) {                                           \
+    inkling_grouped_gate_up_body<NV>(routed, off, x, acts, assign, p, tg * sgs + sg, lane); \
+}                                                                                        \
+kernel void inkling_expert_down_grouped_##SUFFIX(                                        \
+    device const InklingRoutedBlobs& routed [[buffer(0)]],                               \
+    constant InklingExpertOffsets& off [[buffer(1)]],                                    \
+    device const half* acts [[buffer(2)]],                                               \
+    device const float* weights [[buffer(3)]],                                           \
+    device float* partial [[buffer(4)]],                                                 \
+    device const uint2* assign [[buffer(5)]],                                            \
+    constant InklingGroupedParams& p [[buffer(6)]],                                      \
+    uint tg [[threadgroup_position_in_grid]],                                            \
+    uint sg [[simdgroup_index_in_threadgroup]],                                          \
+    uint sgs [[simdgroups_per_threadgroup]],                                             \
+    uint lane [[thread_index_in_simdgroup]]) {                                           \
+    inkling_grouped_down_body<NV>(routed, off, acts, weights, partial, assign, p,        \
+                                  tg * sgs + sg, lane);                                  \
+}
+
+INKLING_GROUPED_KERNELS(nvfp4, true)
+INKLING_GROUPED_KERNELS(mxfp8, false)
+
+// out[t, d] = sum_k partial[t * K + k, d]
+kernel void inkling_moe_reduce(
+    device const float* partial [[buffer(0)]],
+    device float* out [[buffer(1)]],
+    constant uint& D [[buffer(2)]],
+    constant uint& K [[buffer(3)]],
+    constant uint& rows [[buffer(4)]],
+    uint gid [[thread_position_in_grid]]) {
+    if (gid >= rows * D) return;
+    const uint t = gid / D;
+    const uint d = gid % D;
+    float acc = 0.0f;
+    for (uint k = 0; k < K; ++k) acc += partial[(t * K + k) * D + d];
+    out[gid] = acc;
+}
+
+// ----------------------------------------------------------------------------
 // ----------------------------------------------------------------------------
 // Small helpers for the layer graph.
 // ----------------------------------------------------------------------------
@@ -784,22 +957,24 @@ kernel void inkling_f32_to_half(
     if (i < count) out[i] = half(x[i]);
 }
 
-// Embedding norm: FP16 lookup row to FP32 hidden state, RMS-normalized with
-// the BF16 `embed_norm` weight. One threadgroup.
+// Embedding norm: FP16 lookup rows to FP32 hidden states, RMS-normalized
+// with the BF16 `embed_norm` weight. One threadgroup per row.
 kernel void inkling_rms_norm_half_to_f32(
     device const half* x [[buffer(0)]],
     device const bfloat* gamma [[buffer(1)]],
     device float* out [[buffer(2)]],
     constant uint& D [[buffer(3)]],
     constant float& eps [[buffer(4)]],
+    uint row [[threadgroup_position_in_grid]],
     uint tid [[thread_position_in_threadgroup]],
     uint tgs [[threads_per_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint sgs [[simdgroups_per_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
     threadgroup float scratch[32];
+    device const half* xr = x + row * D;
     float ss = 0.0f;
-    for (uint i = tid; i < D; i += tgs) ss += float(x[i]) * float(x[i]);
+    for (uint i = tid; i < D; i += tgs) ss += float(xr[i]) * float(xr[i]);
     const float inv = rsqrt(inkling_tg_sum(ss, scratch, sg, sgs, lane) / float(D) + eps);
-    for (uint i = tid; i < D; i += tgs) out[i] = float(x[i]) * inv * float(gamma[i]);
+    for (uint i = tid; i < D; i += tgs) out[row * D + i] = float(xr[i]) * inv * float(gamma[i]);
 }

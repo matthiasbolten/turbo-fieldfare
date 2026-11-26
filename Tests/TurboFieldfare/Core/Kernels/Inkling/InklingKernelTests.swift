@@ -203,7 +203,7 @@ import Testing
         let out = try #require(ctx.device.makeBuffer(length: heads * dim * 4, options: .storageModeShared))
         run { cb in
             kernels.encodeL2Clip(commandBuffer: cb, x: halfBuffer(x), scale: (bf16Buffer(scale), 0),
-                                 out: out, heads: heads, dim: dim, threshold: threshold, tau: 1.25)
+                                 out: out, heads: heads, dim: dim, threshold: threshold, taus: [1.25])
         }
         var expected: [Float] = []
         for h in 0..<heads {
@@ -225,7 +225,7 @@ import Testing
         run { cb in
             kernels.encodeKVStore(commandBuffer: cb, k: floatBuffer(k), v: floatBuffer(v),
                                   kCache: kc, vCache: vc, kvHeads: heads, dim: dim,
-                                  capacity: capacity, slot: slot, threshold: 10, eps: 1e-6)
+                                  capacity: capacity, p0: slot, threshold: 10, eps: 1e-6)
         }
         let kAll = readHalf(kc, count: heads * capacity * dim)
         let vAll = readHalf(vc, count: heads * capacity * dim)
@@ -377,12 +377,12 @@ import Testing
         run { cb in
             kernels.encodeRelativeBias(commandBuffer: cb, rel: floatBuffer(rel), proj: bf16Buffer(proj),
                                        projOffset: 0, bias: bias, heads: qHeads, dRel: dRel, buckets: buckets)
-            kernels.encodeAttentionDecode(commandBuffer: cb, q: floatBuffer(q),
-                                          kCache: halfBuffer(kc), vCache: halfBuffer(vc),
-                                          bias: bias, sinks: halfBuffer(sinks), gate: halfBuffer(gate),
-                                          out: out, qHeads: qHeads, kvHeads: kvHeads, headDim: dim,
-                                          capacity: capacity, position: position, numKeys: numKeys,
-                                          buckets: buckets, scale: scale)
+            kernels.encodeAttention(commandBuffer: cb, q: floatBuffer(q),
+                                    kCache: halfBuffer(kc), vCache: halfBuffer(vc),
+                                    bias: bias, sinks: halfBuffer(sinks), gate: halfBuffer(gate),
+                                    out: out, qHeads: qHeads, kvHeads: kvHeads, headDim: dim,
+                                    capacity: capacity, p0: position, window: window,
+                                    buckets: buckets, scale: scale)
         }
         var expected: [Float] = []
         for h in 0..<qHeads {

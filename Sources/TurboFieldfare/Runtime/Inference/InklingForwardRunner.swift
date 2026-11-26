@@ -1,23 +1,30 @@
 import Foundation
 import Metal
 
-/// Decode-path forward pass of Inkling 2 (looped transformer), following
-/// mlx-lm's `inkling2` model:
+/// Forward pass of Inkling 2 (looped transformer), following mlx-lm's
+/// `inkling2` model:
 ///
-///     h = embed_norm(embed(token))
+///     h = embed_norm(embed(tokens))
 ///     prelude layers [0, coreStart)
 ///     core layers [coreStart, coreEnd) x passes; pass p > 0 restarts from the
 ///         prelude output and mixes in messages from the previous pass
 ///     coda layers [coreEnd, numLayers)
-///     logits = lm_head(norm(final_input(blocks, rms(h))))
+///     logits = lm_head(norm(final_input(blocks, rms(h))))   (last row)
 ///
-/// Every layer visit has its own KV cache (ring buffer for sliding layers)
-/// and four rolling short-conv states; routed experts stream per physical
-/// layer, so the passes share the expert cache. Prompts are processed one
-/// token at a time.
+/// A step processes `rows` consecutive tokens: one for decode, up to
+/// `chunkTokens` (default `defaultChunkTokens`) for chunked prefill. Every layer visit has its own KV
+/// cache and four rolling short-conv states. Sliding-layer caches are ring
+/// buffers of `window + chunkTokens - 1` rows, so writing a whole chunk
+/// never overwrites a key an earlier row of the chunk still attends to.
+/// Routed experts stream per physical layer (the passes share the expert
+/// cache); a chunk loads each distinct expert once.
 public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
                                          ContextWindowReporting, @unchecked Sendable {
+    public static let defaultChunkTokens = 64
+
     public let maxContext: Int
+    /// Rows per prefill step; also sizes the scratch buffers.
+    public let chunkTokens: Int
     public private(set) var counters = ForwardRunnerCounters()
     public var continuationPosition: Int { position }
 
@@ -53,6 +60,7 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
     private let ink: InklingConfig
     private let kernels: InklingKernels
     private let int4: DequantInt4GEMV
+    private let qmm: PrefillInt4QMM
     private let embedLookup: EmbedLookupInt4
     private let layers: [LayerWeights]
     private let visits: [Visit]
@@ -64,24 +72,27 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
     private let capacities: [Int]
     private let convStates: [[MTLBuffer]]      // k, v, post-attention, post-MLP
 
-    // Scratch.
+    // Scratch, sized for chunkTokens rows.
     private let embHalf, hidden, preludeHidden, residual: MTLBuffer
     private let blocks, bank, messages, attnInputs, gated, msgStates: MTLBuffer
     private let qIn, kIn, vIn: MTLBuffer
     private let qOut, kOut, vOut, rOut, gateOut, sinkOut, dynOut: MTLBuffer
     private let kConvOut, vConvOut, qClip, relClip, bias: MTLBuffer
     private let attnOut, oOut, postAttn, mlpIn, normedMLP: MTLBuffer
-    private let routerLogits, routerIndices, routerWeights, acts: MTLBuffer
-    private let moeOut, moeHalf, postMLP, finalHidden, finalHalf: MTLBuffer
+    private let routerLogits, routerIndices, routerWeights, assignments: MTLBuffer
+    private let acts, partial, moeOut, moeHalf, postMLP, finalHidden, finalHalf: MTLBuffer
 
     private var position = 0
-    /// Experts routed at each layer visit of the last token (diagnostics).
+    /// Experts routed at each layer visit of the last row of the last step
+    /// (diagnostics).
     private(set) var lastRoutedExperts: [[Int]] = []
 
     private var d: Int { cfg.hiddenSize }
     private var floatRow: Int { cfg.hiddenSize * MemoryLayout<Float>.stride }
 
-    public init(model: Model, context: MetalContext, maxContext: Int) throws {
+    public init(model: Model, context: MetalContext, maxContext: Int,
+                chunkTokens: Int = InklingForwardRunner.defaultChunkTokens) throws {
+        precondition(chunkTokens >= 1)
         guard model.config.family == .inkling2, let ink = model.config.inkling else {
             throw ModelError.unsupportedFamily(family: model.config.family.rawValue,
                                                detail: "InklingForwardRunner needs an inkling2 model")
@@ -92,8 +103,10 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
         self.cfg = cfg
         self.ink = ink
         self.maxContext = maxContext
+        self.chunkTokens = chunkTokens
         self.kernels = try InklingKernels(context: context)
         self.int4 = try DequantInt4GEMV(context: context)
+        self.qmm = try PrefillInt4QMM(context: context)
         self.embedLookup = try EmbedLookupInt4(context: context)
 
         precondition(cfg.headDim == cfg.fullHeadDim && cfg.numHeads == ink.fullNumHeads
@@ -178,45 +191,53 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
             }
             return b
         }
+        let rows = chunkTokens
         let hd = cfg.headDim, kvDim = cfg.numKVHeads * hd, qDim = cfg.numHeads * hd
-        let K = ink.sconvKernelSize
+        let K = ink.sconvKernelSize, D = cfg.hiddenSize, coreCount = coreRange.count
         var kCaches: [MTLBuffer] = [], vCaches: [MTLBuffer] = [], capacities: [Int] = []
         var convStates: [[MTLBuffer]] = []
         for visit in visits {
-            let capacity = cfg.layerIsFull(visit.layer) ? maxContext : min(cfg.slidingWindow, maxContext)
+            let capacity = cfg.layerIsFull(visit.layer)
+                ? maxContext
+                : min(cfg.slidingWindow + rows - 1, maxContext)
             capacities.append(capacity)
             kCaches.append(try buffer(cfg.numKVHeads * capacity * hd * 2))
             vCaches.append(try buffer(cfg.numKVHeads * capacity * hd * 2))
             convStates.append([try buffer((K - 1) * kvDim * 4), try buffer((K - 1) * kvDim * 4),
-                               try buffer((K - 1) * cfg.hiddenSize * 4),
-                               try buffer((K - 1) * cfg.hiddenSize * 4)])
+                               try buffer((K - 1) * D * 4), try buffer((K - 1) * D * 4)])
         }
         self.kCaches = kCaches
         self.vCaches = vCaches
         self.capacities = capacities
         self.convStates = convStates
 
-        let D = cfg.hiddenSize, coreCount = coreRange.count
-        let rows = InklingKernels.maxDepthSources
-        embHalf = try buffer(D * 2); hidden = try buffer(D * 4)
-        preludeHidden = try buffer(D * 4); residual = try buffer(D * 4)
-        blocks = try buffer(rows * D * 4); bank = try buffer(rows * D * 4)
-        messages = try buffer(coreCount * 4 * D * 4)
-        attnInputs = try buffer(3 * D * 4); gated = try buffer(4 * D * 4)
-        msgStates = try buffer(ink.loopGateRank * 4)
-        qIn = try buffer(D * 2); kIn = try buffer(D * 2); vIn = try buffer(D * 2)
-        qOut = try buffer(qDim * 2); kOut = try buffer(kvDim * 2); vOut = try buffer(kvDim * 2)
-        rOut = try buffer(cfg.numHeads * ink.dRel * 2); gateOut = try buffer(qDim * 2)
-        sinkOut = try buffer(cfg.numHeads * 2); dynOut = try buffer(cfg.numKVHeads * K * 2)
-        kConvOut = try buffer(kvDim * 4); vConvOut = try buffer(kvDim * 4)
-        qClip = try buffer(qDim * 4); relClip = try buffer(cfg.numHeads * ink.dRel * 4)
-        bias = try buffer(cfg.numHeads * max(ink.relExtent, cfg.slidingWindow) * 4)
-        attnOut = try buffer(qDim * 2); oOut = try buffer(D * 2); postAttn = try buffer(D * 4)
-        mlpIn = try buffer(D * 4); normedMLP = try buffer(D * 2)
-        routerLogits = try buffer(cfg.numExperts * 4)
-        routerIndices = try buffer(cfg.topKExperts * 4); routerWeights = try buffer(cfg.topKExperts * 4)
-        acts = try buffer(cfg.topKExperts * cfg.moeIntermediateSize * 2)
-        moeOut = try buffer(D * 4); moeHalf = try buffer(D * 2); postMLP = try buffer(D * 4)
+        let sources = InklingKernels.maxDepthSources
+        let assignmentsPerStep = rows * cfg.topKExperts
+        embHalf = try buffer(rows * D * 2); hidden = try buffer(rows * D * 4)
+        preludeHidden = try buffer(rows * D * 4); residual = try buffer(rows * D * 4)
+        blocks = try buffer(sources * rows * D * 4); bank = try buffer(sources * rows * D * 4)
+        messages = try buffer(coreCount * rows * 4 * D * 4)
+        attnInputs = try buffer(rows * 3 * D * 4); gated = try buffer(rows * 4 * D * 4)
+        msgStates = try buffer(rows * ink.loopGateRank * 4)
+        qIn = try buffer(rows * D * 2); kIn = try buffer(rows * D * 2); vIn = try buffer(rows * D * 2)
+        qOut = try buffer(rows * qDim * 2); kOut = try buffer(rows * kvDim * 2)
+        vOut = try buffer(rows * kvDim * 2)
+        rOut = try buffer(rows * cfg.numHeads * ink.dRel * 2); gateOut = try buffer(rows * qDim * 2)
+        sinkOut = try buffer(rows * cfg.numHeads * 2); dynOut = try buffer(rows * cfg.numKVHeads * K * 2)
+        kConvOut = try buffer(rows * kvDim * 4); vConvOut = try buffer(rows * kvDim * 4)
+        qClip = try buffer(rows * qDim * 4); relClip = try buffer(rows * cfg.numHeads * ink.dRel * 4)
+        bias = try buffer(rows * cfg.numHeads * max(ink.relExtent, cfg.slidingWindow) * 4)
+        attnOut = try buffer(rows * qDim * 2); oOut = try buffer(rows * D * 2)
+        postAttn = try buffer(rows * D * 4)
+        mlpIn = try buffer(rows * D * 4); normedMLP = try buffer(rows * D * 2)
+        routerLogits = try buffer(rows * cfg.numExperts * 4)
+        routerIndices = try buffer(assignmentsPerStep * 4)
+        routerWeights = try buffer(assignmentsPerStep * 4)
+        assignments = try buffer(assignmentsPerStep * 8)
+        acts = try buffer(assignmentsPerStep * cfg.moeIntermediateSize * 2)
+        partial = try buffer(assignmentsPerStep * D * 4)
+        moeOut = try buffer(rows * D * 4); moeHalf = try buffer(rows * D * 2)
+        postMLP = try buffer(rows * D * 4)
         finalHidden = try buffer(D * 4); finalHalf = try buffer(D * 2)
 
         reset()
@@ -244,9 +265,11 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
     }
 
     public func produce(token: Int32, position: Int, into logits: MTLBuffer) async throws {
-        try await step(token: token, position: position, logits: logits)
+        try await step(tokens: [token], startPosition: position, logits: logits)
     }
 
+    /// Prefill in chunks of up to `chunkTokens` rows; only the last chunk
+    /// computes logits (for its last row).
     func prefillChunked(tokens: ArraySlice<Int32>,
                         startPosition: Int,
                         outputMode: PrefillOutputMode,
@@ -254,41 +277,51 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
                         into logits: MTLBuffer,
                         onProgress: (Int) -> Void) async throws -> PrefillResult {
         var cursor = startPosition
-        for (index, token) in tokens.enumerated() {
+        var done = 0
+        let all = Array(tokens)
+        while done < all.count {
             try Task.checkCancellation()
-            let last = index == tokens.count - 1
-            try await step(token: token, position: cursor, logits: last ? logits : nil)
-            cursor += 1
-            onProgress(index + 1)
+            let chunk = Array(all[done..<min(done + chunkTokens, all.count)])
+            let last = done + chunk.count == all.count
+            try await step(tokens: chunk, startPosition: cursor, logits: last ? logits : nil)
+            cursor += chunk.count
+            done += chunk.count
+            onProgress(done)
         }
         return PrefillResult(newPosition: cursor, seed: .logitsWritten)
     }
 
-    // MARK: - Token step
+    // MARK: - Step
 
-    /// Runs one token; writes FP16 logits when `logits` is given.
-    private func step(token: Int32, position: Int, logits: MTLBuffer?) async throws {
-        guard position == self.position else {
+    /// Runs `tokens` at positions `startPosition...`; writes the FP16 logits
+    /// of the last row when `logits` is given.
+    private func step(tokens: [Int32], startPosition: Int, logits: MTLBuffer?) async throws {
+        let rows = tokens.count
+        precondition(rows >= 1 && rows <= chunkTokens)
+        guard startPosition == position else {
             throw PrefillError.prefillCursorMismatch(
-                "produce cursor \(self.position) != position \(position)")
+                "produce cursor \(position) != position \(startPosition)")
         }
-        guard position < maxContext else {
+        guard startPosition + rows <= maxContext else {
             throw PrefillError.prefillCursorMismatch(
-                "produce position \(position) exceeds maxContext \(maxContext)")
+                "positions up to \(startPosition + rows - 1) exceed maxContext \(maxContext)")
         }
         let D = d, eps = Float(ink.rmsNormEps)
+        let blockStride = rows * D          // elements between block sources
 
         // Embedding.
         var cb = ctx.queue.makeCommandBuffer()!
         let emb = model.embedding
-        embedLookup.encode(commandBuffer: cb,
-                           table: emb.buffer, tableOffset: Int(emb.offset),
-                           scales: emb.buffer, scalesOffset: Int(emb.scaleOffset),
-                           biases: emb.buffer, biasesOffset: Int(emb.biasOffset),
-                           out: embHalf, tokenId: UInt32(bitPattern: token), d: UInt32(D),
-                           outScale: 1)
-        kernels.encodeRMSNormHalfToFloat(commandBuffer: cb, x: embHalf,
-                                         gamma: view(embedNorm), out: hidden, d: D, eps: eps)
+        for (row, token) in tokens.enumerated() {
+            embedLookup.encode(commandBuffer: cb,
+                               table: emb.buffer, tableOffset: Int(emb.offset),
+                               scales: emb.buffer, scalesOffset: Int(emb.scaleOffset),
+                               biases: emb.buffer, biasesOffset: Int(emb.biasOffset),
+                               out: embHalf, outOffset: row * D * 2,
+                               tokenId: UInt32(bitPattern: token), d: UInt32(D), outScale: 1)
+        }
+        kernels.encodeRMSNormHalfToFloat(commandBuffer: cb, x: embHalf, gamma: view(embedNorm),
+                                         out: hidden, d: D, rows: rows, eps: eps)
         cb.commit()
 
         var blockCount = 0
@@ -299,180 +332,193 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
                 if pass == 0 {
                     // Remember the prelude output every pass restarts from.
                     preludeBlocks = blockCount
-                    copy(hidden, to: preludeHidden)
+                    copy(hidden, to: preludeHidden, bytes: rows * floatRow)
                 } else {
-                    prepareMessages(preludeBlocks: preludeBlocks, blockCount: blockCount)
-                    copy(preludeHidden, to: hidden)
+                    prepareMessages(preludeBlocks: preludeBlocks, blockCount: blockCount, rows: rows)
+                    copy(preludeHidden, to: hidden, bytes: rows * floatRow)
                     blockCount = preludeBlocks
                 }
             }
-            blockCount = try await runLayer(visit: visit, visitIndex: index,
-                                            blockCount: blockCount, position: position)
+            blockCount = try await runLayer(visit: visit, visitIndex: index, blockCount: blockCount,
+                                            startPosition: startPosition, rows: rows)
         }
 
         if let logits {
             let tHead = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+            let last = rows - 1
             cb = ctx.queue.makeCommandBuffer()!
-            kernels.encodeRMSNorm(commandBuffer: cb, x: hidden, out: blocks,
-                                  outOffset: blockCount * floatRow, d: D, eps: 1e-6)
-            kernels.encodeDepthAttention(commandBuffer: cb, sources: blocks, count: blockCount + 1,
+            kernels.encodeRMSNorm(commandBuffer: cb, x: hidden, xOffset: last * floatRow, out: blocks,
+                                  outOffset: (blockCount * blockStride + last * D) * 4, d: D, eps: 1e-6)
+            kernels.encodeDepthAttention(commandBuffer: cb, sources: blocks,
+                                         sourcesOffset: last * floatRow, count: blockCount + 1,
+                                         sourceStride: blockStride,
                                          queries: finalQuery.buffer, queriesOffset: Int(finalQuery.offset),
                                          queryCount: 1, out: finalHidden, d: D)
             kernels.encodeRMSNormToHalf(commandBuffer: cb, x: finalHidden, gamma: view(finalNorm),
                                         out: finalHalf, d: D, eps: eps)
-            let lm = model.lmHead
-            gemv(cb, lm, x: finalHalf, y: logits, rows: cfg.vocabSize, cols: D)
+            project(cb, model.lmHead, x: finalHalf, y: logits, rows: 1, outFeatures: cfg.vocabSize, inFeatures: D)
             kernels.encodeMaskPaddedLogits(commandBuffer: cb, logits: logits,
                                            unpadded: ink.unpaddedVocabSize, vocab: cfg.vocabSize)
             cb.commit()
             Self.wait(cb)
             counters.headNanos &+= clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - tHead
         }
-        self.position = position + 1
+        position = startPosition + rows
     }
 
-    /// Bank for the next pass: the blocks recorded after the previous pass's
-    /// first core block plus rms(hidden); one depth attention per core layer
-    /// gives its four messages (query, key, value, MLP).
-    private func prepareMessages(preludeBlocks: Int, blockCount: Int) {
-        let D = d
+    /// Bank for the next pass, per row: the blocks recorded after the previous
+    /// pass's first core block plus rms(hidden); one depth attention per core
+    /// layer gives its four messages (query, key, value, MLP).
+    private func prepareMessages(preludeBlocks: Int, blockCount: Int, rows: Int) {
+        let D = d, blockBytes = rows * floatRow
         let first = preludeBlocks + 1
         let carried = max(blockCount - first, 0)
         let cb = ctx.queue.makeCommandBuffer()!
         if carried > 0 {
             let blit = cb.makeBlitCommandEncoder()!
-            blit.copy(from: blocks, sourceOffset: first * floatRow, to: bank,
-                      destinationOffset: 0, size: carried * floatRow)
+            blit.copy(from: blocks, sourceOffset: first * blockBytes, to: bank,
+                      destinationOffset: 0, size: carried * blockBytes)
             blit.endEncoding()
         }
         kernels.encodeRMSNorm(commandBuffer: cb, x: hidden, out: bank,
-                              outOffset: carried * floatRow, d: D, eps: 1e-6)
+                              outOffset: carried * blockBytes, d: D, rows: rows, eps: 1e-6)
         let coreCount = ink.loopCoreEnd - ink.loopCoreStart
         for i in 0..<coreCount {
             kernels.encodeDepthAttention(
-                commandBuffer: cb, sources: bank, count: carried + 1,
+                commandBuffer: cb, sources: bank, count: carried + 1, sourceStride: rows * D,
                 queries: messageQueries.buffer,
                 queriesOffset: Int(messageQueries.offset) + i * 4 * floatRow,
-                queryCount: 4, out: messages, outOffset: i * 4 * floatRow, d: D)
+                queryCount: 4, out: messages, outOffset: i * rows * 4 * floatRow, outStride: 4 * D,
+                d: D, rows: rows)
         }
         cb.commit()
     }
 
-    /// One decoder-layer visit. Returns the updated block count.
-    private func runLayer(visit: Visit, visitIndex v: Int,
-                          blockCount: Int, position: Int) async throws -> Int {
+    /// One decoder-layer visit over `rows` tokens. Returns the updated block
+    /// count.
+    private func runLayer(visit: Visit, visitIndex v: Int, blockCount: Int,
+                          startPosition: Int, rows: Int) async throws -> Int {
         let L = visit.layer
         let w = layers[L]
         let D = d, eps = Float(ink.rmsNormEps)
         let hd = cfg.headDim, Hq = cfg.numHeads, Hkv = cfg.numKVHeads
         let qDim = Hq * hd, kvDim = Hkv * hd, K = ink.sconvKernelSize
+        let blockStride = rows * D
         var blockCount = blockCount
-        let messageBase = visit.messageIndex.map { $0 * 4 * floatRow }
+        let messageBase = visit.messageIndex.map { $0 * rows * 4 * floatRow }
 
         let tCb1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
         let cb = ctx.queue.makeCommandBuffer()!
 
         // Attention input: depth attention over the blocks and rms(h).
         kernels.encodeRMSNorm(commandBuffer: cb, x: hidden, out: blocks,
-                              outOffset: blockCount * floatRow, d: D, eps: 1e-6)
-        let queryCount = w.global ? 3 : 1
+                              outOffset: blockCount * blockStride * 4, d: D, rows: rows, eps: 1e-6)
         if let query = w.attentionQuery {
             kernels.encodeDepthAttention(commandBuffer: cb, sources: blocks, count: blockCount + 1,
+                                         sourceStride: blockStride,
                                          queries: query.buffer, queriesOffset: Int(query.offset),
-                                         queryCount: queryCount, out: attnInputs, d: D)
+                                         queryCount: w.global ? 3 : 1, out: attnInputs,
+                                         outStride: 3 * D, d: D, rows: rows)
         }
-        // Sources of q/k/v: depth-attention rows, or h itself at layer 0.
-        func source(_ j: Int) -> (MTLBuffer, Int) {
-            guard w.attentionQuery != nil else { return (hidden, 0) }
-            return (attnInputs, (w.global ? j : 0) * floatRow)
+        // Source j of q/k/v per row: depth-attention rows, or h at layer 0.
+        func source(_ j: Int) -> (buffer: MTLBuffer, offset: Int, stride: Int) {
+            guard w.attentionQuery != nil else { return (hidden, 0, D) }
+            return (attnInputs, (w.global ? j : 0) * floatRow, 3 * D)
         }
         let inputs = [qIn, kIn, vIn]
         if let messageBase {
             for j in 0..<3 {
-                let (src, off) = source(j)
+                let src = source(j)
                 let g = w.messageGates[j]
-                kernels.encodeMessageGate(commandBuffer: cb, h: src, hOffset: off,
-                                          m: messages, mOffset: messageBase + j * floatRow,
+                kernels.encodeMessageGate(commandBuffer: cb, h: src.buffer, hOffset: src.offset,
+                                          hStride: src.stride,
+                                          m: messages, mOffset: messageBase + j * floatRow, mStride: 4 * D,
                                           down: view(g.down), forget: view(g.forget),
                                           message: view(g.message), states: msgStates,
-                                          out: gated, outOffset: j * floatRow,
-                                          d: D, rank: ink.loopGateRank, eps: 1e-6)
+                                          out: gated, outOffset: j * floatRow, outStride: 4 * D,
+                                          d: D, rank: ink.loopGateRank, rows: rows, eps: 1e-6)
                 kernels.encodeRMSNormToHalf(commandBuffer: cb, x: gated, xOffset: j * floatRow,
+                                            xStride: 4 * D,
                                             gamma: view(w.inputNorms[w.global ? j : 0]),
-                                            out: inputs[j], d: D, eps: eps)
+                                            out: inputs[j], d: D, rows: rows, eps: eps)
             }
         } else if w.global {
             for j in 0..<3 {
-                let (src, off) = source(j)
-                kernels.encodeRMSNormToHalf(commandBuffer: cb, x: src, xOffset: off,
-                                            gamma: view(w.inputNorms[j]), out: inputs[j], d: D, eps: eps)
+                let src = source(j)
+                kernels.encodeRMSNormToHalf(commandBuffer: cb, x: src.buffer, xOffset: src.offset,
+                                            xStride: src.stride, gamma: view(w.inputNorms[j]),
+                                            out: inputs[j], d: D, rows: rows, eps: eps)
             }
         } else {
-            let (src, off) = source(0)
-            kernels.encodeRMSNormToHalf(commandBuffer: cb, x: src, xOffset: off,
-                                        gamma: view(w.inputNorms[0]), out: qIn, d: D, eps: eps)
+            let src = source(0)
+            kernels.encodeRMSNormToHalf(commandBuffer: cb, x: src.buffer, xOffset: src.offset,
+                                        xStride: src.stride, gamma: view(w.inputNorms[0]),
+                                        out: qIn, d: D, rows: rows, eps: eps)
         }
         let kInput = (messageBase != nil || w.global) ? kIn : qIn
         let vInput = (messageBase != nil || w.global) ? vIn : qIn
 
         // Projections.
-        gemv(cb, w.q, x: qIn, y: qOut, rows: qDim, cols: D)
-        gemv(cb, w.k, x: kInput, y: kOut, rows: kvDim, cols: D)
-        gemv(cb, w.v, x: vInput, y: vOut, rows: kvDim, cols: D)
-        gemv(cb, w.r, x: qIn, y: rOut, rows: Hq * ink.dRel, cols: D)
-        gemv(cb, w.gate, x: qIn, y: gateOut, rows: qDim, cols: D)
-        gemv(cb, w.sink, x: qIn, y: sinkOut, rows: Hq, cols: D)
+        project(cb, w.q, x: qIn, y: qOut, rows: rows, outFeatures: qDim, inFeatures: D)
+        project(cb, w.k, x: kInput, y: kOut, rows: rows, outFeatures: kvDim, inFeatures: D)
+        project(cb, w.v, x: vInput, y: vOut, rows: rows, outFeatures: kvDim, inFeatures: D)
+        project(cb, w.r, x: qIn, y: rOut, rows: rows, outFeatures: Hq * ink.dRel, inFeatures: D)
+        project(cb, w.gate, x: qIn, y: gateOut, rows: rows, outFeatures: qDim, inFeatures: D)
+        project(cb, w.sink, x: qIn, y: sinkOut, rows: rows, outFeatures: Hq, inFeatures: D)
 
-        // Key/value short convolutions, then the cache write.
+        // Key/value short convolutions, then the cache writes.
         let states = convStates[v]
         if let kDyn = w.kDynProj, let vDyn = w.vDynProj {
-            gemv(cb, kDyn, x: kInput, y: dynOut, rows: Hkv * K, cols: D)
+            project(cb, kDyn, x: kInput, y: dynOut, rows: rows, outFeatures: Hkv * K, inFeatures: D)
             kernels.encodeShortConvDynamic(commandBuffer: cb, x: kOut, staticW: w.kConv.buffer,
                                            staticWOffset: Int(w.kConv.offset), dyn: dynOut,
                                            state: states[0], out: kConvOut,
-                                           channels: kvDim, kernel: K, heads: Hkv)
-            gemv(cb, vDyn, x: vInput, y: dynOut, rows: Hkv * K, cols: D)
+                                           channels: kvDim, kernel: K, heads: Hkv, rows: rows)
+            project(cb, vDyn, x: vInput, y: dynOut, rows: rows, outFeatures: Hkv * K, inFeatures: D)
             kernels.encodeShortConvDynamic(commandBuffer: cb, x: vOut, staticW: w.vConv.buffer,
                                            staticWOffset: Int(w.vConv.offset), dyn: dynOut,
                                            state: states[1], out: vConvOut,
-                                           channels: kvDim, kernel: K, heads: Hkv)
+                                           channels: kvDim, kernel: K, heads: Hkv, rows: rows)
         } else {
             kernels.encodeShortConvStatic(commandBuffer: cb, x: kOut, inputIsFloat: false,
                                           w: w.kConv.buffer, wOffset: Int(w.kConv.offset),
-                                          state: states[0], out: kConvOut, channels: kvDim, kernel: K)
+                                          state: states[0], out: kConvOut,
+                                          channels: kvDim, kernel: K, rows: rows)
             kernels.encodeShortConvStatic(commandBuffer: cb, x: vOut, inputIsFloat: false,
                                           w: w.vConv.buffer, wOffset: Int(w.vConv.offset),
-                                          state: states[1], out: vConvOut, channels: kvDim, kernel: K)
+                                          state: states[1], out: vConvOut,
+                                          channels: kvDim, kernel: K, rows: rows)
         }
         let capacity = capacities[v]
         kernels.encodeKVStore(commandBuffer: cb, k: kConvOut, v: vConvOut,
                               kCache: kCaches[v], vCache: vCaches[v],
-                              kvHeads: Hkv, dim: hd, capacity: capacity, slot: position % capacity,
+                              kvHeads: Hkv, dim: hd, capacity: capacity, p0: startPosition, rows: rows,
                               threshold: Float(ink.qkL2ClipThreshold), eps: eps)
 
         // Queries and relative features: clip, then the global-layer temperature.
-        let tau: Float = w.global
-            ? Float(1 + ink.logScalingAlpha
-                    * log(max(Double(position + 1) / Double(ink.logScalingNFloor), 1)))
-            : 1
+        let taus: [Float] = (0..<rows).map { r in
+            guard w.global else { return 1 }
+            let p = Double(startPosition + r + 1) / Double(ink.logScalingNFloor)
+            return Float(1 + ink.logScalingAlpha * log(max(p, 1)))
+        }
         kernels.encodeL2Clip(commandBuffer: cb, x: qOut, scale: view(w.qClipScale), out: qClip,
-                             heads: Hq, dim: hd, threshold: Float(ink.qkL2ClipThreshold), tau: tau)
+                             heads: Hq, dim: hd, threshold: Float(ink.qkL2ClipThreshold), taus: taus)
         kernels.encodeL2Clip(commandBuffer: cb, x: rOut, scale: view(w.relClipScale), out: relClip,
-                             heads: Hq, dim: ink.dRel, threshold: Float(ink.relL2ClipThreshold), tau: tau)
+                             heads: Hq, dim: ink.dRel, threshold: Float(ink.relL2ClipThreshold), taus: taus)
         kernels.encodeRelativeBias(commandBuffer: cb, rel: relClip, proj: w.relProj.buffer,
                                    projOffset: Int(w.relProj.offset), bias: bias,
-                                   heads: Hq, dRel: ink.dRel, buckets: w.buckets)
-        let numKeys = w.global ? position + 1 : min(position + 1, cfg.slidingWindow)
-        kernels.encodeAttentionDecode(commandBuffer: cb, q: qClip, kCache: kCaches[v], vCache: vCaches[v],
-                                      bias: bias, sinks: sinkOut, gate: gateOut, out: attnOut,
-                                      qHeads: Hq, kvHeads: Hkv, headDim: hd, capacity: capacity,
-                                      position: position, numKeys: numKeys, buckets: w.buckets,
-                                      scale: 1 / Float(hd).squareRoot())
-        gemv(cb, w.o, x: attnOut, y: oOut, rows: D, cols: qDim)
+                                   heads: rows * Hq, dRel: ink.dRel, buckets: w.buckets)
+        kernels.encodeAttention(commandBuffer: cb, q: qClip, kCache: kCaches[v], vCache: vCaches[v],
+                                bias: bias, sinks: sinkOut, gate: gateOut, out: attnOut,
+                                qHeads: Hq, kvHeads: Hkv, headDim: hd, capacity: capacity,
+                                p0: startPosition, rows: rows,
+                                window: w.global ? 0 : cfg.slidingWindow,
+                                buckets: w.buckets, scale: 1 / Float(hd).squareRoot())
+        project(cb, w.o, x: attnOut, y: oOut, rows: rows, outFeatures: D, inFeatures: qDim)
         kernels.encodeShortConvStatic(commandBuffer: cb, x: oOut, inputIsFloat: false,
                                       w: w.postAttentionConv.buffer,
                                       wOffset: Int(w.postAttentionConv.offset),
-                                      state: states[2], out: postAttn, channels: D, kernel: K)
+                                      state: states[2], out: postAttn, channels: D, kernel: K, rows: rows)
 
         // Residual: a block boundary records rms(h) as a block and restarts
         // the residual stream from the attention output.
@@ -481,66 +527,105 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
             blockCount += 1
             residualStream = postAttn
         } else {
-            kernels.encodeAdd(commandBuffer: cb, a: hidden, b: postAttn, out: residual, count: D)
+            kernels.encodeAdd(commandBuffer: cb, a: hidden, b: postAttn, out: residual, count: rows * D)
             residualStream = residual
         }
 
         // MLP input: depth attention, optional message gate, post-attention norm.
         kernels.encodeRMSNorm(commandBuffer: cb, x: residualStream, out: blocks,
-                              outOffset: blockCount * floatRow, d: D, eps: 1e-6)
+                              outOffset: blockCount * blockStride * 4, d: D, rows: rows, eps: 1e-6)
         kernels.encodeDepthAttention(commandBuffer: cb, sources: blocks, count: blockCount + 1,
+                                     sourceStride: blockStride,
                                      queries: w.mlpQuery.buffer, queriesOffset: Int(w.mlpQuery.offset),
-                                     queryCount: 1, out: mlpIn, d: D)
-        var mlpSource = (buffer: mlpIn, offset: 0)
+                                     queryCount: 1, out: mlpIn, d: D, rows: rows)
+        var mlpSource = (buffer: mlpIn, offset: 0, stride: D)
         if let messageBase {
             let g = w.messageGates[3]
-            kernels.encodeMessageGate(commandBuffer: cb, h: mlpIn, m: messages,
-                                      mOffset: messageBase + 3 * floatRow,
+            kernels.encodeMessageGate(commandBuffer: cb, h: mlpIn,
+                                      m: messages, mOffset: messageBase + 3 * floatRow, mStride: 4 * D,
                                       down: view(g.down), forget: view(g.forget),
                                       message: view(g.message), states: msgStates,
-                                      out: gated, outOffset: 3 * floatRow,
-                                      d: D, rank: ink.loopGateRank, eps: 1e-6)
-            mlpSource = (gated, 3 * floatRow)
+                                      out: gated, outOffset: 3 * floatRow, outStride: 4 * D,
+                                      d: D, rank: ink.loopGateRank, rows: rows, eps: 1e-6)
+            mlpSource = (gated, 3 * floatRow, 4 * D)
         }
         kernels.encodeRMSNormToHalf(commandBuffer: cb, x: mlpSource.buffer, xOffset: mlpSource.offset,
-                                    gamma: view(w.postAttentionNorm), out: normedMLP, d: D, eps: eps)
+                                    xStride: mlpSource.stride, gamma: view(w.postAttentionNorm),
+                                    out: normedMLP, d: D, rows: rows, eps: eps)
         kernels.encodeRouter(commandBuffer: cb, w: w.router.buffer, wOffset: Int(w.router.offset),
                              bias: w.routerBias.buffer, biasOffset: Int(w.routerBias.offset),
                              x: normedMLP, logits: routerLogits, indices: routerIndices,
                              weights: routerWeights, experts: cfg.numExperts, d: D,
-                             topK: cfg.topKExperts, routeScale: Float(ink.routeScale))
+                             topK: cfg.topKExperts, routeScale: Float(ink.routeScale), rows: rows)
         cb.commit()
         Self.wait(cb)
         if let error = cb.error { throw error }
         counters.cb1Nanos &+= clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - tCb1
 
-        // Routed experts.
-        let tIO = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
-        let indices = routerIndices.contents().bindMemory(to: UInt32.self, capacity: cfg.topKExperts)
-        let experts = (0..<cfg.topKExperts).map { min(Int(indices[$0]), cfg.numExperts - 1) }
-        lastRoutedExperts.append(experts)
-        let blobs = try await model.fetchRoutedExperts(layer: L, experts: experts)
-        counters.ioNanos &+= clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - tIO
+        try await runExperts(layer: L, weights: w, rows: rows)
 
-        let tCb2 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
         let cb2 = ctx.queue.makeCommandBuffer()!
-        let slots = blobs.map { (buffer: $0.buffer, offset: Int($0.offset)) }
-        kernels.encodeExpertGateUp(commandBuffer: cb2, format: w.expertFormat, slots: slots,
-                                   offsets: w.expertOffsets, x: normedMLP, acts: acts,
-                                   d: D, f: cfg.moeIntermediateSize,
-                                   gateSoftcap: Float(ink.mlpGateSoftcap),
-                                   upSoftcap: Float(ink.mlpUpSoftcap))
-        kernels.encodeExpertDown(commandBuffer: cb2, format: w.expertFormat, slots: slots,
-                                 offsets: w.expertOffsets, acts: acts, weights: routerWeights,
-                                 out: moeOut, d: D, f: cfg.moeIntermediateSize)
-        kernels.encodeToHalf(commandBuffer: cb2, x: moeOut, out: moeHalf, count: D)
+        kernels.encodeToHalf(commandBuffer: cb2, x: moeOut, out: moeHalf, count: rows * D)
         kernels.encodeShortConvStatic(commandBuffer: cb2, x: moeHalf, inputIsFloat: false,
                                       w: w.postMLPConv.buffer, wOffset: Int(w.postMLPConv.offset),
-                                      state: states[3], out: postMLP, channels: D, kernel: K)
-        kernels.encodeAdd(commandBuffer: cb2, a: residualStream, b: postMLP, out: hidden, count: D)
+                                      state: states[3], out: postMLP, channels: D, kernel: K, rows: rows)
+        kernels.encodeAdd(commandBuffer: cb2, a: residualStream, b: postMLP, out: hidden, count: rows * D)
         cb2.commit()
-        counters.cb2Nanos &+= clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - tCb2
         return blockCount
+    }
+
+    /// Routed experts for every row: each distinct expert is fetched once and
+    /// applied to all rows that chose it, at most `maxSlots` experts at a time
+    /// (the next fetch may reuse their cache slots, so each batch completes
+    /// first). Leaves `moeOut[t, :]` (FP32).
+    private func runExperts(layer L: Int, weights w: LayerWeights, rows: Int) async throws {
+        let K = cfg.topKExperts, D = d, F = cfg.moeIntermediateSize
+        let count = rows * K
+        let picked = routerIndices.contents().bindMemory(to: UInt32.self, capacity: count)
+        let choices = (0..<count).map { min(Int(picked[$0]), cfg.numExperts - 1) }
+        lastRoutedExperts.append(Array(choices[((rows - 1) * K)..<(rows * K)]))
+        var distinct: [Int] = []
+        for e in choices where !distinct.contains(e) { distinct.append(e) }
+
+        let table = assignments.contents().bindMemory(to: UInt32.self, capacity: count * 2)
+        var written = 0
+        var batchStart = 0
+        while batchStart < distinct.count {
+            let batch = Array(distinct[batchStart..<min(batchStart + InklingKernels.maxSlots, distinct.count)])
+            batchStart += batch.count
+            let tIO = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+            let blobs = try await model.fetchRoutedExperts(layer: L, experts: batch)
+            counters.ioNanos &+= clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - tIO
+
+            let first = written
+            for (g, expert) in choices.enumerated() {
+                guard let slot = batch.firstIndex(of: expert) else { continue }
+                table[2 * written] = UInt32(g)
+                table[2 * written + 1] = UInt32(slot)
+                written += 1
+            }
+            let tCb = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+            let cb = ctx.queue.makeCommandBuffer()!
+            let slots = blobs.map { (buffer: $0.buffer, offset: Int($0.offset)) }
+            kernels.encodeExpertGroupedGateUp(
+                commandBuffer: cb, format: w.expertFormat, slots: slots, offsets: w.expertOffsets,
+                x: normedMLP, acts: acts, assignments: assignments, assignmentsOffset: first * 8,
+                count: written - first, d: D, f: F, k: K,
+                gateSoftcap: Float(ink.mlpGateSoftcap), upSoftcap: Float(ink.mlpUpSoftcap))
+            kernels.encodeExpertGroupedDown(
+                commandBuffer: cb, format: w.expertFormat, slots: slots, offsets: w.expertOffsets,
+                acts: acts, weights: routerWeights, partial: partial,
+                assignments: assignments, assignmentsOffset: first * 8,
+                count: written - first, d: D, f: F, k: K)
+            if batchStart >= distinct.count {
+                kernels.encodeMoEReduce(commandBuffer: cb, partial: partial, out: moeOut,
+                                        d: D, k: K, rows: rows)
+            }
+            cb.commit()
+            Self.wait(cb)
+            if let error = cb.error { throw error }
+            counters.cb2Nanos &+= clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - tCb
+        }
     }
 
     // MARK: - Helpers
@@ -549,24 +634,34 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
         (t.buffer, Int(t.offset))
     }
 
-    private func gemv(_ cb: MTLCommandBuffer, _ t: TensorView, x: MTLBuffer, y: MTLBuffer,
-                      rows: Int, cols: Int) {
-        int4.encode(commandBuffer: cb,
-                    weights: t.buffer, weightsOffset: Int(t.offset),
-                    scales: t.buffer, scalesOffset: Int(t.scaleOffset),
-                    biases: t.buffer, biasesOffset: Int(t.biasOffset),
-                    x: x, y: y, m: UInt32(rows), n: UInt32(cols))
+    /// Affine INT4 projection of `rows` FP16 rows: GEMV for one row (the
+    /// decode path), the prefill QMM for a chunk.
+    private func project(_ cb: MTLCommandBuffer, _ t: TensorView, x: MTLBuffer, y: MTLBuffer,
+                         rows: Int, outFeatures: Int, inFeatures: Int) {
+        if rows == 1 {
+            int4.encode(commandBuffer: cb,
+                        weights: t.buffer, weightsOffset: Int(t.offset),
+                        scales: t.buffer, scalesOffset: Int(t.scaleOffset),
+                        biases: t.buffer, biasesOffset: Int(t.biasOffset),
+                        x: x, y: y, m: UInt32(outFeatures), n: UInt32(inFeatures))
+        } else {
+            qmm.encode(commandBuffer: cb,
+                       weights: t.buffer, weightsOffset: Int(t.offset),
+                       scales: t.buffer, scalesOffset: Int(t.scaleOffset),
+                       biases: t.buffer, biasesOffset: Int(t.biasOffset),
+                       x: x, y: y, t: rows, n: outFeatures, k: inFeatures)
+        }
     }
 
-    /// Synchronous wait, callable from the async token step.
+    /// Synchronous wait, callable from the async step.
     private static func wait(_ cb: MTLCommandBuffer) {
         cb.waitUntilCompleted()
     }
 
-    private func copy(_ source: MTLBuffer, to destination: MTLBuffer) {
+    private func copy(_ source: MTLBuffer, to destination: MTLBuffer, bytes: Int) {
         let cb = ctx.queue.makeCommandBuffer()!
         let blit = cb.makeBlitCommandEncoder()!
-        blit.copy(from: source, sourceOffset: 0, to: destination, destinationOffset: 0, size: floatRow)
+        blit.copy(from: source, sourceOffset: 0, to: destination, destinationOffset: 0, size: bytes)
         blit.endEncoding()
         cb.commit()
     }

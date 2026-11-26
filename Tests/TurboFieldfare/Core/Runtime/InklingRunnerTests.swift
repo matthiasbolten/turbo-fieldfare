@@ -49,30 +49,53 @@ import Testing
               + "router margin \(reference.smallestRouterMargin)")
     }
 
-    @Test func prefillThenDecodeEqualsTokenwiseDecode() async throws {
-        let toy = try InklingToy.build(seed: 0x5EED)
+    /// Chunked prefill (QMM projections, grouped experts, multi-row
+    /// attention and convs) then decode, against the token-by-token CPU
+    /// pass. Chunk sizes 3 and 7 split the 7-token prompt into three chunks
+    /// or run it as one chunk wider than the sliding window.
+    @Test(arguments: [3, 7])
+    func chunkedPrefillThenDecodeMatchesCPUReference(chunk: Int) async throws {
+        let toy = try InklingToy.build(seed: 0x1A4C_7011)
         defer { try? FileManager.default.removeItem(at: toy.root) }
         let ctx = try MetalContext()
         let model = try Model.load(directoryURL: toy.model, device: ctx.device, expecting: InklingToy.arch)
-        let runner = try InklingForwardRunner(model: model, context: ctx, maxContext: 16)
-        let a = try #require(ctx.device.makeBuffer(length: InklingToy.vocab * 2, options: .storageModeShared))
-        let b = try #require(ctx.device.makeBuffer(length: InklingToy.vocab * 2, options: .storageModeShared))
-        let prompt: [Int32] = [5, 6, 7, 8, 9]
+        let runner = try InklingForwardRunner(model: model, context: ctx, maxContext: 32, chunkTokens: chunk)
+        let logits = try #require(ctx.device.makeBuffer(length: InklingToy.vocab * 2, options: .storageModeShared))
+        let prompt: [Int32] = [3, 17, 99, 42, 7, 200, 128]
+        let reference = InklingReference(weights: toy.weights)
+        var expected: [Float] = []
+        for (position, token) in prompt.enumerated() {
+            expected = reference.step(token: Int(token), position: position)
+        }
 
+        var progress: [Int] = []
         let result = try await runner.prefillChunked(tokens: prompt[...], startPosition: 0,
                                                      outputMode: .logits, config: .defaultChunked,
-                                                     into: a) { _ in }
-        #expect(result == PrefillResult(newPosition: 5, seed: .logitsWritten))
-        try runner.prepareForContinuation(expectedPosition: 5)
+                                                     into: logits) { progress.append($0) }
+        #expect(result == PrefillResult(newPosition: prompt.count, seed: .logitsWritten))
+        #expect(progress == stride(from: chunk, to: prompt.count, by: chunk).map { $0 } + [prompt.count])
+        #expect(runner.lastRoutedExperts == reference.lastRoutedExperts)
+        expectClose(readHalf(logits, count: InklingToy.vocab), expected, "prefill")
+
+        try runner.prepareForContinuation(expectedPosition: prompt.count)
         #expect(throws: PrefillError.self) { try runner.prepareForContinuation(expectedPosition: 4) }
-        try await runner.produce(token: 11, position: 5, into: a)
+        try await runner.produce(token: 11, position: prompt.count, into: logits)
+        let next = reference.step(token: 11, position: prompt.count)
+        #expect(runner.lastRoutedExperts == reference.lastRoutedExperts)
+        expectClose(readHalf(logits, count: InklingToy.vocab), next, "decode after prefill")
 
         runner.reset()
         #expect(runner.continuationPosition == 0)
-        for (position, token) in (prompt + [11]).enumerated() {
-            try await runner.produce(token: token, position: position, into: b)
-        }
-        #expect(readHalf(a, count: InklingToy.vocab) == readHalf(b, count: InklingToy.vocab))
+    }
+
+    private func expectClose(_ got: [Float], _ want: [Float], _ label: String,
+                             sourceLocation: SourceLocation = #_sourceLocation) {
+        let finite = 0..<InklingToy.unpaddedVocab
+        let scale = finite.map { abs(want[$0]) }.max()!
+        let worst = finite.map { abs(got[$0] - want[$0]) }.max()!
+        #expect(worst <= 0.01 * scale + 0.01, "\(label): max |gpu - cpu| \(worst) at scale \(scale)",
+                sourceLocation: sourceLocation)
+        #expect(argmax(got, finite) == argmax(want, finite), "\(label)", sourceLocation: sourceLocation)
     }
 
     @Test func positionMustFollowTheCursor() async throws {

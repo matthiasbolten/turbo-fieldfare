@@ -260,10 +260,27 @@ Umgesetzt auf `inkling2-support`:
 - Befund: Bei knappen Router-Entscheidungen (Abstand ≈ 10⁻⁴) können GPU und
   CPU verschiedene Experten wählen. Der Test prüft deshalb den Mindestabstand
   der Testdaten.
-- **Noch offen:** echtes chunked Prefill (der Prompt läuft vorerst Token für
-  Token durch alle 48 Durchläufe), Überlappen von Experten-I/O und GPU,
-  Prefetch für den nächsten Durchlauf. Golden-Werte aus mlx-lm statt der
-  eigenen CPU-Referenz folgen in Phase 6.
+- **Chunked Prefill (erledigt):** Ein Schritt verarbeitet bis zu
+  `chunkTokens` Tokens (Standard 64); Decode ist der Fall mit einer Zeile.
+  - Alle Inkling-Kernels arbeiten auf Zeilen: Convs laufen sequenziell über
+    den Chunk mit Zustand, die Attention mit einer Threadgroup pro Kopf und
+    Zeile, Router, Depth-Attention und Message-Gates pro Zeile.
+  - Die Projektionen nutzen für Chunks das vorhandene `PrefillInt4QMM`.
+  - Die Ringpuffer der Sliding-Layer haben `window + chunkTokens − 1`
+    Zeilen, damit beim Schreiben eines Chunks kein Key verloren geht, den
+    eine frühere Zeile noch braucht.
+  - Experten werden gruppiert: Jeder Experte, der im Chunk vorkommt, wird
+    einmal geladen und für alle Zeilen ausgewertet, die ihn gewählt haben.
+    Das geschieht in Paketen von höchstens 8 Experten; nach jedem Paket
+    wartet der Runner, weil das nächste Laden Cache-Slots wiederverwenden
+    kann.
+  - Getestet: Jede Zeilen-Variante entspricht ihrer Einzelzeilen-Form
+    (`InklingChunkKernelTests`). Chunked Prefill mit 3 und mit 7 Tokens pro
+    Chunk sowie der Decode danach stimmen mit der tokenweisen CPU-Referenz
+    überein, mit identischen Experten.
+- **Noch offen:** Überlappen von Experten-I/O und GPU, Prefetch für den
+  nächsten Durchlauf, Laden der Experten-Pakete parallel zur Rechnung. Die
+  Golden-Werte aus mlx-lm statt der eigenen CPU-Referenz folgen in Phase 6.
 
 Ursprünglicher Plan:
 
