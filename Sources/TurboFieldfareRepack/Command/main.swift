@@ -189,10 +189,7 @@ private func run(_ values: [String]) async -> Int32 {
     do {
         let result = try await RemoteStreamingRepacker(options: options).run()
         if result.dryRun {
-            let disk = try DiskSpaceChecker.assess(
-                path: output,
-                bytes: result.plannedOutputBytes,
-                reserveBytes: source.reserveBytes)
+            let disk = result.diskRequirement
             print("Dry run for \(source.displayName)")
             print("Source revision: \(result.resolvedCommit)")
             print("Payload download bytes: \(result.remoteBytesToDownload)"
@@ -201,8 +198,8 @@ private func run(_ values: [String]) async -> Int32 {
             print("Planned layout.json bytes: \(try result.plannedLayoutBytes())")
             for line in result.plannedExpertFormats { print("Experts \(line)") }
             print("Disk: \(disk.availableBytes) bytes available, "
-                  + "\(disk.requiredBytes) required including reserve"
-                  + (disk.availableBytes >= disk.requiredBytes ? "" : " (insufficient)"))
+                  + "\(disk.requiredBytes) required including staging and reserve"
+                  + (disk.canInstall ? "" : " (insufficient)"))
             return 0
         }
         print("Installed \(source.displayName)")

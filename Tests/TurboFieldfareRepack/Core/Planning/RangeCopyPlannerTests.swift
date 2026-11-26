@@ -69,6 +69,52 @@ struct RangeCopyPlannerTests {
         }
     }
 
+    @Test func coalescingNeverBridgesAnExcludedTensor() throws {
+        let out = "/out/file.bin"
+        let copies = [
+            RangeCopy(shardID: "s", sourceOffset: 0, size: 10, destinationPath: out, destinationOffset: 0),
+            RangeCopy(shardID: "s", sourceOffset: 30, size: 10, destinationPath: out, destinationOffset: 10),
+            RangeCopy(shardID: "s", sourceOffset: 50, size: 10, destinationPath: out, destinationOffset: 20),
+        ]
+        // Without exclusions all three share one request.
+        let merged = try RangeCopyPlanner.coalesce(copies: copies, rangeChunkBytes: 4096, excluded: [])
+        #expect(merged.map(\.size) == [60])
+
+        // A dropped tensor at [12, 28) splits the first gap; the second gap
+        // is still bridged. An exclusion on another shard changes nothing.
+        let split = try RangeCopyPlanner.coalesce(
+            copies: copies, rangeChunkBytes: 4096,
+            excluded: [SourceByteRange(shard: "s", start: 12, end: 28),
+                       SourceByteRange(shard: "other", start: 40, end: 50)])
+        #expect(split.map(\.sourceOffset) == [0, 30])
+        #expect(split.map(\.size) == [10, 30])
+    }
+
+    @Test func inklingDownloadsSkipVisionBytes() throws {
+        let snapshotDirectory = temporaryRoot("inkling-vision")
+        let output = temporaryRoot("inkling-vision-out")
+        defer {
+            try? FileManager.default.removeItem(atPath: snapshotDirectory)
+            try? FileManager.default.removeItem(atPath: output)
+        }
+        let snapshot = try SyntheticSnapshot.buildInkling(at: snapshotDirectory)
+        let plan = try RepackPlanner.plan(
+            meta: try IndexLoader.load(snapshotDir: snapshotDirectory),
+            arch: try ArchInfo.load(
+                configPath: (snapshotDirectory as NSString).appendingPathComponent("config.json")),
+            shardHeaders: [try parseHeader(path: snapshot.shardPath)],
+            outputDir: output)
+        #expect(!plan.excludedSourceRanges.isEmpty)
+
+        let ranges = try RangeCopyPlanner.plan(repackPlan: plan, rangeChunkBytes: 1 << 30)
+        for request in ranges.coalescedCopies {
+            for vision in plan.excludedSourceRanges where vision.shard == request.shardID {
+                #expect(vision.end <= request.sourceOffset
+                        || vision.start >= request.sourceOffset + request.size)
+            }
+        }
+    }
+
     @Test func normalizedRelativePathRejectsEscape() throws {
         let root = temporaryRoot("escape")
         defer { try? FileManager.default.removeItem(atPath: root) }

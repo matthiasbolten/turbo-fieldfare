@@ -4,6 +4,31 @@ import Testing
 @testable import TurboFieldfareRepackCore
 
 extension RemotePayloadCopyTests {
+  @Test func inklingDryRunReportsTheInstallsDiskRequirement() async throws {
+    let snapshotDir = tmpDirForRemote("inkling-dry-snap")
+    let output = tmpPathForRemote("inkling-dry")
+    defer { cleanUpRemote([snapshotDir, output]) }
+    let snapshot = try SyntheticSnapshot.buildInkling(at: snapshotDir, seed: 0x5EED_1A4D)
+
+    resetFakeHF()
+    FakeHFURLProtocol.files = try remoteFiles(
+      snapshotDir: snapshotDir,
+      snap: snapshot,
+      includeRequiredTokenizer: true,
+      includeOptionalTokenizer: true)
+
+    let chunk = 8192
+    let result = try await RemoteStreamingRepacker(
+      options: remoteOptions(outputDir: output, session: fakeHFSession(),
+                             rangeChunkBytes: chunk, dryRun: true)
+    ).run()
+    #expect(result.dryRun)
+    #expect(result.downloadedThisRunBytes == 0)
+    // Output plus one staging chunk (the test reserve is 0).
+    #expect(result.diskRequirement.requiredBytes == result.plannedOutputBytes + UInt64(chunk))
+    #expect(!FileManager.default.fileExists(atPath: output))
+  }
+
   @Test func inklingRemoteInstallWritesPerLayerExpertLayout() async throws {
     let snapshotDir = tmpDirForRemote("inkling-snap")
     let output = tmpPathForRemote("inkling-remote")

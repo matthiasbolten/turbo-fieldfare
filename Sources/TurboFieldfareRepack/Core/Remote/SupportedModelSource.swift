@@ -44,7 +44,7 @@ public struct SupportedModelSource: Sendable, Equatable {
         sourceIndexSHA256:
             "bf198c9f5ea6462addca1966e5dd669c407537a876e82cf06db9084c5c850b13",
         modelID: "mlx-community/gemma-4-26b-a4b-it-4bit",
-        approximateDownloadBytes: 14_620_479_420,
+        approximateDownloadBytes: 14_200_055_868,
         installedBytes: 14_291_921_884,
         reserveBytes: 1_073_741_824)
 
@@ -61,7 +61,7 @@ public struct SupportedModelSource: Sendable, Equatable {
         sourceIndexSHA256:
             "0b28df60e33753a14e816d3b31577ae2c93884c58430a4a6de6ae9ea483842ea",
         modelID: "qwen3.6-35b-a3b-4bit",
-        approximateDownloadBytes: 19_529_025_048,
+        approximateDownloadBytes: 19_508_787_456,
         installedBytes: 19_546_491_213,
         reserveBytes: 1_073_741_824)
 
@@ -81,7 +81,7 @@ public struct SupportedModelSource: Sendable, Equatable {
         sourceIndexSHA256:
             "6e2d0fbb83f4ec2488f22f521e57855375ea93b473a704da10871398f952d9f5",
         modelID: "inkling-2-mini-4bit",
-        approximateDownloadBytes: 17_030_144_820,
+        approximateDownloadBytes: 16_671_610_880,
         installedBytes: 16_735_288_369,
         reserveBytes: 1_073_741_824)
 

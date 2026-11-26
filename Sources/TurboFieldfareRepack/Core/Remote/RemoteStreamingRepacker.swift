@@ -63,6 +63,9 @@ public struct RemoteStreamingRepackResult: Sendable {
     public let reusedBytes: UInt64
     public let downloadedThisRunBytes: UInt64
     public let dryRun: Bool
+    /// The free-space check the install made (or, for a dry run, would make):
+    /// remaining output, one staging chunk and the reserve.
+    public let diskRequirement: DiskSpaceRequirement
 
     /// Bytes of `model_weights.bin` plus every `packed_experts/layer_*.bin`.
     public var plannedOutputBytes: UInt64 {
@@ -301,7 +304,8 @@ public final class RemoteStreamingRepacker {
                                                    $0 + $1.sourceBytes
                                                },
                                                downloadedThisRunBytes: 0,
-                                               dryRun: true)
+                                               dryRun: true,
+                                               diskRequirement: diskRequirement)
         }
 
         if saved == nil {
@@ -408,7 +412,8 @@ public final class RemoteStreamingRepacker {
                                            reusedBytes: reusedBytes,
                                            downloadedThisRunBytes:
                                                audit.remoteBytesDownloaded - payloadDownloadStart,
-                                           dryRun: false)
+                                           dryRun: false,
+                                           diskRequirement: diskRequirement)
     }
 
     private func validateOptions() throws {

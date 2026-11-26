@@ -113,6 +113,8 @@ struct RepackPlan: Sendable {
     let layers: [LayerFilePlan]
     let matchedModelID: String?
     let excludedMultimodalTensorNames: [String]
+    /// Source byte ranges of the excluded tensors; downloads never span them.
+    var excludedSourceRanges: [SourceByteRange] = []
 
     /// Largest per-layer expert stride. The manifest and the top-level
     /// `layout.json -> expertStride` record it; layers with a different
@@ -130,6 +132,13 @@ struct RepackPlan: Sendable {
             $0.expertStride == first.expertStride && $0.quant.mode == "affine"
         }
     }
+}
+
+/// `[start, end)` bytes of one shard.
+struct SourceByteRange: Sendable, Equatable {
+    let shard: String
+    let start: UInt64
+    let end: UInt64
 }
 
 // MARK: - Planner
@@ -232,10 +241,13 @@ enum RepackPlanner {
         var registry: [String: SourceTensor] = [:]
         registry.reserveCapacity(meta.weightMap.count)
         var excludedMultimodalNames: [String] = []
+        var excludedRanges: [SourceByteRange] = []
         for h in shardHeaders {
             for t in h.tensors {
                 if isMultimodalTensorName(t.name) {
                     excludedMultimodalNames.append(t.name)
+                    excludedRanges.append(SourceByteRange(shard: t.shardPath, start: t.absoluteOffset,
+                                                          end: t.absoluteOffset + t.sizeBytes))
                     continue
                 }
                 let canonical = canonicalName(t.name, family: arch.family)
@@ -325,7 +337,8 @@ enum RepackPlanner {
                           resident: resident,
                           layers: layerPlans,
                           matchedModelID: matched,
-                          excludedMultimodalTensorNames: excludedMultimodalNames)
+                          excludedMultimodalTensorNames: excludedMultimodalNames,
+                          excludedSourceRanges: excludedRanges)
     }
 
     private static func isMultimodalTensorName(_ name: String) -> Bool {

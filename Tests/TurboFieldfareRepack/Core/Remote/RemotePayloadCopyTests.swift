@@ -230,7 +230,8 @@ func remoteOptions(outputDir: String,
                            repoID: String = "owner/model",
                            revision: String = "main",
                            rangeChunkBytes: Int = 4096,
-                           copyAuditPath: String? = nil) -> RemoteStreamingRepackOptions {
+                           copyAuditPath: String? = nil,
+                           dryRun: Bool = false) -> RemoteStreamingRepackOptions {
     RemoteStreamingRepackOptions(
         repoID: repoID,
         revision: revision,
@@ -241,6 +242,7 @@ func remoteOptions(outputDir: String,
         minFreeReserveBytes: 0,
         overwrite: overwrite,
         resume: resume,
+        dryRunSpaceCheck: dryRun,
         downloadSession: session,
         baseURL: URL(string: "https://hf.test")!,
         rangeRetryAttempts: rangeRetryAttempts,

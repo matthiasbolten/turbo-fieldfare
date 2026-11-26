@@ -82,7 +82,7 @@ import TurboFieldfareRepackCore
     #expect(descriptor.repoID == "mlx-community/gemma-4-26b-a4b-it-4bit")
     #expect(descriptor.revision == "0d77464eeb233a2da68ebf9d7dc4edaac7db956d")
     #expect(descriptor.sourceIndexSHA256 == "bf198c9f5ea6462addca1966e5dd669c407537a876e82cf06db9084c5c850b13")
-    #expect(descriptor.approximateDownloadBytes == 14_620_479_420)
+    #expect(descriptor.approximateDownloadBytes == 14_200_055_868)
     #expect(descriptor.installedBytes == 14_291_921_884)
     #expect(descriptor.requiredFreeBytes == 15_432_772_572)
   }

@@ -48,7 +48,7 @@ public struct AppModelInstallDescriptor: Equatable, Sendable, Identifiable {
         repoID: "mlx-community/gemma-4-26b-a4b-it-4bit",
         revision: "0d77464eeb233a2da68ebf9d7dc4edaac7db956d",
         sourceIndexSHA256: "bf198c9f5ea6462addca1966e5dd669c407537a876e82cf06db9084c5c850b13",
-        approximateDownloadBytes: 14_620_479_420,
+        approximateDownloadBytes: 14_200_055_868,
         installedBytes: 14_291_921_884,
         rangeStagingBytes: UInt64(RemoteChunkPolicy.defaultBytes),
         reserveBytes: 1_073_741_824)
@@ -59,7 +59,7 @@ public struct AppModelInstallDescriptor: Equatable, Sendable, Identifiable {
         repoID: "mlx-community/Qwen3.6-35B-A3B-4bit",
         revision: "38740b847e4cb78f352aba30aa41c76e08e6eb46",
         sourceIndexSHA256: "0b28df60e33753a14e816d3b31577ae2c93884c58430a4a6de6ae9ea483842ea",
-        approximateDownloadBytes: 19_529_025_048,
+        approximateDownloadBytes: 19_508_787_456,
         installedBytes: 19_546_491_213,
         rangeStagingBytes: UInt64(RemoteChunkPolicy.defaultBytes),
         reserveBytes: 1_073_741_824)
@@ -72,7 +72,7 @@ public struct AppModelInstallDescriptor: Equatable, Sendable, Identifiable {
         repoID: "mlx-community/Inkling-2-Mini-4bit",
         revision: "9c0e2960609ba7cb40daf92c6f7bf8ed56e1dd62",
         sourceIndexSHA256: "6e2d0fbb83f4ec2488f22f521e57855375ea93b473a704da10871398f952d9f5",
-        approximateDownloadBytes: 17_030_144_820,
+        approximateDownloadBytes: 16_671_610_880,
         installedBytes: 16_735_288_369,
         rangeStagingBytes: UInt64(RemoteChunkPolicy.defaultBytes),
         reserveBytes: 1_073_741_824)

@@ -165,14 +165,15 @@ extension SyntheticSnapshot {
                 into: &tensors, rng: &rng)
             bf16("\(p).post_mlp_convolution.conv1d.weight", [arch.hidden, arch.sconvKernel, 1])
         }
+        // Vision tower: present in the checkpoint between text tensors, never
+        // installed (and never downloaded).
+        bf16("model.vision_tower.embeddings.patch_embedding.weight", [arch.hidden, arch.hidden])
+        bf16("model.vision_tower.layers.0.ln_1.weight", [arch.hidden])
         f32("\(root).final_input.query", [arch.hidden])
         f32("\(root).message_input.query", [arch.coreEnd - arch.coreStart, 4, arch.hidden])
         bf16("\(root).norm.weight", [arch.hidden])
         quantized("lm_head", rows: arch.vocab, columns: arch.hidden)
 
-        // Vision tower: present in the checkpoint, never installed.
-        bf16("model.vision_tower.embeddings.patch_embedding.weight", [arch.hidden, arch.hidden])
-        bf16("model.vision_tower.layers.0.ln_1.weight", [arch.hidden])
 
         let shardName = "model-00001-of-00001.safetensors"
         let shardPath = (dir as NSString).appendingPathComponent(shardName)

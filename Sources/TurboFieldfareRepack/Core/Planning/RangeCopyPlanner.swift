@@ -89,7 +89,8 @@ public enum RangeCopyPlanner {
         }
 
         try validateDestinationIntervals(copies, outputRoot: outputRoot(for: repackPlan))
-        let coalesced = try coalesce(copies: copies, rangeChunkBytes: rangeChunkBytes)
+        let coalesced = try coalesce(copies: copies, rangeChunkBytes: rangeChunkBytes,
+                                     excluded: repackPlan.excludedSourceRanges)
         let indexData = try ResidentWriter.encodeIndex(plan: repackPlan.resident)
         let indexSha = hashData(indexData)
         let expectedOutputs = expectedOutputList(for: repackPlan)
@@ -112,8 +113,29 @@ public enum RangeCopyPlanner {
                              expectedOutputs: expectedOutputs)
     }
 
+    /// Merges copies of one shard into requests of at most `rangeChunkBytes`,
+    /// downloading the gaps between them, except gaps that touch an
+    /// `excluded` source range (tensors the install drops).
+    static func coalesce(copies: [RangeCopy],
+                         rangeChunkBytes: Int,
+                         excluded: [SourceByteRange]) throws -> [CoalescedRangeCopy] {
+        let excludedByShard = Dictionary(grouping: excluded, by: \.shard)
+        func gapTouchesExcluded(shard: String, from: UInt64, to: UInt64) -> Bool {
+            guard to > from, let ranges = excludedByShard[shard] else { return false }
+            return ranges.contains { $0.start < to && $0.end > from }
+        }
+        return try coalesce(copies: copies, rangeChunkBytes: rangeChunkBytes,
+                            mayBridge: { !gapTouchesExcluded(shard: $0, from: $1, to: $2) })
+    }
+
     public static func coalesce(copies: [RangeCopy],
                                 rangeChunkBytes: Int) throws -> [CoalescedRangeCopy] {
+        try coalesce(copies: copies, rangeChunkBytes: rangeChunkBytes, mayBridge: { _, _, _ in true })
+    }
+
+    private static func coalesce(copies: [RangeCopy],
+                                 rangeChunkBytes: Int,
+                                 mayBridge: (String, UInt64, UInt64) -> Bool) throws -> [CoalescedRangeCopy] {
         guard rangeChunkBytes > 0 else {
             throw RepackError.configurationInvalid(detail: "rangeChunkBytes must be positive")
         }
@@ -150,6 +172,7 @@ public enum RangeCopyPlanner {
             let canMerge = currentShard == copy.shardID
                 && proposedEnd >= proposedStart
                 && proposedEnd - proposedStart <= UInt64(rangeChunkBytes)
+                && mayBridge(copy.shardID, currentEnd, copy.sourceOffset)
             if canMerge {
                 currentEnd = proposedEnd
                 currentDestinations.append(copy)
