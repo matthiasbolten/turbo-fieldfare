@@ -492,9 +492,23 @@ Stand (29./30.11.2026, Commit `a1225b0`, MacBook Pro M3 Max, 48 GB, macOS
     reguläres Ende). Langes Denken auch bei Effort 0,0 ist damit
     Modellverhalten und kein Laufzeitfehler; das Template senkt das Denken
     nur, es schaltet es nicht ab.
+- Benchmark mit größerem Budget (30.11.2026, `a36a79b`, gleiches
+  Release-Binary; Abweichungen: Modellverzeichnis, `--max-new 4096`,
+  `--max-context 8192`, sonst wie das Protokoll mit Effort-Default `high`):
+  alle drei Fälle enden mit `endOfTurn`, die Antworten sind vollständig und
+  ohne Wiederholungen. Damit ist das Ergebnis bis auf das Budget gültig.
+
+  | Fall | Prompt | neu | davon Denken (ca.) | Prefill | tok/s |
+  | --- | ---: | ---: | ---: | ---: | ---: |
+  | short-explanation | 64 | 1.135 | 623 | 7,78 s | 11,452 |
+  | medium-review | 466 | 2.712 | 2.058 | 12,97 s | 10,503 |
+  | long-synthesis | 3.252 | 1.769 | 1.120 | 55,29 s | 9,576 |
+
+  Mit 1.024 Token kann Inkling die Fälle medium-review und long-synthesis
+  also nicht beenden; für Vergleiche mit Gemma und Qwen ist das größere Budget
+  als Abweichung anzugeben.
 - Offen: KL-Abweichung und Top-1-Übereinstimmung unter Teacher Forcing
-  (bräuchte eine Logit-Ausgabe im Runner), ein Benchmark-Budget, das Inklings
-  Denkanteil berücksichtigt, sowie Tuning von Slots und Prefetch.
+  (bräuchte eine Logit-Ausgabe im Runner) sowie Tuning von Slots und Prefetch.
 
 ## 4. Reihenfolge und Commits
 
