@@ -507,8 +507,37 @@ Stand (29./30.11.2026, Commit `a1225b0`, MacBook Pro M3 Max, 48 GB, macOS
   Mit 1.024 Token kann Inkling die Fälle medium-review und long-synthesis
   also nicht beenden; für Vergleiche mit Gemma und Qwen ist das größere Budget
   als Abweichung anzugeben.
+- Tuning von Slots und RDADVISE (30.11.2026, `9d1ae4a`, gleiches
+  Release-Binary): short-explanation, Seed 20260721, `--max-new 4096
+  --max-context 8192`, Phasenausgabe (`TURBO_FIELDFARE_PHASES=1`) an. Jede
+  Konfiguration lief zweimal, die zweite Runde in umgekehrter Reihenfolge;
+  alle Läufe enden mit `endOfTurn` (1.135 Token) und liefern byte-identisch
+  dieselbe Antwort.
+
+  | Slots | tok/s (R1 / R2) | I/O-Wartezeit pro Token | Speicherspitze |
+  | ---: | --- | ---: | ---: |
+  | 8 | 10,47 / 10,56 | 36 ms | 1,91 GB |
+  | 16 (Standard) | 11,21 / 11,31 | 30 ms | 2,90 GB |
+  | 24 | 12,10 / 12,30 | 25 ms | 3,88 GB |
+  | 32 | 12,85 / 12,88 | 20 ms | 4,87 GB |
+
+  - Mehr Slots senken nur die I/O-Wartezeit; cb1 (~37 ms pro Token,
+    Attention-Teil samt GPU-Wartezeit) und cb2 (~18 ms, Experten-Kernels)
+    bleiben gleich. 32 Slots sind ~14 % schneller als 16 und kosten ~2 GB.
+  - RDADVISE bei 32 Slots: `off`, `default`, `bounded` und `adaptive` liegen
+    alle bei 12,68–13,00 tok/s mit gleicher I/O-Zeit. Ursache: Das 16-GB-Modell
+    liegt auf diesem 48-GB-Mac vollständig im Page-Cache (0 Plattenzugriffe),
+    es gibt nichts vorauszulesen.
+  - Entscheidung: Der Standardwert bleibt 16. 32 Slots belegen bei Inkling
+    6,3 GB Puffer und passen nicht zum 8-GB-Ziel. Auf Macs mit viel RAM sind
+    32 Slots eine sinnvolle Einstellung.
+  - Nicht gemessen: kalter Cache auf kleinen Macs (ein Cache-Purge ist für
+    Tests nicht erlaubt); dort können Slots und RDADVISE anders wirken.
+  - Weiteres Tempo läge im Code: Pro Token laufen 48 Visits strikt seriell
+    (GPU-Teil, Warten, Experten laden, Warten). Eine Überlappung von
+    Experten-I/O und GPU-Arbeit wäre der nächste Hebel.
 - Offen: KL-Abweichung und Top-1-Übereinstimmung unter Teacher Forcing
-  (bräuchte eine Logit-Ausgabe im Runner) sowie Tuning von Slots und Prefetch.
+  (bräuchte eine Logit-Ausgabe im Runner).
 
 ## 4. Reihenfolge und Commits
 

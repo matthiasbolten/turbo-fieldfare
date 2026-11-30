@@ -56,6 +56,24 @@ Use the [community benchmark protocol](COMMUNITY_BENCHMARKS.md) for a standard
 production result. A run with changed runtime controls is experimental and must
 name the changed setting.
 
+### Inkling 2 Mini measurement
+
+An Inkling 2 expert is 8.2 MB and a token makes 384 expert lookups (48 layer
+visits, 8 experts each), so each slot step of 8 costs about 1 GB of buffers
+(16 slots: 3.2 GB, 32 slots: 6.3 GB). One measurement on an M3 Max with 48 GB
+(the whole model in the page cache, a seeded 1,135-token answer, two rounds):
+
+| Slots | Decode rate | Peak memory |
+| ---: | ---: | ---: |
+| 8 | 10.5 tok/s | 1.9 GB |
+| 16 | 11.3 tok/s | 2.9 GB |
+| 24 | 12.2 tok/s | 3.9 GB |
+| 32 | 12.9 tok/s | 4.9 GB |
+
+More slots shortened only the expert I/O wait. RDADVISE had no measurable
+effect because no expert was read from disk. A Mac that cannot cache the model
+may behave differently. The default stays at 16 slots.
+
 ## Read the results
 
 - **Decode rate** measures generated tokens per second after prompt prefill.
