@@ -467,6 +467,35 @@ Umgesetzt:
 - Benchmarks nach `docs/COMMUNITY_BENCHMARKS.md`; Tuning von Slot-Anzahl und
   Prefetch.
 
+Stand (29./30.11.2026, Commit `a1225b0`, MacBook Pro M3 Max, 48 GB, macOS
+26.7.3, Swift 6.4.2):
+
+- Installation: `scratch/inkling2.gturbo` aus
+  `mlx-community/Inkling-2-Mini-4bit` @ `9c0e2960`, verifiziert.
+- Benchmark nach Protokoll (Abweichung: Modellverzeichnis): alle drei Fälle
+  enden bei `maxTokens`, damit nach Protokoll ungültig. Decode 9,7–11,4 tok/s,
+  Prefill ~56 tok/s bei 3.252 Prompt-Token. medium-review und long-synthesis
+  liefern keine Antwort, weil das Denken das Budget von 1.024 Token verbraucht.
+- Variante mit `--reasoning-effort none` (zweite Abweichung): nur
+  short-explanation endet regulär (866 Token, 11,6 tok/s); medium-review denkt
+  weiter alle 1.024 Token, long-synthesis bricht an der Kontextgrenze ab.
+- Referenzvergleich mit mlx-lm PR #2086 (Commit `e2b5bbd3`, mlx 0.32.5) auf den
+  Original-Gewichten derselben Revision, short-explanation, Effort `none`,
+  greedy:
+  - Gleiche Prompt-Länge (62 Token).
+  - Die ersten 71 erzeugten Token sind identisch. Bei Token 72 liegen in
+    mlx-lm drei Kandidaten innerhalb von 0,17 Nat (`pans` −1,04,
+    `meadow` −1,16, `marsh` −1,21); TurboFieldfare wählt `marsh`.
+    Das passt zu Rundungsunterschieden der Kernels. Eigene Logits an dieser
+    Stelle sind nicht gemessen, weil die CLI sie nicht ausgibt.
+  - mlx-lm denkt ebenfalls ausgiebig (474 Token Denken, 491 Token Antwort,
+    reguläres Ende). Langes Denken auch bei Effort 0,0 ist damit
+    Modellverhalten und kein Laufzeitfehler; das Template senkt das Denken
+    nur, es schaltet es nicht ab.
+- Offen: KL-Abweichung und Top-1-Übereinstimmung unter Teacher Forcing
+  (bräuchte eine Logit-Ausgabe im Runner), ein Benchmark-Budget, das Inklings
+  Denkanteil berücksichtigt, sowie Tuning von Slots und Prefetch.
+
 ## 4. Reihenfolge und Commits
 
 Jede Phase auf `inkling2-support` mit kleinen, in sich testbaren Commits
