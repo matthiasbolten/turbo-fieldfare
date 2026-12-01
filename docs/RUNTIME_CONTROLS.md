@@ -70,6 +70,11 @@ visits, 8 experts each), so each slot step of 8 costs about 1 GB of buffers
 | 24 | 12.2 tok/s | 3.9 GB |
 | 32 | 12.9 tok/s | 4.9 GB |
 
+These rates predate the faster attention-side decode (commit `0a5fa0b`). After
+it, three interleaved runs on the same Mac averaged 15.7 tok/s at 16 slots and
+19.0 tok/s at 32 slots, with unchanged peak memory. That seeded answer has
+1,206 tokens.
+
 More slots shortened only the expert I/O wait. The Inkling runner does not
 apply RDADVISE, so `--rdadvise` has no effect for Inkling 2 Mini. A Mac that
 cannot cache the model may behave differently. The default stays at 16 slots.

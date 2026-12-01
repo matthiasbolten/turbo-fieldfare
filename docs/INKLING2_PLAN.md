@@ -592,6 +592,62 @@ Stand (29./30.11.2026, Commit `a1225b0`, MacBook Pro M3 Max, 48 GB, macOS
   - Größere Anteile: cb1 (~37 ms pro Token, viele kleine Kernels und ein
     Warten am Ende jedes Visits) und das Kopieren der Fehlgriffe aus dem
     Page-Cache in die Slots (20–30 ms).
+- Schnellerer Attention-Teil (cb1, 1.12.2026, `0a5fa0b`): Eine vorübergehende
+  GPU-Zeitmessung pro Encoder (wieder ausgebaut) ergab pro Visit etwa 640 µs
+  für cb1, davon rund 405 µs GPU-Arbeit und rund 200 µs Abschicken und
+  Aufwachen. Mehrere Decode-Kernels liefen mit einer einzigen Threadgroup,
+  also auf einem GPU-Kern. Änderungen:
+  - Message Gate: `inkling_message_gate_down` verteilt die Rang-Zeilen auf
+    eigene Threadgroups und liest die Gewichte zusammenhängend;
+    `inkling_message_gate_apply` nutzt eine Simdgroup pro Ausgabewert
+    (80 → 21 µs pro Aufruf).
+  - Depth Attention: zwei Dispatches (`inkling_depth_scores`,
+    `inkling_depth_apply`) über viele Threadgroups statt einer
+    (30 → 10 µs).
+  - Attention: 16 statt 8 Simdgroups; beim Decode ab 256 Schlüsseln Split-K
+    über bis zu 8 Threadgroups pro Kopf (`inkling_attention_partial`,
+    `inkling_attention_combine`) mit Sink und Sigmoid-Gate im Combine
+    (63 → 43 µs bei kurzem Kontext, mehr bei langem).
+  - Spezialisierte GEMVs für die Inkling-Formen und ein gemeinsamer Encoder
+    pro Command Buffer.
+  - Kein `drain()` mehr nach den Experten-Kernels: Der nächste Visit reiht
+    seinen cb1 auf derselben Queue dahinter ein, die CPU wartet pro Visit
+    nur noch einmal. Die Slot-Caches einer Schicht werden erst beim nächsten
+    Visit dieser Schicht neu befüllt, also nach diesem Warten.
+  - Aktives Abfragen eines `MTLSharedEvent` statt `waitUntilCompleted` war
+    langsamer (12,2–12,8 statt 15,3 tok/s) und wurde verworfen.
+
+  Folgen: Bis 255 Schlüssel bleibt die Ausgabe bitidentisch. Ab 256
+  Schlüsseln ändert Split-K die Summationsreihenfolge; der Lauf mit Seed
+  liefert dann eine andere, inhaltlich stimmige Antwort (1.206 statt 1.135
+  Token). Die Phasenzähler bedeuten jetzt anderes: „cb1“ enthält auch das
+  Warten auf die Experten-Kernels des vorigen Visits, „cb2“ nur noch das
+  Kodieren. Neue Testfälle in `relativeAttentionDecode` prüfen Split-K mit 7
+  und 4 Teilen gegen die CPU-Referenz.
+
+  Messung auf ruhigem Rechner (1.12.2026, A = `fbff8bc`, B = `0a5fa0b`,
+  gleiche Einstellungen und Wartebedingung wie oben, 12 Läufe im Wechsel;
+  M3 Max 48 GB, macOS 26.7.3, Swift 6.4.2). Fremde CPU-Last im Mittel
+  24–92 %. Alle Läufe: Exit 0, `endOfTurn`; jede Variante liefert in allen
+  drei Läufen dieselbe Antwort (A 1.135, B 1.206 Token).
+
+  | Variante | tok/s | Mittel | ms/Token | I/O | cb1 | cb2 | Spitzenspeicher |
+  | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+  | A, 16 Slots | 11,49 / 11,55 / 11,40 | 11,48 | 87,1 | 30,3 | 37,3 | 16,4 | 2,9 GB |
+  | B, 16 Slots | 15,65 / 15,76 / 15,66 | 15,69 | 63,7 | 30,3 | 29,4 | 0,8 | 2,9 GB |
+  | A, 32 Slots | 13,04 / 13,05 / 12,92 | 13,00 | 76,9 | 20,1 | 37,5 | 16,1 | 4,9 GB |
+  | B, 32 Slots | 19,11 / 18,91 / 18,93 | 18,98 | 52,7 | 20,0 | 28,9 | 0,6 | 4,9 GB |
+
+  (I/O, cb1 und cb2 in ms pro Token.)
+  - B ist bei 16 Slots 37 % und bei 32 Slots 46 % schneller; die Streuung
+    liegt bei ±0,1 tok/s. Die Läufe erzeugen verschieden viele Token, daher
+    zählt die Rate pro Token, nicht die Gesamtzeit.
+  - Die I/O-Wartezeit bleibt gleich. cb1 und cb2 zusammen sinken von
+    ~53 auf ~30 ms pro Token.
+  - Verbleibende Anteile bei 32 Slots (~53 ms pro Token): Kopieren der
+    Fehlgriffe in die Slots (~20 ms), Experten-Kernels (~12 ms, vermutlich
+    nahe an der Speicherbandbreite), übrige GPU-Arbeit von cb1 (~12 ms) und
+    Aufwachen nach dem Warten (~4 ms).
 - Offen: KL-Abweichung und Top-1-Übereinstimmung unter Teacher Forcing
   (bräuchte eine Logit-Ausgabe im Runner).
 
