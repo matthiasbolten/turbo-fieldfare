@@ -100,6 +100,9 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
     /// Experts routed at each layer visit of the last row of the last step
     /// (diagnostics).
     private(set) var lastRoutedExperts: [[Int]] = []
+    /// Expert fetches whose cached experts ran on the GPU while the misses
+    /// were read (diagnostics, tests).
+    private(set) var overlappedFetches = 0
 
     private var d: Int { cfg.hiddenSize }
     private var floatRow: Int { cfg.hiddenSize * MemoryLayout<Float>.stride }
@@ -699,6 +702,13 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
         var distinct: [Int] = []
         for e in choices where !distinct.contains(e) { distinct.append(e) }
 
+        if distinct.count <= expertBatchLimit, model.routedExpertCacheSlotCount(layer: L) != nil,
+           let plan = try model.planRoutedExperts(layer: L, experts: distinct) {
+            try await runExpertsOverlapped(layer: L, weights: w, rows: rows,
+                                           choices: choices, plan: plan)
+            return
+        }
+
         let table = assignments.contents().bindMemory(to: UInt32.self, capacity: count * 2)
         var written = 0
         var batchStart = 0
@@ -737,6 +747,79 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
             try drain()
             counters.cb2Nanos &+= clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - tCb
         }
+    }
+
+    /// One fetch for all distinct experts, with the cached ones computed
+    /// while the misses are read: the plan reserves the hit slots, so the
+    /// misses never overwrite a slot the hit command buffer reads. Each
+    /// assignment `g` writes only `acts[g]` and `partial[g]`, so the split
+    /// gives the same result as one batch.
+    private func runExpertsOverlapped(layer L: Int, weights w: LayerWeights, rows: Int,
+                                      choices: [Int], plan: RoutedExpertFetchPlan) async throws {
+        let K = cfg.topKExperts, D = d, F = cfg.moeIntermediateSize
+        let missed = Set(plan.misses)
+        let hitIndices = plan.experts.indices.filter { !missed.contains($0) }
+        let missIndices = plan.misses
+        let views = try model.routedExpertBuffers(for: plan)
+
+        // Assignments: the hit group first, then the miss group; each slot
+        // number indexes its group's slot table.
+        let table = assignments.contents().bindMemory(to: UInt32.self, capacity: choices.count * 2)
+        var written = 0
+        func writeGroup(_ group: [Int]) -> (first: Int, count: Int) {
+            let first = written
+            for (g, expert) in choices.enumerated() {
+                guard let slot = group.firstIndex(where: { plan.experts[$0] == expert }) else { continue }
+                table[2 * written] = UInt32(g)
+                table[2 * written + 1] = UInt32(slot)
+                written += 1
+            }
+            return (first, written - first)
+        }
+        let hitRange = writeGroup(hitIndices)
+        let missRange = writeGroup(missIndices)
+
+        func encodeGroup(_ cb: MTLCommandBuffer, _ group: [Int], _ range: (first: Int, count: Int),
+                         _ blobs: [TensorView]) {
+            guard !group.isEmpty else { return }
+            let slots = group.map { (buffer: blobs[$0].buffer, offset: Int(blobs[$0].offset)) }
+            kernels.encodeExpertGroupedGateUp(
+                commandBuffer: cb, format: w.expertFormat, slots: slots, offsets: w.expertOffsets,
+                x: normedMLP, acts: acts, assignments: assignments, assignmentsOffset: range.first * 8,
+                count: range.count, d: D, f: F, k: K,
+                gateSoftcap: Float(ink.mlpGateSoftcap), upSoftcap: Float(ink.mlpUpSoftcap))
+            kernels.encodeExpertGroupedDown(
+                commandBuffer: cb, format: w.expertFormat, slots: slots, offsets: w.expertOffsets,
+                acts: acts, weights: routerWeights, partial: partial,
+                assignments: assignments, assignmentsOffset: range.first * 8,
+                count: range.count, d: D, f: F, k: K)
+        }
+
+        var tCb = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+        var blobs = views
+        if !missIndices.isEmpty {
+            if !hitIndices.isEmpty {
+                let hitCB = try commandBuffer()
+                encodeGroup(hitCB, hitIndices, hitRange, views)
+                submit(hitCB)
+                overlappedFetches += 1
+            }
+            counters.cb2Nanos &+= clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - tCb
+            let tIO = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+            blobs = try await model.fetchRoutedExperts(plan: plan)
+            counters.ioNanos &+= clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - tIO
+            tCb = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+        }
+        let cb = try commandBuffer()
+        if missIndices.isEmpty {
+            encodeGroup(cb, hitIndices, hitRange, blobs)
+        } else {
+            encodeGroup(cb, missIndices, missRange, blobs)
+        }
+        kernels.encodeMoEReduce(commandBuffer: cb, partial: partial, out: moeOut, d: D, k: K, rows: rows)
+        submit(cb)
+        try drain()
+        counters.cb2Nanos &+= clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - tCb
     }
 
     // MARK: - Helpers

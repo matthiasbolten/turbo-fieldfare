@@ -525,9 +525,12 @@ Stand (29./30.11.2026, Commit `a1225b0`, MacBook Pro M3 Max, 48 GB, macOS
     Attention-Teil samt GPU-Wartezeit) und cb2 (~18 ms, Experten-Kernels)
     bleiben gleich. 32 Slots sind ~14 % schneller als 16 und kosten ~2 GB.
   - RDADVISE bei 32 Slots: `off`, `default`, `bounded` und `adaptive` liegen
-    alle bei 12,68–13,00 tok/s mit gleicher I/O-Zeit. Ursache: Das 16-GB-Modell
-    liegt auf diesem 48-GB-Mac vollständig im Page-Cache (0 Plattenzugriffe),
-    es gibt nichts vorauszulesen.
+    alle bei 12,68–13,00 tok/s mit gleicher I/O-Zeit. Ursache:
+    `InklingForwardRunner` wertet RDADVISE nicht aus (`makeForwardRunner`
+    gibt ihm die Laufzeit-Konfiguration nicht mit); `--rdadvise` hat bei
+    Inkling keine Wirkung. Zudem liegt das 16-GB-Modell auf diesem 48-GB-Mac
+    vollständig im Page-Cache (0 Plattenzugriffe), sodass Read-Advice hier
+    ohnehin wenig bewirken könnte.
   - Entscheidung: Der Standardwert bleibt 16. 32 Slots belegen bei Inkling
     6,3 GB Puffer und passen nicht zum 8-GB-Ziel. Auf Macs mit viel RAM sind
     32 Slots eine sinnvolle Einstellung.
@@ -536,6 +539,38 @@ Stand (29./30.11.2026, Commit `a1225b0`, MacBook Pro M3 Max, 48 GB, macOS
   - Weiteres Tempo läge im Code: Pro Token laufen 48 Visits strikt seriell
     (GPU-Teil, Warten, Experten laden, Warten). Eine Überlappung von
     Experten-I/O und GPU-Arbeit wäre der nächste Hebel.
+- Überlappung von Experten-I/O und GPU (1.12.2026): `runExperts` plant pro
+  Visit die Slots (`planRoutedExperts`) und schickt die Kernels der
+  Cache-Treffer in einem eigenen Command Buffer an die GPU, bevor die
+  Fehlgriffe per `pread` geladen werden. Danach folgen die Kernels der
+  Fehlgriffe und die Reduktion. Die Kernels indizieren nach Zuordnung, daher
+  ist das Ergebnis bitidentisch; der Toy-Test prüft zusätzlich, dass
+  Überlappungen stattfinden (`overlappedFetches`). Mehr als
+  `expertBatchLimit` verschiedene Experten (Prefill) nehmen weiter den alten
+  Pfad.
+
+  Messung im Wechsel (A = `1d9f97e`, B = mit Überlappung, je dreimal,
+  gleiche Einstellungen wie beim Tuning). Alle 12 Läufe: Exit 0, `endOfTurn`,
+  byte-identische Antwort. Fremde CPU-Last lag beim Start meist bei
+  100–450 %, cb1 schwankte deshalb zwischen 43 und 83 s.
+
+  | Variante | tok/s | cb2 (Experten-Kernels) | I/O-Wartezeit |
+  | --- | --- | --- | --- |
+  | A, 16 Slots | 7,20 / 7,88 / 8,79 | 31,9 / 29,6 / 27,2 s | 35–37 s |
+  | B, 16 Slots | 9,14 / 9,51 / 9,45 | 19,8 / 19,1 / 19,8 s | 35–36 s |
+  | A, 32 Slots | 12,09 / 9,81 / 11,88 | 20,8 / 27,1 / 21,3 s | 22–24 s |
+  | B, 32 Slots | 10,53 / 12,95 / 11,85 | 19,9 / 18,4 / 17,9 s | 23–24 s |
+
+  - cb2 ist bei B in jedem Paar kleiner und unter Last stabil; die
+    I/O-Wartezeit bleibt gleich (die Überlappung versteckt GPU-Arbeit hinter
+    dem Laden, nicht das Laden selbst).
+  - Ruhigster Lauf: B mit 32 Slots 12,95 tok/s (cb2 17,9 s) gegenüber
+    12,85–12,88 tok/s (cb2 20,5 s) der früheren ruhigen A-Reihe, also etwa
+    2–3 % Decode-Zeit. Ein sauberer Gesamtvergleich auf ruhigem Rechner
+    steht aus.
+  - Größere Anteile: cb1 (~37 ms pro Token, viele kleine Kernels und ein
+    Warten am Ende jedes Visits) und das Kopieren der Fehlgriffe aus dem
+    Page-Cache in die Slots (20–30 ms).
 - Offen: KL-Abweichung und Top-1-Übereinstimmung unter Teacher Forcing
   (bräuchte eine Logit-Ausgabe im Runner).
 

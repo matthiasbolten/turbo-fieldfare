@@ -42,6 +42,10 @@ import Testing
             #expect(got[InklingToy.unpaddedVocab...].allSatisfy { $0 == -.infinity })
         }
         #expect(runner.continuationPosition == tokens.count)
+        // Some fetches mixed cached and missing experts, so the cached ones
+        // ran while the misses were read.
+        let overlapped = try #require(runner as? InklingForwardRunner).overlappedFetches
+        #expect(overlapped > 0, "no fetch overlapped cached experts with reads")
         // Expert choices near a tie may legitimately differ between FP paths;
         // the toy data must keep every routing decision clear.
         #expect(reference.smallestRouterMargin > 5e-4,

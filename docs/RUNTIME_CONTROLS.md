@@ -70,9 +70,9 @@ visits, 8 experts each), so each slot step of 8 costs about 1 GB of buffers
 | 24 | 12.2 tok/s | 3.9 GB |
 | 32 | 12.9 tok/s | 4.9 GB |
 
-More slots shortened only the expert I/O wait. RDADVISE had no measurable
-effect because no expert was read from disk. A Mac that cannot cache the model
-may behave differently. The default stays at 16 slots.
+More slots shortened only the expert I/O wait. The Inkling runner does not
+apply RDADVISE, so `--rdadvise` has no effect for Inkling 2 Mini. A Mac that
+cannot cache the model may behave differently. The default stays at 16 slots.
 
 ## Read the results
 
