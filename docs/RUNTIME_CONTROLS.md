@@ -71,10 +71,11 @@ buffers (16 slots: 2.0 GB, 32 slots: 3.9 GB). One measurement on an M3 Max with 
 | 24 | 12.2 tok/s | 3.9 GB |
 | 32 | 12.9 tok/s | 4.9 GB |
 
-These rates predate the faster attention-side decode (commit `0a5fa0b`) and
-the split expert-miss reads (commit `2720d83`). After both, three interleaved
-runs on the same Mac averaged 19.5 tok/s at 16 slots and 23.6 tok/s at 32
-slots, with unchanged peak memory. That seeded answer has 1,206 tokens.
+These rates predate the faster attention-side decode (commit `0a5fa0b`), the
+split expert-miss reads (commit `2720d83`) and the concurrent attention-side
+dispatches (commit `87cdbd2`). After all three, three interleaved runs on the
+same Mac averaged 20.0 tok/s at 16 slots and 24.9 tok/s at 32 slots, with
+unchanged peak memory. That seeded answer has 1,206 tokens.
 
 More slots shortened only the expert I/O wait. The Inkling runner does not
 apply RDADVISE, so `--rdadvise` has no effect for Inkling 2 Mini. A Mac that

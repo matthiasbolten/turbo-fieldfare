@@ -697,6 +697,54 @@ Stand (29./30.11.2026, Commit `a1225b0`, MacBook Pro M3 Max, 48 GB, macOS
     waren dort neutral.
   - Jetzt größter Anteil: cb1 mit ~29 ms pro Token (enthält das Warten auf
     die Experten-Kernels, ~12 ms).
+- Nebenläufige cb1-Dispatches (1.12.2026, `87cdbd2`): Eine vorübergehende
+  GPU-Zeitmessung pro Command Buffer (wieder ausgebaut; 32 Slots, 1.206
+  Token) ergab pro Token 13,9 ms GPU-Zeit für cb1, 9,6 ms für die
+  Experten-Kernels (Treffer- und Fehlgriff-Gruppen) und ~2 ms für den Rest.
+  Die GPU war nur gut die Hälfte der Decode-Zeit beschäftigt. Ein Core-Visit
+  besteht aus rund 40 Dispatches in einem seriellen Encoder (~7 µs pro
+  Dispatch bei ~10 MB Gewichten pro Visit), cb1 ist also latenzgebunden.
+  Ein Versuchslauf mit nebenläufigem Encoder ganz ohne Barrieren (falsches
+  Ergebnis, nur als Obergrenze) senkte cb1 von 272 auf 125 µs pro Visit.
+  - `InklingKernels.beginSharedEncoder(_:concurrent:)` öffnet beim Decode
+    einen nebenläufigen Encoder. Nach jedem Encode-Aufruf folgt eine
+    Barriere (`memoryBarrier(scope: .buffers)`), Aufrufe mit zwei
+    abhängigen Dispatches (Router, Depth Attention, Split-K, Message Gate)
+    setzen eine innere Barriere. Innerhalb von `concurrently { … }` entfallen
+    die Barrieren, am Ende steht eine.
+  - Gruppen in cb1: die drei Message-Gates der Attention-Eingänge (je in den
+    Phasen Down, Apply und Norm), die q/k/v/r/gate/sink- und
+    Dynamic-Conv-Projektionen, die k/v-Faltungen mit den q/rel-L2-Clips,
+    KV-Store mit Relative Bias. Die Gates haben dafür getrennte
+    Zustandsbereiche, die Value-Faltung einen eigenen `dynOutV`-Puffer. Die
+    Kernels selbst sind unverändert, die Ausgabe ist bitidentisch.
+  - Einzellauf mit Diagnose: cb1-GPU-Zeit 16,7 → 13,9 s über 1.206 Token.
+
+  Messung auf ruhigem Rechner (1.–2.12.2026, A = `f6ea638`, B = `87cdbd2`,
+  gleiche Einstellungen und Wartebedingung, 12 Läufe im Wechsel; M3 Max
+  48 GB, macOS 26.7.3, Swift 6.4.2). Der erste A-Lauf mit 16 Slots war
+  gestört (5,84 tok/s, cb1 170 s, fremde Last bis 536 %, vermutlich ein
+  anderer GPU-Nutzer) und wurde einmal wiederholt; die gestörten Dateien
+  liegen unter `scratch/tuning/disturbed/`. Fremde CPU-Last der gewerteten
+  Läufe im Mittel 15–129 %. Alle Läufe: Exit 0, `endOfTurn`, 1.206 Token,
+  byte-identisch mit der Antwort von `0a5fa0b`.
+
+  | Variante | tok/s | Mittel | ms/Token | I/O | cb1 | Spitzenspeicher |
+  | --- | --- | ---: | ---: | ---: | ---: | ---: |
+  | A, 16 Slots | 18,83 / 19,26 / 19,36 (Wdh.) | 19,15 | 52,2 | 16,7 | 30,9 | 2,9 GB |
+  | B, 16 Slots | 19,99 / 19,96 / 20,05 | 20,00 | 50,0 | 16,8 | 28,8 | 2,9 GB |
+  | A, 32 Slots | 23,16 / 23,66 / 23,40 | 23,41 | 42,7 | 9,1 | 29,4 | 4,9 GB |
+  | B, 32 Slots | 24,76 / 24,98 / 25,03 | 24,92 | 40,1 | 8,9 | 27,1 | 4,9 GB |
+
+  (I/O und cb1 in ms pro Token.)
+  - B ist bei 16 Slots 4,4 % und bei 32 Slots 6,4 % schneller; cb1 sinkt um
+    2,1–2,3 ms pro Token, I/O und Systemzeit bleiben gleich. Alle B-Läufe
+    liegen über allen gewerteten A-Läufen.
+  - A mit 16 Slots lag hier im Mittel bei 19,15 tok/s, in der vorigen Reihe
+    (dort als B) bei 19,54: Schwankung zwischen Messreihen.
+  - Bis zur Obergrenze ohne Barrieren bleibt etwa die Hälfte; der Rest von
+    cb1 ist eine Kette abhängiger Schritte (Norm, Depth Attention,
+    Attention, o-Projektion, Faltung, Norm, Depth Attention, Gate, Router).
 - Offen: KL-Abweichung und Top-1-Übereinstimmung unter Teacher Forcing
   (bräuchte eine Logit-Ausgabe im Runner).
 
