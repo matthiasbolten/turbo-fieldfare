@@ -61,6 +61,11 @@ public final class PreadExpertStreamer: @unchecked Sendable {
     public let layout: StreamLayout
     public let slotCount: Int
     public let cachePolicy: ExpertCachePolicy
+    /// Bytes per `pread` when a cache plan reads its misses: each miss is
+    /// split into page-aligned pieces of this size so the pieces of a few
+    /// misses spread over more threads. Equal to the expert stride when the
+    /// caller asks for whole-expert reads.
+    public let missReadChunkBytes: Int
 
     private let fd: Int32
     private let slotPointers: [UnsafeMutableRawPointer]
@@ -86,12 +91,21 @@ public final class PreadExpertStreamer: @unchecked Sendable {
     public init(layout: StreamLayout,
                 device: MTLDevice,
                 slotCount: Int,
-                cachePolicy: ExpertCachePolicy = .lfu) throws {
+                cachePolicy: ExpertCachePolicy = .lfu,
+                missReadChunkBytes: Int? = nil) throws {
         precondition(slotCount > 0, "slotCount must be positive")
+        precondition((missReadChunkBytes ?? 1) > 0, "missReadChunkBytes must be positive")
         self.layout = layout
         self.slotCount = slotCount
         self.cachePolicy = cachePolicy
         let pageSize = Int(getpagesize())
+        let stride = max(1, Int(layout.expertStride))
+        if let missReadChunkBytes {
+            let pageAligned = (missReadChunkBytes + pageSize - 1) / pageSize * pageSize
+            self.missReadChunkBytes = min(stride, pageAligned)
+        } else {
+            self.missReadChunkBytes = stride
+        }
 
         let openedFD = open(layout.path, O_RDONLY)
         guard openedFD >= 0 else {
@@ -166,6 +180,15 @@ public final class PreadExpertStreamer: @unchecked Sendable {
 
     public func loadExpert(layer: Int, expert: Int, slot: Int) throws
         -> (buffer: MTLBuffer, offset: UInt64, size: UInt64) {
+        try readExpertRange(layer: layer, expert: expert, slot: slot,
+                            start: 0, count: Int(layout.expertStride))
+        return (slotBuffers[slot], 0, layout.expertStride)
+    }
+
+    /// Reads bytes `start..<start + count` of one expert into the same bytes
+    /// of `slot`.
+    private func readExpertRange(layer: Int = 0, expert: Int, slot: Int,
+                                 start: Int, count: Int) throws {
         guard slot >= 0 && slot < slotCount else {
             throw StreamerError.slotOutOfRange(slot)
         }
@@ -174,10 +197,9 @@ public final class PreadExpertStreamer: @unchecked Sendable {
             throw StreamerError.offsetOutOfRange(regionOffset)
         }
         try readFull(
-            into: slotPointers[slot],
-            fileOffset: layout.streamOffset + regionOffset,
-            count: Int(layout.expertStride))
-        return (slotBuffers[slot], 0, layout.expertStride)
+            into: slotPointers[slot].advanced(by: start),
+            fileOffset: layout.streamOffset + regionOffset + UInt64(start),
+            count: count)
     }
 
     public func loadExpertsCached(experts: [Int]) throws
@@ -261,13 +283,18 @@ public final class PreadExpertStreamer: @unchecked Sendable {
 
         let errorLock = NSLock()
         nonisolated(unsafe) var firstError: Error?
-        DispatchQueue.concurrentPerform(iterations: plan.misses.count) { missOffset in
-            let index = plan.misses[missOffset]
+        let stride = Int(layout.expertStride)
+        let chunkBytes = missReadChunkBytes
+        let chunksPerMiss = (stride + chunkBytes - 1) / chunkBytes
+        DispatchQueue.concurrentPerform(iterations: plan.misses.count * chunksPerMiss) { item in
+            let index = plan.misses[item / chunksPerMiss]
+            let start = (item % chunksPerMiss) * chunkBytes
             do {
-                _ = try self.loadExpert(
-                    layer: 0,
+                try self.readExpertRange(
                     expert: plan.experts[index],
-                    slot: plan.assignedSlots[index])
+                    slot: plan.assignedSlots[index],
+                    start: start,
+                    count: min(chunkBytes, stride - start))
             } catch {
                 errorLock.lock()
                 if firstError == nil { firstError = error }

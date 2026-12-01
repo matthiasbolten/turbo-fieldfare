@@ -358,8 +358,16 @@ public struct Model {
             layout: layout,
             device: device,
             slotCount: slotCount,
-            cachePolicy: expertCachePolicy)
+            cachePolicy: expertCachePolicy,
+            missReadChunkBytes: config.family == .inkling2 ? Self.inklingMissReadChunkBytes : nil)
     }
+
+    /// Inkling 2 reads each 4.5 MB expert miss in 512 KiB pieces: a decode
+    /// visit misses only a few experts, and whole-expert reads left the copy
+    /// from the page cache on two or three threads (measured on an M3 Max
+    /// with the model cached: 37.5 s to 20 s expert I/O wait over 1,206
+    /// tokens). Other families keep whole-expert reads; they were not measured.
+    static let inklingMissReadChunkBytes = 512 * 1024
 
     /// Test hook: experts evicted from the per-layer caches so far.
     public func expertEvictionCount() -> Int {
