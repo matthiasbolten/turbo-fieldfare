@@ -578,57 +578,62 @@ kernel void inkling_short_conv_dynamic(
 // Depth attention: per token row, Q learned queries attend over N sources
 // (recorded block states and the current partial state). Source i of row r
 // sits at sources + i * source_stride + r * D; output row r at
-// out + r * out_stride (Q rows of D). One threadgroup per row; N <= 8, Q <= 4.
+// out + r * out_stride (Q rows of D). N <= 8, Q <= 4. Two dispatches spread
+// the work over many threadgroups:
+//   1. scores[row, i * 4 + j] = src_i . q_j / sqrt(D), one threadgroup each
+//   2. softmax over i per query and the weighted sum, one thread per (d, row)
 // ----------------------------------------------------------------------------
 
-kernel void inkling_depth_attention(
+kernel void inkling_depth_scores(
     device const float* sources [[buffer(0)]],
     device const float* queries [[buffer(1)]],
+    device float* scores [[buffer(2)]],            // [rows, 32]
+    constant uint& Q [[buffer(3)]],
+    constant uint& D [[buffer(4)]],
+    constant uint& source_stride [[buffer(5)]],
+    uint2 group [[threadgroup_position_in_grid]],  // (i * Q + j, row)
+    uint2 tid2 [[thread_position_in_threadgroup]],
+    uint2 tgs2 [[threads_per_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint sgs [[simdgroups_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float scratch[32];
+    const uint i = group.x / Q, j = group.x % Q, row = group.y;
+    const uint tid = tid2.x, tgs = tgs2.x;
+    device const float* s = sources + i * source_stride + row * D;
+    device const float* q = queries + j * D;
+    float acc = 0.0f;
+    for (uint d = tid; d < D; d += tgs) acc += s[d] * q[d];
+    const float total = inkling_tg_sum(acc, scratch, sg, sgs, lane);
+    if (tid == 0) scores[row * 32u + i * 4u + j] = total * rsqrt(float(D));
+}
+
+kernel void inkling_depth_apply(
+    device const float* sources [[buffer(0)]],
+    device const float* scores [[buffer(1)]],
     device float* out [[buffer(2)]],
     constant uint& N [[buffer(3)]],
     constant uint& Q [[buffer(4)]],
     constant uint& D [[buffer(5)]],
     constant uint& source_stride [[buffer(6)]],
     constant uint& out_stride [[buffer(7)]],
-    uint row [[threadgroup_position_in_grid]],
-    uint tid [[thread_position_in_threadgroup]],
-    uint tgs [[threads_per_threadgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint sgs [[simdgroups_per_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup float scratch[32];
-    threadgroup float weights[8 * 4];
-    const float scale = rsqrt(float(D));
-    device const float* src = sources + row * D;
-    for (uint i = 0; i < N; ++i) {
-        for (uint j = 0; j < Q; ++j) {
-            float acc = 0.0f;
-            for (uint d = tid; d < D; d += tgs) acc += src[i * source_stride + d] * queries[j * D + d];
-            const float total = inkling_tg_sum(acc, scratch, sg, sgs, lane);
-            if (tid == 0) weights[i * 4u + j] = total * scale;
+    constant uint& rows [[buffer(8)]],
+    uint2 gid [[thread_position_in_grid]]) {       // (d, row)
+    const uint d = gid.x, row = gid.y;
+    if (d >= D || row >= rows) return;
+    device const float* sc = scores + row * 32u;
+    device const float* src = sources + row * D + d;
+    device float* o = out + row * out_stride + d;
+    for (uint j = 0; j < Q; ++j) {
+        float m = -INFINITY;
+        for (uint i = 0; i < N; ++i) m = max(m, sc[i * 4u + j]);
+        float z = 0.0f, acc = 0.0f;
+        for (uint i = 0; i < N; ++i) {
+            const float w = exp(sc[i * 4u + j] - m);
+            z += w;
+            acc += w * src[i * source_stride];
         }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0) {
-        for (uint j = 0; j < Q; ++j) {
-            float m = -INFINITY;
-            for (uint i = 0; i < N; ++i) m = max(m, weights[i * 4u + j]);
-            float z = 0.0f;
-            for (uint i = 0; i < N; ++i) {
-                weights[i * 4u + j] = exp(weights[i * 4u + j] - m);
-                z += weights[i * 4u + j];
-            }
-            for (uint i = 0; i < N; ++i) weights[i * 4u + j] /= z;
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    device float* o = out + row * out_stride;
-    for (uint d = tid; d < D; d += tgs) {
-        for (uint j = 0; j < Q; ++j) {
-            float acc = 0.0f;
-            for (uint i = 0; i < N; ++i) acc += weights[i * 4u + j] * src[i * source_stride + d];
-            o[j * D + d] = acc;
-        }
+        o[j * D] = acc / z;
     }
 }
 
@@ -636,7 +641,9 @@ kernel void inkling_depth_attention(
 // Loop message gate (two dispatches), per token row; h, m and out rows are
 // strided.
 //   1. states[r] = down[r, :] . [rms(h); rms(m)]      (BF16 down, rank rows)
+//      One threadgroup per (rank row, token row); each recomputes the norms.
 //   2. y = (1 - tanh(Wf[d] . s)) * h + tanh(Wm[d] . s) * m   (FP32 [D, rank])
+//      One simdgroup per output element, so the weight rows load coalesced.
 // ----------------------------------------------------------------------------
 
 struct InklingGateStrides {
@@ -654,30 +661,29 @@ kernel void inkling_message_gate_down(
     constant uint& rank [[buffer(5)]],
     constant float& eps [[buffer(6)]],
     constant InklingGateStrides& strides [[buffer(7)]],
-    uint row [[threadgroup_position_in_grid]],
-    uint tid [[thread_position_in_threadgroup]],
-    uint tgs [[threads_per_threadgroup]],
+    uint2 group [[threadgroup_position_in_grid]],   // (rank row, token row)
+    uint2 tid2 [[thread_position_in_threadgroup]],
+    uint2 tgs2 [[threads_per_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint sgs [[simdgroups_per_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
     threadgroup float scratch[32];
+    const uint r = group.x, row = group.y, tid = tid2.x, tgs = tgs2.x;
     device const float* hr = h + row * strides.h;
     device const float* mr = m + row * strides.m;
     float hs = 0.0f, ms = 0.0f;
     for (uint i = tid; i < D; i += tgs) { hs += hr[i] * hr[i]; ms += mr[i] * mr[i]; }
     const float hinv = rsqrt(inkling_tg_sum(hs, scratch, sg, sgs, lane) / float(D) + eps);
     const float minv = rsqrt(inkling_tg_sum(ms, scratch, sg, sgs, lane) / float(D) + eps);
-    for (uint r = sg; r < rank; r += sgs) {
-        device const bfloat* w = down + r * 2u * D;
-        float acc = 0.0f;
-        for (uint i = lane; i < D; i += 32u) {
-            // The reference feeds BF16 activations to the BF16 projection.
-            acc += float(w[i]) * float(bfloat(hr[i] * hinv));
-            acc += float(w[D + i]) * float(bfloat(mr[i] * minv));
-        }
-        acc = simd_sum(acc);
-        if (lane == 0) states[row * rank + r] = float(bfloat(acc));
+    device const bfloat* w = down + r * 2u * D;
+    float acc = 0.0f;
+    for (uint i = tid; i < D; i += tgs) {
+        // The reference feeds BF16 activations to the BF16 projection.
+        acc += float(w[i]) * float(bfloat(hr[i] * hinv));
+        acc += float(w[D + i]) * float(bfloat(mr[i] * minv));
     }
+    acc = inkling_tg_sum(acc, scratch, sg, sgs, lane);
+    if (tid == 0) states[row * rank + r] = float(bfloat(acc));
 }
 
 kernel void inkling_message_gate_apply(
@@ -691,18 +697,24 @@ kernel void inkling_message_gate_apply(
     constant uint& rank [[buffer(7)]],
     constant InklingGateStrides& strides [[buffer(8)]],
     constant uint& rows [[buffer(9)]],
-    uint gid [[thread_position_in_grid]]) {
-    if (gid >= rows * D) return;
-    const uint row = gid / D;
-    const uint d = gid % D;
+    uint gid [[thread_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    const uint element = gid / 32u;            // one simdgroup per (row, d)
+    if (element >= rows * D) return;
+    const uint row = element / D;
+    const uint d = element % D;
     device const float* s = states + row * rank;
     float f = 0.0f, g = 0.0f;
-    for (uint r = 0; r < rank; ++r) {
+    for (uint r = lane; r < rank; r += 32u) {
         f = fma(forget_w[d * rank + r], s[r], f);
         g = fma(message_w[d * rank + r], s[r], g);
     }
-    out[row * strides.out + d] = (1.0f - inkling_tanh(f)) * h[row * strides.h + d]
-        + inkling_tanh(g) * m[row * strides.m + d];
+    f = simd_sum(f);
+    g = simd_sum(g);
+    if (lane == 0) {
+        out[row * strides.out + d] = (1.0f - inkling_tanh(f)) * h[row * strides.h + d]
+            + inkling_tanh(g) * m[row * strides.m + d];
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -743,7 +755,7 @@ struct InklingAttentionParams {
 // sees distances 0 ..< min(p + 1, window or p + 1); the key at distance j
 // sits in slot (p - j) % capacity. The sink logit joins the softmax without
 // a value. The cache must already hold every row's key.
-constant constexpr uint kInklingAttentionMaxSimdgroups = 8;
+constant constexpr uint kInklingAttentionMaxSimdgroups = 16;
 
 kernel void inkling_attention(
     device const float* q [[buffer(0)]],           // [rows, Hq, Dh]
@@ -816,6 +828,111 @@ kernel void inkling_attention(
         const float g = float(gate[hq * Dh + idx]);
         out[hq * Dh + idx] = half(o * inkling_sigmoid(g));
     }
+}
+
+// Split-key decode attention (one token row): threadgroup (head, split)
+// covers keys [split * chunk, (split + 1) * chunk) and writes its unnormalized
+// partial (max, sum, acc[Dh]) to partials[(head * splits + split) * (Dh + 2)];
+// inkling_attention_combine merges the splits with the sink and the gate.
+kernel void inkling_attention_partial(
+    device const float* q [[buffer(0)]],           // [Hq, Dh]
+    device const half* k_cache [[buffer(1)]],      // [Hkv, capacity, Dh]
+    device const half* v_cache [[buffer(2)]],
+    device const float* bias [[buffer(3)]],        // [Hq, R]
+    device float* partials [[buffer(4)]],
+    constant InklingAttentionParams& p [[buffer(5)]],
+    constant uint& splits [[buffer(6)]],
+    uint2 tg [[threadgroup_position_in_grid]],     // (head, split)
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint sgs [[simdgroups_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float tg_max[kInklingAttentionMaxSimdgroups];
+    threadgroup float tg_sum[kInklingAttentionMaxSimdgroups];
+    threadgroup float tg_acc[kInklingAttentionMaxSimdgroups * 256];
+
+    const uint head = tg.x;
+    const uint split = tg.y;
+    const uint position = p.p0;
+    const uint num_keys = p.window > 0u ? min(position + 1u, p.window) : position + 1u;
+    const uint chunk = (num_keys + splits - 1u) / splits;
+    const uint first = split * chunk;
+    const uint last = min(first + chunk, num_keys);
+    const uint Dh = p.head_dim;
+    const uint per_lane = Dh / 32u;
+    const uint hq = head;
+    const uint kv_head = head / (p.num_q_heads / p.num_kv_heads);
+    float qv[8], acc[8];
+    for (uint e = 0; e < per_lane; ++e) {
+        qv[e] = q[hq * Dh + lane + 32u * e];
+        acc[e] = 0.0f;
+    }
+    float m = -INFINITY;
+    float l = 0.0f;
+    device const half* kh = k_cache + kv_head * p.capacity * Dh;
+    device const half* vh = v_cache + kv_head * p.capacity * Dh;
+    for (uint j = first + sg; j < last; j += sgs) {
+        const uint slot = (position - j) % p.capacity;
+        float dotv = 0.0f;
+        for (uint e = 0; e < per_lane; ++e) dotv += qv[e] * float(kh[slot * Dh + lane + 32u * e]);
+        float s = simd_sum(dotv) * p.scale;
+        if (j < p.R) s += bias[hq * p.R + j];
+        const float m_new = max(m, s);
+        const float factor = (m == -INFINITY) ? 0.0f : exp(m - m_new);
+        const float w = exp(s - m_new);
+        for (uint e = 0; e < per_lane; ++e) {
+            acc[e] = acc[e] * factor + w * float(vh[slot * Dh + lane + 32u * e]);
+        }
+        l = l * factor + w;
+        m = m_new;
+    }
+    if (lane == 0) { tg_max[sg] = m; tg_sum[sg] = l; }
+    for (uint e = 0; e < per_lane; ++e) tg_acc[sg * Dh + lane + 32u * e] = acc[e];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg != 0) return;
+
+    float M = -INFINITY;
+    for (uint i = 0; i < sgs; ++i) M = max(M, tg_max[i]);
+    float L = 0.0f;
+    float scales[kInklingAttentionMaxSimdgroups];
+    for (uint i = 0; i < sgs; ++i) {
+        scales[i] = (tg_max[i] == -INFINITY) ? 0.0f : exp(tg_max[i] - M);
+        L += tg_sum[i] * scales[i];
+    }
+    device float* part = partials + (hq * splits + split) * (Dh + 2u);
+    if (lane == 0) { part[0] = M; part[1] = L; }
+    for (uint e = 0; e < per_lane; ++e) {
+        const uint idx = lane + 32u * e;
+        float o = 0.0f;
+        for (uint i = 0; i < sgs; ++i) o += tg_acc[i * Dh + idx] * scales[i];
+        part[2u + idx] = o;
+    }
+}
+
+// One threadgroup per head, one thread per head dimension.
+kernel void inkling_attention_combine(
+    device const float* partials [[buffer(0)]],
+    device const half* sinks [[buffer(1)]],        // [Hq]
+    device const half* gate [[buffer(2)]],         // [Hq * Dh]
+    device half* out [[buffer(3)]],                // [Hq * Dh]
+    constant uint& Dh [[buffer(4)]],
+    constant uint& splits [[buffer(5)]],
+    uint hq [[threadgroup_position_in_grid]],
+    uint d [[thread_position_in_threadgroup]]) {
+    if (d >= Dh) return;
+    device const float* part = partials + hq * splits * (Dh + 2u);
+    const float sink = float(sinks[hq]);
+    float M = sink;
+    for (uint s = 0; s < splits; ++s) M = max(M, part[s * (Dh + 2u)]);
+    float L = exp(sink - M);
+    float o = 0.0f;
+    for (uint s = 0; s < splits; ++s) {
+        device const float* ps = part + s * (Dh + 2u);
+        const float scale = (ps[0] == -INFINITY) ? 0.0f : exp(ps[0] - M);
+        L += ps[1] * scale;
+        o += ps[2u + d] * scale;
+    }
+    o /= L;
+    out[hq * Dh + d] = half(o * inkling_sigmoid(float(gate[hq * Dh + d])));
 }
 
 // ----------------------------------------------------------------------------

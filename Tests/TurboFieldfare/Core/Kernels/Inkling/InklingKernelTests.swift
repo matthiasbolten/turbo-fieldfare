@@ -358,8 +358,10 @@ import Testing
 
     // MARK: - Attention
 
-    @Test(arguments: [(capacity: 8, position: 11, window: 8),    // sliding ring
-                      (capacity: 16, position: 9, window: 0)])   // linear cache
+    @Test(arguments: [(capacity: 8, position: 11, window: 8),        // sliding ring
+                      (capacity: 16, position: 9, window: 0),        // linear cache
+                      (capacity: 1024, position: 900, window: 0),    // split keys (7 splits)
+                      (capacity: 512, position: 1300, window: 512)]) // split sliding ring (4)
     func relativeAttentionDecode(capacity: Int, position: Int, window: Int) throws {
         let qHeads = 4, kvHeads = 2, dim = 64, dRel = 6, buckets = 5
         var rng = SeededRandom(seed: UInt64(100 + capacity))

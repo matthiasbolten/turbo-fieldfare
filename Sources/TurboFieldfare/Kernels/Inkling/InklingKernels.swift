@@ -59,6 +59,7 @@ final class InklingKernels {
     static let maxDepthSources = 8
     static let maxDepthQueries = 4
     static let maxConvKernel = 8
+    static let maxAttentionSplits = 8
 
     private let gateUpNVFP4, gateUpMXFP8, downNVFP4, downMXFP8: MTLComputePipelineState
     private let groupedGateUpNVFP4, groupedGateUpMXFP8: MTLComputePipelineState
@@ -67,15 +68,48 @@ final class InklingKernels {
     private let rmsNormToHalf, rmsNorm, embedNorm: MTLComputePipelineState
     private let l2Clip, kvStore: MTLComputePipelineState
     private let convStatic, convStaticF32, convDynamic: MTLComputePipelineState
-    private let depthAttention, messageDown, messageApply: MTLComputePipelineState
-    private let relativeBias, attention: MTLComputePipelineState
+    private let depthScores, depthApply, messageDown, messageApply: MTLComputePipelineState
+    private let device: MTLDevice
+    private var depthScratch: MTLBuffer?
+    private let relativeBias, attention, attentionPartial, attentionCombine: MTLComputePipelineState
+    private var attentionScratch: MTLBuffer?
     private let maskPadded, addF32, toHalf: MTLComputePipelineState
 
     /// Dispatches skipped because Metal returned no compute encoder. The
     /// runner compares it across a step and fails the step if it grew.
     private(set) var missingEncoders = 0
 
+    /// One serial compute encoder shared by every dispatch encoded into its
+    /// command buffer until `endSharedEncoder()`; a serial encoder runs the
+    /// dispatches in order, as separate encoders would.
+    private var shared: (commandBuffer: ObjectIdentifier, encoder: MTLComputeCommandEncoder)?
+
+    func beginSharedEncoder(_ commandBuffer: MTLCommandBuffer) {
+        precondition(shared == nil, "a shared encoder is already open")
+        guard let encoder = commandBuffer.makeComputeCommandEncoder() else {
+            missingEncoders &+= 1
+            return
+        }
+        shared = (ObjectIdentifier(commandBuffer), encoder)
+    }
+
+    func endSharedEncoder() {
+        shared?.encoder.endEncoding()
+        shared = nil
+    }
+
+    /// The open shared encoder of `commandBuffer`, if any.
+    func sharedEncoder(for commandBuffer: MTLCommandBuffer) -> MTLComputeCommandEncoder? {
+        guard let shared, shared.commandBuffer == ObjectIdentifier(commandBuffer) else { return nil }
+        return shared.encoder
+    }
+
+    private func finish(_ encoder: MTLComputeCommandEncoder) {
+        if shared?.encoder !== encoder { encoder.endEncoding() }
+    }
+
     private func makeEncoder(_ commandBuffer: MTLCommandBuffer) -> MTLComputeCommandEncoder? {
+        if let encoder = sharedEncoder(for: commandBuffer) { return encoder }
         guard let encoder = commandBuffer.makeComputeCommandEncoder() else {
             missingEncoders &+= 1
             return nil
@@ -103,11 +137,15 @@ final class InklingKernels {
         convStatic = try context.pipeline("inkling_short_conv_static")
         convStaticF32 = try context.pipeline("inkling_short_conv_static_f32")
         convDynamic = try context.pipeline("inkling_short_conv_dynamic")
-        depthAttention = try context.pipeline("inkling_depth_attention")
+        depthScores = try context.pipeline("inkling_depth_scores")
+        depthApply = try context.pipeline("inkling_depth_apply")
+        device = context.device
         messageDown = try context.pipeline("inkling_message_gate_down")
         messageApply = try context.pipeline("inkling_message_gate_apply")
         relativeBias = try context.pipeline("inkling_relative_bias")
         attention = try context.pipeline("inkling_attention")
+        attentionPartial = try context.pipeline("inkling_attention_partial")
+        attentionCombine = try context.pipeline("inkling_attention_combine")
         maskPadded = try context.pipeline("inkling_mask_padded_logits")
         addF32 = try context.pipeline("inkling_add_f32")
         toHalf = try context.pipeline("inkling_f32_to_half")
@@ -136,7 +174,7 @@ final class InklingKernels {
         encoder.setBytes(&params, length: MemoryLayout<InklingExpertParams>.stride, index: 4)
         encoder.dispatchThreadgroups(MTLSize(width: (slots.count * f + 7) / 8, height: 1, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
-        encoder.endEncoding()
+        finish(encoder)
     }
 
     /// Down projection of every slot's activations, weighted by the routing
@@ -161,7 +199,7 @@ final class InklingKernels {
         encoder.dispatchThreadgroups(MTLSize(width: d, height: 1, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 32 * Self.maxSlots,
                                                                     height: 1, depth: 1))
-        encoder.endEncoding()
+        finish(encoder)
     }
 
     // MARK: - Routed experts (chunk, grouped by expert)
@@ -190,7 +228,7 @@ final class InklingKernels {
         encoder.setBytes(&params, length: MemoryLayout<InklingGroupedParams>.stride, index: 5)
         encoder.dispatchThreadgroups(MTLSize(width: (count * f + 7) / 8, height: 1, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
-        encoder.endEncoding()
+        finish(encoder)
     }
 
     /// Down projection for the same assignments: `partial[g * D + d]` =
@@ -216,7 +254,7 @@ final class InklingKernels {
         encoder.setBytes(&params, length: MemoryLayout<InklingGroupedParams>.stride, index: 6)
         encoder.dispatchThreadgroups(MTLSize(width: (count * d + 7) / 8, height: 1, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
-        encoder.endEncoding()
+        finish(encoder)
     }
 
     /// `out[t, :] = sum_j partial[t * k + j, :]` for `rows` tokens.
@@ -231,7 +269,7 @@ final class InklingKernels {
         encoder.setBytes(&kk, length: 4, index: 3)
         encoder.setBytes(&r, length: 4, index: 4)
         dispatch1D(encoder, moeReduce, rows * d)
-        encoder.endEncoding()
+        finish(encoder)
     }
 
     /// Binds the slot pointer table (`InklingRoutedBlobs`) by value, so each
@@ -283,7 +321,7 @@ final class InklingKernels {
         encoder.setBytes(&scale, length: 4, index: 6)
         encoder.dispatchThreadgroups(MTLSize(width: rows, height: 1, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
-        encoder.endEncoding()
+        finish(encoder)
     }
 
     // MARK: - Norms and clipping
@@ -308,7 +346,7 @@ final class InklingKernels {
         encoder.setBytes(&stride, length: 4, index: 6)
         encoder.dispatchThreadgroups(MTLSize(width: rows, height: 1, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
-        encoder.endEncoding()
+        finish(encoder)
     }
 
     /// Unweighted RMS norm, FP32 to contiguous FP32 rows at `out` + `outOffset`.
@@ -325,7 +363,7 @@ final class InklingKernels {
         encoder.setBytes(&stride, length: 4, index: 4)
         encoder.dispatchThreadgroups(MTLSize(width: rows, height: 1, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
-        encoder.endEncoding()
+        finish(encoder)
     }
 
     /// FP16 rows to FP32, RMS-normalized with a BF16 weight (`embed_norm`).
@@ -342,7 +380,7 @@ final class InklingKernels {
         encoder.setBytes(&epsilon, length: 4, index: 4)
         encoder.dispatchThreadgroups(MTLSize(width: rows, height: 1, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
-        encoder.endEncoding()
+        finish(encoder)
     }
 
     /// Per-head L2 clip of FP16 `x` `[rows, heads, dim]` into FP32 `out`, with
@@ -366,7 +404,7 @@ final class InklingKernels {
         encoder.setBytes(&perRow, length: 4, index: 7)
         encoder.dispatchThreadgroups(MTLSize(width: heads * taus.count, height: 1, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
-        encoder.endEncoding()
+        finish(encoder)
     }
 
     /// Writes `rows` tokens' FP32 keys (L2-clipped) and values (normalized)
@@ -393,7 +431,7 @@ final class InklingKernels {
         encoder.setBytes(&heads, length: 4, index: 9)
         encoder.dispatchThreadgroups(MTLSize(width: kvHeads, height: rows, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
-        encoder.endEncoding()
+        finish(encoder)
     }
 
     // MARK: - Short convolutions
@@ -419,7 +457,7 @@ final class InklingKernels {
         encoder.setBytes(&k, length: 4, index: 5)
         encoder.setBytes(&r, length: 4, index: 6)
         dispatch1D(encoder, pso, channels)
-        encoder.endEncoding()
+        finish(encoder)
     }
 
     /// Dynamic conv of global layers: lag weights `staticW[lag, c]` (BF16
@@ -445,7 +483,7 @@ final class InklingKernels {
         encoder.setBytes(&h, length: 4, index: 7)
         encoder.setBytes(&r, length: 4, index: 8)
         dispatch1D(encoder, convDynamic, channels)
-        encoder.endEncoding()
+        finish(encoder)
     }
 
     // MARK: - Depth attention and message gates
@@ -462,21 +500,38 @@ final class InklingKernels {
                               d: Int, rows: Int = 1) {
         precondition(count >= 1 && count <= Self.maxDepthSources)
         precondition(queryCount >= 1 && queryCount <= Self.maxDepthQueries)
+        // Scores [rows, 32] between the two dispatches; command buffers on
+        // the queue are ordered by the buffer's hazard tracking.
+        let scratchBytes = rows * 32 * MemoryLayout<Float>.stride
+        if (depthScratch?.length ?? 0) < scratchBytes {
+            depthScratch = device.makeBuffer(length: scratchBytes, options: .storageModePrivate)
+        }
+        guard let scratch = depthScratch else { missingEncoders &+= 1; return }
         guard let encoder = makeEncoder(commandBuffer) else { return }
-        var n = UInt32(count), q = UInt32(queryCount), dim = UInt32(d)
+        var n = UInt32(count), q = UInt32(queryCount), dim = UInt32(d), rowCount = UInt32(rows)
         var sStride = UInt32(sourceStride ?? d), oStride = UInt32(outStride ?? queryCount * d)
-        encoder.setComputePipelineState(depthAttention)
+        encoder.setComputePipelineState(depthScores)
         encoder.setBuffer(sources, offset: sourcesOffset, index: 0)
         encoder.setBuffer(queries, offset: queriesOffset, index: 1)
+        encoder.setBuffer(scratch, offset: 0, index: 2)
+        encoder.setBytes(&q, length: 4, index: 3)
+        encoder.setBytes(&dim, length: 4, index: 4)
+        encoder.setBytes(&sStride, length: 4, index: 5)
+        encoder.dispatchThreadgroups(MTLSize(width: count * queryCount, height: rows, depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        encoder.setComputePipelineState(depthApply)
+        encoder.setBuffer(sources, offset: sourcesOffset, index: 0)
+        encoder.setBuffer(scratch, offset: 0, index: 1)
         encoder.setBuffer(out, offset: outOffset, index: 2)
         encoder.setBytes(&n, length: 4, index: 3)
         encoder.setBytes(&q, length: 4, index: 4)
         encoder.setBytes(&dim, length: 4, index: 5)
         encoder.setBytes(&sStride, length: 4, index: 6)
         encoder.setBytes(&oStride, length: 4, index: 7)
-        encoder.dispatchThreadgroups(MTLSize(width: rows, height: 1, depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
-        encoder.endEncoding()
+        encoder.setBytes(&rowCount, length: 4, index: 8)
+        encoder.dispatchThreads(MTLSize(width: d, height: rows, depth: 1),
+                                threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        finish(encoder)
     }
 
     /// Per row: `out = (1 - tanh(Wf s)) * h + tanh(Wm s) * m` with
@@ -504,8 +559,8 @@ final class InklingKernels {
         encoder.setBytes(&r, length: 4, index: 5)
         encoder.setBytes(&e, length: 4, index: 6)
         encoder.setBytes(&strides, length: MemoryLayout<InklingGateStrides>.stride, index: 7)
-        encoder.dispatchThreadgroups(MTLSize(width: rows, height: 1, depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: 1024, height: 1, depth: 1))
+        encoder.dispatchThreadgroups(MTLSize(width: rank, height: rows, depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
         encoder.setComputePipelineState(messageApply)
         encoder.setBuffer(h, offset: hOffset, index: 0)
         encoder.setBuffer(m, offset: mOffset, index: 1)
@@ -517,8 +572,8 @@ final class InklingKernels {
         encoder.setBytes(&r, length: 4, index: 7)
         encoder.setBytes(&strides, length: MemoryLayout<InklingGateStrides>.stride, index: 8)
         encoder.setBytes(&rowCount, length: 4, index: 9)
-        dispatch1D(encoder, messageApply, rows * d)
-        encoder.endEncoding()
+        dispatch1D(encoder, messageApply, rows * d * 32)   // one simdgroup per element
+        finish(encoder)
     }
 
     // MARK: - Attention
@@ -538,7 +593,7 @@ final class InklingKernels {
         encoder.setBytes(&dr, length: 4, index: 4)
         encoder.setBytes(&r, length: 4, index: 5)
         dispatch1D(encoder, relativeBias, heads * buckets)
-        encoder.endEncoding()
+        finish(encoder)
     }
 
     /// Attention of FP32 queries `[rows, Hq, Dh]` at positions `p0 + r` over
@@ -557,11 +612,48 @@ final class InklingKernels {
         let lastPosition = p0 + rows - 1
         let span = window > 0 ? min(lastPosition + 1, window + rows - 1) : lastPosition + 1
         precondition(span <= capacity, "cache capacity \(capacity) below the attended span \(span)")
-        guard let encoder = makeEncoder(commandBuffer) else { return }
         var params = InklingAttentionParams(
             numQHeads: UInt32(qHeads), numKVHeads: UInt32(kvHeads), headDim: UInt32(headDim),
             capacity: UInt32(capacity), p0: UInt32(p0), window: UInt32(window),
             r: UInt32(buckets), scale: scale)
+        // A decode row over many keys splits them across threadgroups
+        // (about 128 keys each, at most 8 splits per head).
+        let keys = window > 0 ? min(p0 + 1, window) : p0 + 1
+        let splits = rows == 1 ? min(Self.maxAttentionSplits, keys / 128) : 1
+        if splits >= 2 {
+            let scratchBytes = qHeads * splits * (headDim + 2) * MemoryLayout<Float>.stride
+            if (attentionScratch?.length ?? 0) < scratchBytes {
+                attentionScratch = device.makeBuffer(
+                    length: qHeads * Self.maxAttentionSplits * (Self.maxHeadDim + 2) * MemoryLayout<Float>.stride,
+                    options: .storageModePrivate)
+            }
+            guard let scratch = attentionScratch else { missingEncoders &+= 1; return }
+            guard let encoder = makeEncoder(commandBuffer) else { return }
+            var splitCount = UInt32(splits), dim = UInt32(headDim)
+            encoder.setComputePipelineState(attentionPartial)
+            encoder.setBuffer(q, offset: 0, index: 0)
+            encoder.setBuffer(kCache, offset: 0, index: 1)
+            encoder.setBuffer(vCache, offset: 0, index: 2)
+            encoder.setBuffer(bias, offset: 0, index: 3)
+            encoder.setBuffer(scratch, offset: 0, index: 4)
+            encoder.setBytes(&params, length: MemoryLayout<InklingAttentionParams>.stride, index: 5)
+            encoder.setBytes(&splitCount, length: 4, index: 6)
+            let width = min(attentionPartial.maxTotalThreadsPerThreadgroup, 512)
+            encoder.dispatchThreadgroups(MTLSize(width: qHeads, height: splits, depth: 1),
+                                         threadsPerThreadgroup: MTLSize(width: width, height: 1, depth: 1))
+            encoder.setComputePipelineState(attentionCombine)
+            encoder.setBuffer(scratch, offset: 0, index: 0)
+            encoder.setBuffer(sinks, offset: 0, index: 1)
+            encoder.setBuffer(gate, offset: 0, index: 2)
+            encoder.setBuffer(out, offset: 0, index: 3)
+            encoder.setBytes(&dim, length: 4, index: 4)
+            encoder.setBytes(&splitCount, length: 4, index: 5)
+            encoder.dispatchThreadgroups(MTLSize(width: qHeads, height: 1, depth: 1),
+                                         threadsPerThreadgroup: MTLSize(width: headDim, height: 1, depth: 1))
+            finish(encoder)
+            return
+        }
+        guard let encoder = makeEncoder(commandBuffer) else { return }
         encoder.setComputePipelineState(attention)
         encoder.setBuffer(q, offset: 0, index: 0)
         encoder.setBuffer(kCache, offset: 0, index: 1)
@@ -571,9 +663,11 @@ final class InklingKernels {
         encoder.setBuffer(gate, offset: 0, index: 5)
         encoder.setBuffer(out, offset: 0, index: 6)
         encoder.setBytes(&params, length: MemoryLayout<InklingAttentionParams>.stride, index: 7)
+        // 16 simdgroups split the keys (kInklingAttentionMaxSimdgroups).
+        let width = min(attention.maxTotalThreadsPerThreadgroup, 512)
         encoder.dispatchThreadgroups(MTLSize(width: qHeads, height: rows, depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
-        encoder.endEncoding()
+                                     threadsPerThreadgroup: MTLSize(width: width, height: 1, depth: 1))
+        finish(encoder)
     }
 
     // MARK: - Helpers for the layer graph
@@ -588,7 +682,7 @@ final class InklingKernels {
         encoder.setBytes(&u, length: 4, index: 1)
         encoder.setBytes(&v, length: 4, index: 2)
         dispatch1D(encoder, maskPadded, vocab - unpadded)
-        encoder.endEncoding()
+        finish(encoder)
     }
 
     /// `out = a + b` over `count` FP32 values; `out` may be `a`.
@@ -602,7 +696,7 @@ final class InklingKernels {
         encoder.setBuffer(out, offset: 0, index: 2)
         encoder.setBytes(&n, length: 4, index: 3)
         dispatch1D(encoder, addF32, count)
-        encoder.endEncoding()
+        finish(encoder)
     }
 
     /// FP32 to FP16 for GEMV inputs.
@@ -614,7 +708,7 @@ final class InklingKernels {
         encoder.setBuffer(out, offset: 0, index: 1)
         encoder.setBytes(&n, length: 4, index: 2)
         dispatch1D(encoder, toHalf, count)
-        encoder.endEncoding()
+        finish(encoder)
     }
 
     private func dispatch1D(_ encoder: MTLComputeCommandEncoder,

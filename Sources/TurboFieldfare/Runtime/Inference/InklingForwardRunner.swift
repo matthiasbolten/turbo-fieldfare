@@ -122,7 +122,15 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
         self.maxContext = maxContext
         self.chunkTokens = chunkTokens
         self.kernels = try InklingKernels(context: context)
-        self.int4 = try DequantInt4GEMV(context: context)
+        // Constant-folded GEMVs for every decode projection shape.
+        let gemvD = cfg.hiddenSize, heads = cfg.numHeads
+        let gemvShapes: [(m: Int, n: Int)] = [
+            (heads * cfg.headDim, gemvD), (cfg.numKVHeads * cfg.headDim, gemvD),
+            (heads * ink.dRel, gemvD), (heads, gemvD),
+            (cfg.numKVHeads * ink.sconvKernelSize, gemvD), (gemvD, heads * cfg.headDim),
+            (cfg.vocabSize, gemvD),
+        ]
+        self.int4 = try DequantInt4GEMV(context: context, additionalShapes: gemvShapes)
         self.qmm = try PrefillInt4QMM(context: context)
         self.embedLookup = try EmbedLookupInt4(context: context)
 
@@ -525,6 +533,9 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
 
         let tCb1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
         let cb = try commandBuffer()
+        // Decode encodes the visit's dispatches into one serial compute
+        // encoder; prefill's QMM opens its own encoders.
+        if rows == 1 { kernels.beginSharedEncoder(cb) }
 
         // Attention input: depth attention over the blocks and rms(h).
         kernels.encodeRMSNorm(commandBuffer: cb, x: hidden, out: blocks,
@@ -673,6 +684,7 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
                              x: normedMLP, logits: routerLogits, indices: routerIndices,
                              weights: routerWeights, experts: cfg.numExperts, d: D,
                              topK: cfg.topKExperts, routeScale: Float(ink.routeScale), rows: rows)
+        kernels.endSharedEncoder()
         submit(cb)
         try drain()
         counters.cb1Nanos &+= clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - tCb1
@@ -680,11 +692,13 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
         try await runExperts(layer: L, weights: w, rows: rows)
 
         let cb2 = try commandBuffer()
+        kernels.beginSharedEncoder(cb2)
         kernels.encodeToHalf(commandBuffer: cb2, x: moeOut, out: moeHalf, count: rows * D)
         kernels.encodeShortConvStatic(commandBuffer: cb2, x: moeHalf, inputIsFloat: false,
                                       w: w.postMLPConv.buffer, wOffset: Int(w.postMLPConv.offset),
                                       state: states[3], out: postMLP, channels: D, kernel: K, rows: rows)
         kernels.encodeAdd(commandBuffer: cb2, a: residualStream, b: postMLP, out: hidden, count: rows * D)
+        kernels.endSharedEncoder()
         submit(cb2)
         return blockCount
     }
@@ -753,7 +767,8 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
     /// while the misses are read: the plan reserves the hit slots, so the
     /// misses never overwrite a slot the hit command buffer reads. Each
     /// assignment `g` writes only `acts[g]` and `partial[g]`, so the split
-    /// gives the same result as one batch.
+    /// gives the same result as one batch. Returns without waiting for the
+    /// GPU; the next visit's router wait covers these command buffers.
     private func runExpertsOverlapped(layer L: Int, weights w: LayerWeights, rows: Int,
                                       choices: [Int], plan: RoutedExpertFetchPlan) async throws {
         let K = cfg.topKExperts, D = d, F = cfg.moeIntermediateSize
@@ -800,7 +815,9 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
         if !missIndices.isEmpty {
             if !hitIndices.isEmpty {
                 let hitCB = try commandBuffer()
+                kernels.beginSharedEncoder(hitCB)
                 encodeGroup(hitCB, hitIndices, hitRange, views)
+                kernels.endSharedEncoder()
                 submit(hitCB)
                 overlappedFetches += 1
             }
@@ -811,14 +828,19 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
             tCb = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
         }
         let cb = try commandBuffer()
+        kernels.beginSharedEncoder(cb)
         if missIndices.isEmpty {
             encodeGroup(cb, hitIndices, hitRange, blobs)
         } else {
             encodeGroup(cb, missIndices, missRange, blobs)
         }
         kernels.encodeMoEReduce(commandBuffer: cb, partial: partial, out: moeOut, d: D, k: K, rows: rows)
+        kernels.endSharedEncoder()
+        // No wait: the next visit's command buffers queue behind this one
+        // and depend on its output, so the CPU next waits for the next
+        // router result. The cache slots read here are only refilled at this
+        // layer's next visit, after that wait.
         submit(cb)
-        try drain()
         counters.cb2Nanos &+= clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - tCb
     }
 
@@ -833,7 +855,14 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
     private func project(_ cb: MTLCommandBuffer, _ t: TensorView, x: MTLBuffer, y: MTLBuffer,
                          rows: Int, outFeatures: Int, inFeatures: Int) {
         let encoded: Bool
-        if rows == 1 {
+        if rows == 1, let encoder = kernels.sharedEncoder(for: cb) {
+            int4.encode(encoder: encoder,
+                        weights: t.buffer, weightsOffset: Int(t.offset),
+                        scales: t.buffer, scalesOffset: Int(t.scaleOffset),
+                        biases: t.buffer, biasesOffset: Int(t.biasOffset),
+                        x: x, y: y, m: UInt32(outFeatures), n: UInt32(inFeatures))
+            encoded = true
+        } else if rows == 1 {
             encoded = int4.encode(commandBuffer: cb,
                         weights: t.buffer, weightsOffset: Int(t.offset),
                         scales: t.buffer, scalesOffset: Int(t.scaleOffset),
