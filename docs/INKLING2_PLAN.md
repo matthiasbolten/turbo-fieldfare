@@ -565,9 +565,30 @@ Stand (29./30.11.2026, Commit `a1225b0`, MacBook Pro M3 Max, 48 GB, macOS
     I/O-Wartezeit bleibt gleich (die Überlappung versteckt GPU-Arbeit hinter
     dem Laden, nicht das Laden selbst).
   - Ruhigster Lauf: B mit 32 Slots 12,95 tok/s (cb2 17,9 s) gegenüber
-    12,85–12,88 tok/s (cb2 20,5 s) der früheren ruhigen A-Reihe, also etwa
-    2–3 % Decode-Zeit. Ein sauberer Gesamtvergleich auf ruhigem Rechner
-    steht aus.
+    12,85–12,88 tok/s (cb2 20,5 s) der früheren ruhigen A-Reihe.
+
+  Nachmessung auf ruhigem Rechner (1.12.2026, A = `1d9f97e`, B = `9004a76`,
+  gleiche Einstellungen, 12 Läufe im Wechsel). Jeder Lauf startete erst, wenn
+  die CPU in drei Proben im Abstand von 20 s zu mindestens 93 % frei war; die
+  fremde CPU-Last lag im Mittel bei 11–79 % (unter einem von 16 Kernen). Alle
+  Läufe: Exit 0, `endOfTurn`, 1.135 Token, byte-identische Antwort.
+
+  | Variante | tok/s | Mittel | cb1 | cb2 | I/O-Wartezeit |
+  | --- | --- | ---: | ---: | ---: | ---: |
+  | A, 16 Slots | 11,28 / 11,17 / 11,15 | 11,20 | 42,4–43,0 s | 21,5 s | 34,0 s |
+  | B, 16 Slots | 11,31 / 11,30 / 11,73 | 11,44 | 40,5–43,0 s | 18,2 s | 35,2 s |
+  | A, 32 Slots | 12,72 / 12,68 / 12,74 | 12,71 | 42,6–42,7 s | 20,9 s | 22,7 s |
+  | B, 32 Slots | 13,00 / 12,89 / 13,07 | 12,99 | 42,0–42,7 s | 18,0 s | 23,3 s |
+
+  - Die Überlappung spart bei beiden Slot-Zahlen etwa 2 % Decode-Zeit
+    (16 Slots: 101,4 → 99,2 s; 32 Slots: 89,3 → 87,4 s). Bei 16 Slots trägt
+    der dritte B-Lauf (11,73 tok/s, auch mit kürzerem cb1) einen Teil davon;
+    ohne ihn sind es knapp 1 %. Bei 32 Slots liegen alle drei B-Läufe über
+    allen drei A-Läufen.
+  - cb2 sinkt um 2,9–3,3 s (2,5–2,9 ms pro Token). Die I/O-Wartezeit steigt
+    dafür um 0,6–1,2 s, vermutlich weil die gleichzeitig laufenden
+    Experten-Kernels und die `pread`-Kopien um Speicherbandbreite
+    konkurrieren. cb1 bleibt unverändert.
   - Größere Anteile: cb1 (~37 ms pro Token, viele kleine Kernels und ein
     Warten am Ende jedes Visits) und das Kopieren der Fehlgriffe aus dem
     Page-Cache in die Slots (20–30 ms).
