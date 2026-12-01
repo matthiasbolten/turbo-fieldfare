@@ -71,6 +71,8 @@ final class InklingKernels {
     private let depthScores, depthApply, messageDown, messageApply: MTLComputePipelineState
     private let device: MTLDevice
     private var depthScratch: MTLBuffer?
+    private var sharedIsConcurrent = false
+    private var barrierHold = 0
     private let relativeBias, attention, attentionPartial, attentionCombine: MTLComputePipelineState
     private var attentionScratch: MTLBuffer?
     private let maskPadded, addF32, toHalf: MTLComputePipelineState
@@ -84,18 +86,53 @@ final class InklingKernels {
     /// dispatches in order, as separate encoders would.
     private var shared: (commandBuffer: ObjectIdentifier, encoder: MTLComputeCommandEncoder)?
 
-    func beginSharedEncoder(_ commandBuffer: MTLCommandBuffer) {
+    /// A concurrent shared encoder places a memory barrier after every
+    /// encode call, so dependent calls stay ordered, except inside
+    /// `concurrently`, whose calls may overlap and are followed by one
+    /// barrier.
+    func beginSharedEncoder(_ commandBuffer: MTLCommandBuffer, concurrent: Bool = false) {
         precondition(shared == nil, "a shared encoder is already open")
-        guard let encoder = commandBuffer.makeComputeCommandEncoder() else {
+        let encoder = concurrent
+            ? commandBuffer.makeComputeCommandEncoder(dispatchType: .concurrent)
+            : commandBuffer.makeComputeCommandEncoder()
+        guard let encoder else {
             missingEncoders &+= 1
             return
         }
         shared = (ObjectIdentifier(commandBuffer), encoder)
+        sharedIsConcurrent = concurrent
     }
 
     func endSharedEncoder() {
+        precondition(barrierHold == 0, "endSharedEncoder inside concurrently")
         shared?.encoder.endEncoding()
         shared = nil
+        sharedIsConcurrent = false
+    }
+
+    /// Encode calls in `body` write disjoint memory and read nothing another
+    /// of them writes, so they may run at the same time on a concurrent
+    /// shared encoder. Nesting is allowed; the outermost call ends with a
+    /// barrier.
+    func concurrently(_ body: () -> Void) {
+        barrierHold += 1
+        body()
+        barrierHold -= 1
+        if barrierHold == 0, sharedIsConcurrent, let encoder = shared?.encoder {
+            encoder.memoryBarrier(scope: .buffers)
+        }
+    }
+
+    /// For a dispatch encoded on the shared encoder outside these kernels
+    /// (the INT4 GEMV): the same barrier rule as the kernels' own calls.
+    func didEncode(on encoder: MTLComputeCommandEncoder) {
+        guard shared?.encoder === encoder else { return }
+        if sharedIsConcurrent, barrierHold == 0 { encoder.memoryBarrier(scope: .buffers) }
+    }
+
+    /// Between two dependent dispatches of one encode call.
+    private func internalBarrier(_ encoder: MTLComputeCommandEncoder) {
+        if sharedIsConcurrent, shared?.encoder === encoder { encoder.memoryBarrier(scope: .buffers) }
     }
 
     /// The open shared encoder of `commandBuffer`, if any.
@@ -105,7 +142,11 @@ final class InklingKernels {
     }
 
     private func finish(_ encoder: MTLComputeCommandEncoder) {
-        if shared?.encoder !== encoder { encoder.endEncoding() }
+        if shared?.encoder !== encoder {
+            encoder.endEncoding()
+        } else if sharedIsConcurrent, barrierHold == 0 {
+            encoder.memoryBarrier(scope: .buffers)
+        }
     }
 
     private func makeEncoder(_ commandBuffer: MTLCommandBuffer) -> MTLComputeCommandEncoder? {
@@ -311,6 +352,7 @@ final class InklingKernels {
         encoder.setBytes(&r, length: 4, index: 5)
         encoder.dispatchThreadgroups(MTLSize(width: (rows * experts + 7) / 8, height: 1, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        internalBarrier(encoder)
         encoder.setComputePipelineState(routerSelect)
         encoder.setBuffer(logits, offset: 0, index: 0)
         encoder.setBuffer(bias, offset: biasOffset, index: 1)
@@ -519,6 +561,7 @@ final class InklingKernels {
         encoder.setBytes(&sStride, length: 4, index: 5)
         encoder.dispatchThreadgroups(MTLSize(width: count * queryCount, height: rows, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        internalBarrier(encoder)
         encoder.setComputePipelineState(depthApply)
         encoder.setBuffer(sources, offset: sourcesOffset, index: 0)
         encoder.setBuffer(scratch, offset: 0, index: 1)
@@ -537,42 +580,52 @@ final class InklingKernels {
     /// Per row: `out = (1 - tanh(Wf s)) * h + tanh(Wm s) * m` with
     /// `s = down([rms(h); rms(m)])`. Rows of h, m and out are strided (in
     /// elements); `states` is FP32 scratch of `rows * rank`.
+    /// Which half of a message gate to encode: `.down` writes `states`,
+    /// `.apply` reads them; a caller splitting the two orders them itself.
+    enum MessageGateParts { case down, apply, both }
+
     func encodeMessageGate(commandBuffer: MTLCommandBuffer,
                            h: MTLBuffer, hOffset: Int = 0, hStride: Int? = nil,
                            m: MTLBuffer, mOffset: Int = 0, mStride: Int? = nil,
                            down: (buffer: MTLBuffer, offset: Int),
                            forget: (buffer: MTLBuffer, offset: Int),
                            message: (buffer: MTLBuffer, offset: Int),
-                           states: MTLBuffer,
+                           states: MTLBuffer, statesOffset: Int = 0,
                            out: MTLBuffer, outOffset: Int = 0, outStride: Int? = nil,
-                           d: Int, rank: Int, rows: Int = 1, eps: Float) {
+                           d: Int, rank: Int, rows: Int = 1, eps: Float,
+                           parts: MessageGateParts = .both) {
         guard let encoder = makeEncoder(commandBuffer) else { return }
         var dim = UInt32(d), r = UInt32(rank), e = eps, rowCount = UInt32(rows)
         var strides = InklingGateStrides(h: UInt32(hStride ?? d), m: UInt32(mStride ?? d),
                                          out: UInt32(outStride ?? d))
-        encoder.setComputePipelineState(messageDown)
-        encoder.setBuffer(h, offset: hOffset, index: 0)
-        encoder.setBuffer(m, offset: mOffset, index: 1)
-        encoder.setBuffer(down.buffer, offset: down.offset, index: 2)
-        encoder.setBuffer(states, offset: 0, index: 3)
-        encoder.setBytes(&dim, length: 4, index: 4)
-        encoder.setBytes(&r, length: 4, index: 5)
-        encoder.setBytes(&e, length: 4, index: 6)
-        encoder.setBytes(&strides, length: MemoryLayout<InklingGateStrides>.stride, index: 7)
-        encoder.dispatchThreadgroups(MTLSize(width: rank, height: rows, depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
-        encoder.setComputePipelineState(messageApply)
-        encoder.setBuffer(h, offset: hOffset, index: 0)
-        encoder.setBuffer(m, offset: mOffset, index: 1)
-        encoder.setBuffer(states, offset: 0, index: 2)
-        encoder.setBuffer(forget.buffer, offset: forget.offset, index: 3)
-        encoder.setBuffer(message.buffer, offset: message.offset, index: 4)
-        encoder.setBuffer(out, offset: outOffset, index: 5)
-        encoder.setBytes(&dim, length: 4, index: 6)
-        encoder.setBytes(&r, length: 4, index: 7)
-        encoder.setBytes(&strides, length: MemoryLayout<InklingGateStrides>.stride, index: 8)
-        encoder.setBytes(&rowCount, length: 4, index: 9)
-        dispatch1D(encoder, messageApply, rows * d * 32)   // one simdgroup per element
+        if parts != .apply {
+            encoder.setComputePipelineState(messageDown)
+            encoder.setBuffer(h, offset: hOffset, index: 0)
+            encoder.setBuffer(m, offset: mOffset, index: 1)
+            encoder.setBuffer(down.buffer, offset: down.offset, index: 2)
+            encoder.setBuffer(states, offset: statesOffset, index: 3)
+            encoder.setBytes(&dim, length: 4, index: 4)
+            encoder.setBytes(&r, length: 4, index: 5)
+            encoder.setBytes(&e, length: 4, index: 6)
+            encoder.setBytes(&strides, length: MemoryLayout<InklingGateStrides>.stride, index: 7)
+            encoder.dispatchThreadgroups(MTLSize(width: rank, height: rows, depth: 1),
+                                         threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        }
+        if parts == .both { internalBarrier(encoder) }
+        if parts != .down {
+            encoder.setComputePipelineState(messageApply)
+            encoder.setBuffer(h, offset: hOffset, index: 0)
+            encoder.setBuffer(m, offset: mOffset, index: 1)
+            encoder.setBuffer(states, offset: statesOffset, index: 2)
+            encoder.setBuffer(forget.buffer, offset: forget.offset, index: 3)
+            encoder.setBuffer(message.buffer, offset: message.offset, index: 4)
+            encoder.setBuffer(out, offset: outOffset, index: 5)
+            encoder.setBytes(&dim, length: 4, index: 6)
+            encoder.setBytes(&r, length: 4, index: 7)
+            encoder.setBytes(&strides, length: MemoryLayout<InklingGateStrides>.stride, index: 8)
+            encoder.setBytes(&rowCount, length: 4, index: 9)
+            dispatch1D(encoder, messageApply, rows * d * 32)   // one simdgroup per element
+        }
         finish(encoder)
     }
 
@@ -641,6 +694,7 @@ final class InklingKernels {
             let width = min(attentionPartial.maxTotalThreadsPerThreadgroup, 512)
             encoder.dispatchThreadgroups(MTLSize(width: qHeads, height: splits, depth: 1),
                                          threadsPerThreadgroup: MTLSize(width: width, height: 1, depth: 1))
+            internalBarrier(encoder)
             encoder.setComputePipelineState(attentionCombine)
             encoder.setBuffer(scratch, offset: 0, index: 0)
             encoder.setBuffer(sinks, offset: 0, index: 1)

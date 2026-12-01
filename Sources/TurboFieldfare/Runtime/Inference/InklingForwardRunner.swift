@@ -77,7 +77,7 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
     private let embHalf, hidden, preludeHidden, residual: MTLBuffer
     private let blocks, bank, messages, attnInputs, gated, msgStates: MTLBuffer
     private let qIn, kIn, vIn: MTLBuffer
-    private let qOut, kOut, vOut, rOut, gateOut, sinkOut, dynOut: MTLBuffer
+    private let qOut, kOut, vOut, rOut, gateOut, sinkOut, dynOut, dynOutV: MTLBuffer
     private let kConvOut, vConvOut, qClip, relClip, bias: MTLBuffer
     private let attnOut, oOut, postAttn, mlpIn, normedMLP: MTLBuffer
     private let routerLogits, routerIndices, routerWeights, assignments: MTLBuffer
@@ -303,12 +303,14 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
         blocks = try buffer(sources * rows * D * 4); bank = try buffer(sources * rows * D * 4)
         messages = try buffer(coreCount * rows * 4 * D * 4)
         attnInputs = try buffer(rows * 3 * D * 4); gated = try buffer(rows * 4 * D * 4)
-        msgStates = try buffer(rows * ink.loopGateRank * 4)
+        // One state region per attention-input gate, so the three can overlap.
+        msgStates = try buffer(3 * rows * ink.loopGateRank * 4)
         qIn = try buffer(rows * D * 2); kIn = try buffer(rows * D * 2); vIn = try buffer(rows * D * 2)
         qOut = try buffer(rows * qDim * 2); kOut = try buffer(rows * kvDim * 2)
         vOut = try buffer(rows * kvDim * 2)
         rOut = try buffer(rows * cfg.numHeads * ink.dRel * 2); gateOut = try buffer(rows * qDim * 2)
         sinkOut = try buffer(rows * cfg.numHeads * 2); dynOut = try buffer(rows * cfg.numKVHeads * K * 2)
+        dynOutV = try buffer(rows * cfg.numKVHeads * K * 2)
         kConvOut = try buffer(rows * kvDim * 4); vConvOut = try buffer(rows * kvDim * 4)
         qClip = try buffer(rows * qDim * 4); relClip = try buffer(rows * cfg.numHeads * ink.dRel * 4)
         bias = try buffer(rows * cfg.numHeads * max(ink.relExtent, cfg.slidingWindow) * 4)
@@ -535,7 +537,7 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
         let cb = try commandBuffer()
         // Decode encodes the visit's dispatches into one serial compute
         // encoder; prefill's QMM opens its own encoders.
-        if rows == 1 { kernels.beginSharedEncoder(cb) }
+        if rows == 1 { kernels.beginSharedEncoder(cb, concurrent: true) }
 
         // Attention input: depth attention over the blocks and rms(h).
         kernels.encodeRMSNorm(commandBuffer: cb, x: hidden, out: blocks,
@@ -554,27 +556,41 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
         }
         let inputs = [qIn, kIn, vIn]
         if let messageBase {
-            for j in 0..<3 {
-                let src = source(j)
-                let g = w.messageGates[j]
-                kernels.encodeMessageGate(commandBuffer: cb, h: src.buffer, hOffset: src.offset,
-                                          hStride: src.stride,
-                                          m: messages, mOffset: messageBase + j * floatRow, mStride: 4 * D,
-                                          down: view(g.down), forget: view(g.forget),
-                                          message: view(g.message), states: msgStates,
-                                          out: gated, outOffset: j * floatRow, outStride: 4 * D,
-                                          d: D, rank: ink.loopGateRank, rows: rows, eps: 1e-6)
-                kernels.encodeRMSNormToHalf(commandBuffer: cb, x: gated, xOffset: j * floatRow,
-                                            xStride: 4 * D,
-                                            gamma: view(w.inputNorms[w.global ? j : 0]),
-                                            out: inputs[j], d: D, rows: rows, eps: eps)
+            // The three gates are independent: each phase runs them together.
+            let stateBytes = rows * ink.loopGateRank * 4
+            for parts in [InklingKernels.MessageGateParts.down, .apply] {
+                kernels.concurrently {
+                    for j in 0..<3 {
+                        let src = source(j)
+                        let g = w.messageGates[j]
+                        kernels.encodeMessageGate(commandBuffer: cb, h: src.buffer, hOffset: src.offset,
+                                                  hStride: src.stride,
+                                                  m: messages, mOffset: messageBase + j * floatRow, mStride: 4 * D,
+                                                  down: view(g.down), forget: view(g.forget),
+                                                  message: view(g.message), states: msgStates,
+                                                  statesOffset: j * stateBytes,
+                                                  out: gated, outOffset: j * floatRow, outStride: 4 * D,
+                                                  d: D, rank: ink.loopGateRank, rows: rows, eps: 1e-6,
+                                                  parts: parts)
+                    }
+                }
+            }
+            kernels.concurrently {
+                for j in 0..<3 {
+                    kernels.encodeRMSNormToHalf(commandBuffer: cb, x: gated, xOffset: j * floatRow,
+                                                xStride: 4 * D,
+                                                gamma: view(w.inputNorms[w.global ? j : 0]),
+                                                out: inputs[j], d: D, rows: rows, eps: eps)
+                }
             }
         } else if w.global {
-            for j in 0..<3 {
-                let src = source(j)
-                kernels.encodeRMSNormToHalf(commandBuffer: cb, x: src.buffer, xOffset: src.offset,
-                                            xStride: src.stride, gamma: view(w.inputNorms[j]),
-                                            out: inputs[j], d: D, rows: rows, eps: eps)
+            kernels.concurrently {
+                for j in 0..<3 {
+                    let src = source(j)
+                    kernels.encodeRMSNormToHalf(commandBuffer: cb, x: src.buffer, xOffset: src.offset,
+                                                xStride: src.stride, gamma: view(w.inputNorms[j]),
+                                                out: inputs[j], d: D, rows: rows, eps: eps)
+                }
             }
         } else {
             let src = source(0)
@@ -585,56 +601,65 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
         let kInput = (messageBase != nil || w.global) ? kIn : qIn
         let vInput = (messageBase != nil || w.global) ? vIn : qIn
 
-        // Projections.
-        project(cb, w.q, x: qIn, y: qOut, rows: rows, outFeatures: qDim, inFeatures: D)
-        project(cb, w.k, x: kInput, y: kOut, rows: rows, outFeatures: kvDim, inFeatures: D)
-        project(cb, w.v, x: vInput, y: vOut, rows: rows, outFeatures: kvDim, inFeatures: D)
-        project(cb, w.r, x: qIn, y: rOut, rows: rows, outFeatures: Hq * ink.dRel, inFeatures: D)
-        project(cb, w.gate, x: qIn, y: gateOut, rows: rows, outFeatures: qDim, inFeatures: D)
-        project(cb, w.sink, x: qIn, y: sinkOut, rows: rows, outFeatures: Hq, inFeatures: D)
-
-        // Key/value short convolutions, then the cache writes.
-        let states = convStates[v]
-        if let kDyn = w.kDynProj, let vDyn = w.vDynProj {
-            project(cb, kDyn, x: kInput, y: dynOut, rows: rows, outFeatures: Hkv * K, inFeatures: D)
-            kernels.encodeShortConvDynamic(commandBuffer: cb, x: kOut, staticW: w.kConv.buffer,
-                                           staticWOffset: Int(w.kConv.offset), dyn: dynOut,
-                                           state: states[0], out: kConvOut,
-                                           channels: kvDim, kernel: K, heads: Hkv, rows: rows)
-            project(cb, vDyn, x: vInput, y: dynOut, rows: rows, outFeatures: Hkv * K, inFeatures: D)
-            kernels.encodeShortConvDynamic(commandBuffer: cb, x: vOut, staticW: w.vConv.buffer,
-                                           staticWOffset: Int(w.vConv.offset), dyn: dynOut,
-                                           state: states[1], out: vConvOut,
-                                           channels: kvDim, kernel: K, heads: Hkv, rows: rows)
-        } else {
-            kernels.encodeShortConvStatic(commandBuffer: cb, x: kOut, inputIsFloat: false,
-                                          w: w.kConv.buffer, wOffset: Int(w.kConv.offset),
-                                          state: states[0], out: kConvOut,
-                                          channels: kvDim, kernel: K, rows: rows)
-            kernels.encodeShortConvStatic(commandBuffer: cb, x: vOut, inputIsFloat: false,
-                                          w: w.vConv.buffer, wOffset: Int(w.vConv.offset),
-                                          state: states[1], out: vConvOut,
-                                          channels: kvDim, kernel: K, rows: rows)
+        // Projections (independent: each reads an input row and writes its
+        // own output).
+        kernels.concurrently {
+            project(cb, w.q, x: qIn, y: qOut, rows: rows, outFeatures: qDim, inFeatures: D)
+            project(cb, w.k, x: kInput, y: kOut, rows: rows, outFeatures: kvDim, inFeatures: D)
+            project(cb, w.v, x: vInput, y: vOut, rows: rows, outFeatures: kvDim, inFeatures: D)
+            project(cb, w.r, x: qIn, y: rOut, rows: rows, outFeatures: Hq * ink.dRel, inFeatures: D)
+            project(cb, w.gate, x: qIn, y: gateOut, rows: rows, outFeatures: qDim, inFeatures: D)
+            project(cb, w.sink, x: qIn, y: sinkOut, rows: rows, outFeatures: Hq, inFeatures: D)
+            if let kDyn = w.kDynProj, let vDyn = w.vDynProj {
+                project(cb, kDyn, x: kInput, y: dynOut, rows: rows, outFeatures: Hkv * K, inFeatures: D)
+                project(cb, vDyn, x: vInput, y: dynOutV, rows: rows, outFeatures: Hkv * K, inFeatures: D)
+            }
         }
-        let capacity = capacities[v]
-        kernels.encodeKVStore(commandBuffer: cb, k: kConvOut, v: vConvOut,
-                              kCache: kCaches[v], vCache: vCaches[v],
-                              kvHeads: Hkv, dim: hd, capacity: capacity, p0: startPosition, rows: rows,
-                              threshold: Float(ink.qkL2ClipThreshold), eps: eps)
 
-        // Queries and relative features: clip, then the global-layer temperature.
+        // Key/value short convolutions and the query/relative clips
+        // (clip, then the global-layer temperature), then the cache writes
+        // and the relative bias.
+        let states = convStates[v]
         let taus: [Float] = (0..<rows).map { r in
             guard w.global else { return 1 }
             let p = Double(startPosition + r + 1) / Double(ink.logScalingNFloor)
             return Float(1 + ink.logScalingAlpha * log(max(p, 1)))
         }
-        kernels.encodeL2Clip(commandBuffer: cb, x: qOut, scale: view(w.qClipScale), out: qClip,
-                             heads: Hq, dim: hd, threshold: Float(ink.qkL2ClipThreshold), taus: taus)
-        kernels.encodeL2Clip(commandBuffer: cb, x: rOut, scale: view(w.relClipScale), out: relClip,
-                             heads: Hq, dim: ink.dRel, threshold: Float(ink.relL2ClipThreshold), taus: taus)
-        kernels.encodeRelativeBias(commandBuffer: cb, rel: relClip, proj: w.relProj.buffer,
-                                   projOffset: Int(w.relProj.offset), bias: bias,
-                                   heads: rows * Hq, dRel: ink.dRel, buckets: w.buckets)
+        kernels.concurrently {
+            if w.kDynProj != nil, w.vDynProj != nil {
+                kernels.encodeShortConvDynamic(commandBuffer: cb, x: kOut, staticW: w.kConv.buffer,
+                                               staticWOffset: Int(w.kConv.offset), dyn: dynOut,
+                                               state: states[0], out: kConvOut,
+                                               channels: kvDim, kernel: K, heads: Hkv, rows: rows)
+                kernels.encodeShortConvDynamic(commandBuffer: cb, x: vOut, staticW: w.vConv.buffer,
+                                               staticWOffset: Int(w.vConv.offset), dyn: dynOutV,
+                                               state: states[1], out: vConvOut,
+                                               channels: kvDim, kernel: K, heads: Hkv, rows: rows)
+            } else {
+                kernels.encodeShortConvStatic(commandBuffer: cb, x: kOut, inputIsFloat: false,
+                                              w: w.kConv.buffer, wOffset: Int(w.kConv.offset),
+                                              state: states[0], out: kConvOut,
+                                              channels: kvDim, kernel: K, rows: rows)
+                kernels.encodeShortConvStatic(commandBuffer: cb, x: vOut, inputIsFloat: false,
+                                              w: w.vConv.buffer, wOffset: Int(w.vConv.offset),
+                                              state: states[1], out: vConvOut,
+                                              channels: kvDim, kernel: K, rows: rows)
+            }
+            kernels.encodeL2Clip(commandBuffer: cb, x: qOut, scale: view(w.qClipScale), out: qClip,
+                                 heads: Hq, dim: hd, threshold: Float(ink.qkL2ClipThreshold), taus: taus)
+            kernels.encodeL2Clip(commandBuffer: cb, x: rOut, scale: view(w.relClipScale), out: relClip,
+                                 heads: Hq, dim: ink.dRel, threshold: Float(ink.relL2ClipThreshold), taus: taus)
+        }
+        let capacity = capacities[v]
+        kernels.concurrently {
+            kernels.encodeKVStore(commandBuffer: cb, k: kConvOut, v: vConvOut,
+                                  kCache: kCaches[v], vCache: vCaches[v],
+                                  kvHeads: Hkv, dim: hd, capacity: capacity, p0: startPosition, rows: rows,
+                                  threshold: Float(ink.qkL2ClipThreshold), eps: eps)
+            kernels.encodeRelativeBias(commandBuffer: cb, rel: relClip, proj: w.relProj.buffer,
+                                       projOffset: Int(w.relProj.offset), bias: bias,
+                                       heads: rows * Hq, dRel: ink.dRel, buckets: w.buckets)
+        }
         kernels.encodeAttention(commandBuffer: cb, q: qClip, kCache: kCaches[v], vCache: vCaches[v],
                                 bias: bias, sinks: sinkOut, gate: gateOut, out: attnOut,
                                 qHeads: Hq, kvHeads: Hkv, headDim: hd, capacity: capacity,
@@ -861,6 +886,7 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
                         scales: t.buffer, scalesOffset: Int(t.scaleOffset),
                         biases: t.buffer, biasesOffset: Int(t.biasOffset),
                         x: x, y: y, m: UInt32(outFeatures), n: UInt32(inFeatures))
+            kernels.didEncode(on: encoder)
             encoded = true
         } else if rows == 1 {
             encoded = int4.encode(commandBuffer: cb,
