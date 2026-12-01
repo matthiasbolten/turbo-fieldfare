@@ -532,7 +532,8 @@ Stand (29./30.11.2026, Commit `a1225b0`, MacBook Pro M3 Max, 48 GB, macOS
     vollständig im Page-Cache (0 Plattenzugriffe), sodass Read-Advice hier
     ohnehin wenig bewirken könnte.
   - Entscheidung: Der Standardwert bleibt 16. 32 Slots belegen bei Inkling
-    6,3 GB Puffer und passen nicht zum 8-GB-Ziel. Auf Macs mit viel RAM sind
+    3,9 GB Puffer (16 Slots: 2,0 GB; Layer 0–19 mit 4,49 MB, Layer 20–23
+    mit 8,2 MB pro Experte) und passen nicht zum 8-GB-Ziel. Auf Macs mit viel RAM sind
     32 Slots eine sinnvolle Einstellung.
   - Nicht gemessen: kalter Cache auf kleinen Macs (ein Cache-Purge ist für
     Tests nicht erlaubt); dort können Slots und RDADVISE anders wirken.
@@ -648,6 +649,54 @@ Stand (29./30.11.2026, Commit `a1225b0`, MacBook Pro M3 Max, 48 GB, macOS
     Fehlgriffe in die Slots (~20 ms), Experten-Kernels (~12 ms, vermutlich
     nahe an der Speicherbandbreite), übrige GPU-Arbeit von cb1 (~12 ms) und
     Aufwachen nach dem Warten (~4 ms).
+- Experten-Fehlgriffe in Stücken lesen (1.12.2026, `2720d83`): Eine
+  Aufzeichnung der Experten-Auswahl eines vollen Laufs (1.206 Token), offline
+  nachgespielt, ergibt bei 16 Slots 125 Fehlgriffe pro Token mit LFU
+  (LRU 133, Belady-Optimum 88); bei 32 Slots 61 (Optimum 34). Eine bessere
+  Verdrängung brächte also höchstens ~30 %. Ein Visit verfehlt aber im Mittel
+  nur 2–3 Experten, und jeder wurde mit einem `pread` gelesen: Die Kopie aus
+  dem Page-Cache lief auf 2–3 Threads. Ein C-Mikrobenchmark (2–5 Experten
+  aus dem Page-Cache) erreichte am Stück 30–36 GB/s, in 4–8 Stücken
+  ~45 GB/s.
+  - `PreadExpertStreamer` hat den Parameter `missReadChunkBytes` (auf Seiten
+    aufgerundet; ohne Wert wie bisher ein `pread` pro Experte).
+    `executeExpertCachePlan` verteilt alle Stücke aller Fehlgriffe über
+    `concurrentPerform`. Nur Inkling setzt 512 KiB
+    (`Model.inklingMissReadChunkBytes`); Gemma und Qwen lesen unverändert,
+    weil sie hier nicht installiert sind und nicht gemessen wurden.
+  - Teilzahl, je ein Lauf mit 16 Slots: am Stück 37,5 s I/O / 15,1 tok/s;
+    2 Stücke 24,2 s / 17,8; 4 Stücke 21,0–21,3 s / 18,3–18,4; 8 Stücke
+    20,2 s / 18,8; 16 Stücke 19,9 s / 18,8. Kopieren ohne Wechsel auf eine
+    globale Queue (`DIAG_SYNC_IO`, wieder ausgebaut) war neutral.
+  - Neue Tests (`PreadExpertStreamerTests+ChunkedReads`) prüfen mit
+    positionsabhängigen Bytes, dass jedes Stück an der richtigen Stelle
+    landet (1, 2, 4, 5 und 64 Seiten pro Stück bei 5 Seiten pro Experte).
+
+  Messung auf ruhigem Rechner (1.12.2026, A = `084fb17`, B = `2720d83`,
+  gleiche Einstellungen und Wartebedingung, 12 Läufe im Wechsel; M3 Max
+  48 GB, macOS 26.7.3, Swift 6.4.2). Fremde CPU-Last im Mittel 8–84 %. Alle
+  Läufe: Exit 0, `endOfTurn`, 1.206 Token, byte-identisch mit der Antwort von
+  `0a5fa0b`.
+
+  | Variante | tok/s | Mittel | ms/Token | I/O | cb1 | Systemzeit | Spitzenspeicher |
+  | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+  | A, 16 Slots | 15,57 / 15,55 / 15,84 | 15,65 | 63,9 | 30,7 | 29,2 | 117 s | 2,9 GB |
+  | B, 16 Slots | 19,48 / 18,97 / 20,18 | 19,54 | 51,2 | 16,6 | 30,3 | 238 s | 2,9 GB |
+  | A, 32 Slots | 18,74 / 19,10 / 18,88 | 18,91 | 52,9 | 20,5 | 28,7 | 62 s | 4,9 GB |
+  | B, 32 Slots | 22,80 / 24,14 / 23,72 | 23,55 | 42,5 | 9,5 | 28,9 | 121 s | 4,9 GB |
+
+  (I/O und cb1 in ms pro Token; Systemzeit über den ganzen Prozess.)
+  - B ist bei beiden Slot-Zahlen ~25 % schneller; die I/O-Wartezeit halbiert
+    sich ungefähr. Alle B-Läufe liegen über allen A-Läufen.
+  - Die Systemzeit verdoppelt sich: Mehr Threads kopieren gleichzeitig im
+    Kernel. Bei gleicher Arbeit kostet das mehr CPU-Zeit und
+    vermutlich etwas Energie.
+  - Nicht gemessen: kalter Cache, also echtes Lesen von der SSD (kleine
+    Macs). Frühere Versuche mit geteilten Lesezugriffen bei Gemma
+    ([IO-04](experiments/summaries/01-model-install-and-expert-io.md#io-04))
+    waren dort neutral.
+  - Jetzt größter Anteil: cb1 mit ~29 ms pro Token (enthält das Warten auf
+    die Experten-Kernels, ~12 ms).
 - Offen: KL-Abweichung und Top-1-Übereinstimmung unter Teacher Forcing
   (bräuchte eine Logit-Ausgabe im Runner).
 

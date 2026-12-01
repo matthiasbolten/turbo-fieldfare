@@ -58,9 +58,10 @@ name the changed setting.
 
 ### Inkling 2 Mini measurement
 
-An Inkling 2 expert is 8.2 MB and a token makes 384 expert lookups (48 layer
-visits, 8 experts each), so each slot step of 8 costs about 1 GB of buffers
-(16 slots: 3.2 GB, 32 slots: 6.3 GB). One measurement on an M3 Max with 48 GB
+An Inkling 2 expert is 4.5 MB in layers 0–19 (NVFP4) and 8.2 MB in layers
+20–23 (MXFP8), and a token makes 384 expert lookups (48 layer visits, 8 experts
+each). Each slot step of 8 over the 24 layers therefore costs about 1 GB of
+buffers (16 slots: 2.0 GB, 32 slots: 3.9 GB). One measurement on an M3 Max with 48 GB
 (the whole model in the page cache, a seeded 1,135-token answer, two rounds):
 
 | Slots | Decode rate | Peak memory |
@@ -70,10 +71,10 @@ visits, 8 experts each), so each slot step of 8 costs about 1 GB of buffers
 | 24 | 12.2 tok/s | 3.9 GB |
 | 32 | 12.9 tok/s | 4.9 GB |
 
-These rates predate the faster attention-side decode (commit `0a5fa0b`). After
-it, three interleaved runs on the same Mac averaged 15.7 tok/s at 16 slots and
-19.0 tok/s at 32 slots, with unchanged peak memory. That seeded answer has
-1,206 tokens.
+These rates predate the faster attention-side decode (commit `0a5fa0b`) and
+the split expert-miss reads (commit `2720d83`). After both, three interleaved
+runs on the same Mac averaged 19.5 tok/s at 16 slots and 23.6 tok/s at 32
+slots, with unchanged peak memory. That seeded answer has 1,206 tokens.
 
 More slots shortened only the expert I/O wait. The Inkling runner does not
 apply RDADVISE, so `--rdadvise` has no effect for Inkling 2 Mini. A Mac that
