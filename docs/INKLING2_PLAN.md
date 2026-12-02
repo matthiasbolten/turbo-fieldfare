@@ -798,6 +798,27 @@ Stand (29./30.11.2026, Commit `a1225b0`, MacBook Pro M3 Max, 48 GB, macOS
     gibt auch den Prompt Token für Token durch den Decode-Pfad; den Prefill
     prüft der Toy-Test gegen die CPU-Referenz. Nur ein Prompt und Effort
     `none`.
+- Tempo gegenüber mlx-lm (2.12.2026, `89c2722`, gleicher Fall:
+  short-explanation, Effort `none`, greedy, je zwei Läufe nacheinander, nicht
+  im Wechsel; CPU beim Start ~84 % frei):
+
+  | Laufzeit | Decode | Spitzenspeicher |
+  | --- | --- | ---: |
+  | mlx-lm PR #2086 (`stream_generate`) | 33,5 / 29,5 tok/s | 17,5 GB |
+  | TurboFieldfare, 32 Slots | 26,4 / 26,3 tok/s | 4,9 GB |
+  | TurboFieldfare, 16 Slots | 21,2 / 21,6 tok/s | 2,9 GB |
+
+  - mlx-lm erzeugt 971 Token, TurboFieldfare 983 (die Antworten trennen sich
+    an einer knappen Stelle, siehe oben). Alle Läufe enden regulär.
+  - TurboFieldfare erreicht damit 80–90 % des Tempos von mlx-lm bei einem
+    Viertel bis einem Sechstel des Speichers. mlx-lm hält alle 16 GB
+    Gewichte resident und läuft auf Macs mit 8 oder 16 GB nicht.
+  - Beide profitieren hier davon, dass das Modell vollständig im Page-Cache
+    liegt; bei TurboFieldfare kopieren die Fehlgriffe dann nur aus dem
+    Speicher.
+  - Die Prefill-Zeit der CLI (~7,8 s für 62 Token) enthält die
+    SHA-256-Prüfung der Layer-Dateien beim ersten Zugriff und ist kein
+    Prefill-Tempo.
 
 ## 4. Reihenfolge und Commits
 
