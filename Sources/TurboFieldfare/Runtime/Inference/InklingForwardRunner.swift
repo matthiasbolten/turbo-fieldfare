@@ -938,16 +938,23 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
         unchecked.append(cb)
     }
 
-    /// Waits for every submitted command buffer and throws the first error.
+    /// Waits for every submitted command buffer, then throws the first
+    /// error. A failed buffer must not skip the waits on the ones behind it:
+    /// the caller may refill their cache slots right after this returns.
     private func drain() throws {
         let pending = unchecked
         unchecked.removeAll()
+        var firstError: Error?
         for cb in pending {
             Self.wait(cb)
-            if let error = cb.error { throw error }
-            if cb.status != .completed {
-                throw PrefillError.prefillCursorMismatch("command buffer ended with status \(cb.status.rawValue)")
+            guard firstError == nil else { continue }
+            if let error = cb.error {
+                firstError = error
+            } else if cb.status != .completed {
+                firstError = PrefillError.prefillCursorMismatch(
+                    "command buffer ended with status \(cb.status.rawValue)")
             }
         }
+        if let firstError { throw firstError }
     }
 }

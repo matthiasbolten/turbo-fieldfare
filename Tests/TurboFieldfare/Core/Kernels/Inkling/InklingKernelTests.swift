@@ -361,8 +361,11 @@ import Testing
     @Test(arguments: [(capacity: 8, position: 11, window: 8),        // sliding ring
                       (capacity: 16, position: 9, window: 0),        // linear cache
                       (capacity: 1024, position: 900, window: 0),    // split keys (7 splits)
-                      (capacity: 512, position: 1300, window: 512)]) // split sliding ring (4)
-    func relativeAttentionDecode(capacity: Int, position: Int, window: Int) throws {
+                      (capacity: 512, position: 1300, window: 512)], // split sliding ring (4)
+          [false, true])                                                // concurrent shared encoder
+    func relativeAttentionDecode(_ shape: (capacity: Int, position: Int, window: Int),
+                                 concurrent: Bool) throws {
+        let (capacity, position, window) = shape
         let qHeads = 4, kvHeads = 2, dim = 64, dRel = 6, buckets = 5
         var rng = SeededRandom(seed: UInt64(100 + capacity))
         let numKeys = window > 0 ? min(position + 1, window) : position + 1
@@ -376,7 +379,10 @@ import Testing
         let bias = try #require(ctx.device.makeBuffer(length: qHeads * buckets * 4, options: .storageModeShared))
         let out = try #require(ctx.device.makeBuffer(length: qHeads * dim * 2, options: .storageModeShared))
         let scale = 1 / sqrtf(Float(dim))
+        // The decode runner encodes both on one concurrent encoder; the
+        // barriers must order bias -> partial -> combine there.
         run { cb in
+            if concurrent { kernels.beginSharedEncoder(cb, concurrent: true) }
             kernels.encodeRelativeBias(commandBuffer: cb, rel: floatBuffer(rel), proj: bf16Buffer(proj),
                                        projOffset: 0, bias: bias, heads: qHeads, dRel: dRel, buckets: buckets)
             kernels.encodeAttention(commandBuffer: cb, q: floatBuffer(q),
@@ -385,6 +391,7 @@ import Testing
                                     out: out, qHeads: qHeads, kvHeads: kvHeads, headDim: dim,
                                     capacity: capacity, p0: position, window: window,
                                     buckets: buckets, scale: scale)
+            if concurrent { kernels.endSharedEncoder() }
         }
         var expected: [Float] = []
         for h in 0..<qHeads {
