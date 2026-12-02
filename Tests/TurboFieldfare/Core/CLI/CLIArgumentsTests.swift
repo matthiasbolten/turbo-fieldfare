@@ -77,6 +77,7 @@ import Testing
             "--temperature", "--top-k", "--top-p", "--repetition-penalty",
             "--seed", "--stop", "--quiet", "--help",
             "--rdadvise", "--expert-cache-slots", "--reasoning-effort",
+            "--score-tokens", "--logits-out",
         ]
         let words = Args.usage.split { $0.isWhitespace || $0 == "(" || $0 == ")" }
         let options = Set(words.map(String.init).filter { $0.hasPrefix("--") })
@@ -114,6 +115,27 @@ import Testing
                 "--model", "m.gturbo", "--prompt", "hi",
                 "--messages-file", "chat.json",
             ])
+        }
+    }
+
+    @Test func scoringModeNeedsBothPathsAndNoPrompt() throws {
+        let scoring = try Args.parse([
+            "--model", "m", "--score-tokens", "ids.json", "--logits-out", "out.f16",
+            "--max-context", "2048", "--expert-cache-slots", "32",
+        ])
+        #expect(scoring.scoreTokensFile == "ids.json")
+        #expect(scoring.logitsOut == "out.f16")
+        #expect(scoring.prompt == nil && scoring.messagesFile == nil)
+        #expect(scoring.maxContext == 2048 && scoring.expertCacheSlots == 32)
+        #expect(throws: ArgsError.requiredMissing("--logits-out")) {
+            try Args.parse(["--model", "m", "--score-tokens", "ids.json"])
+        }
+        #expect(throws: ArgsError.requiredMissing("--score-tokens")) {
+            try Args.parse(["--model", "m", "--prompt", "hi", "--logits-out", "out.f16"])
+        }
+        #expect(throws: ArgsError.mutuallyExclusive("--score-tokens", "--prompt")) {
+            try Args.parse(["--model", "m", "--prompt", "hi",
+                            "--score-tokens", "ids.json", "--logits-out", "out.f16"])
         }
     }
 }

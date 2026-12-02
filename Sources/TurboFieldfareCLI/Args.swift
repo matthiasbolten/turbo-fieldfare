@@ -17,6 +17,10 @@ public struct Args: Equatable, Sendable {
     public var rdadvise: String
     /// Inkling thinking effort for `--messages-file`; nil = template default.
     public var reasoningEffort: String?
+    /// Scoring mode: JSON array of token ids fed one at a time (teacher
+    /// forcing); the FP16 logits after each token go to `logitsOut`.
+    public var scoreTokensFile: String?
+    public var logitsOut: String?
 
     public init(model: String,
                 prompt: String? = nil,
@@ -32,8 +36,12 @@ public struct Args: Equatable, Sendable {
                 quiet: Bool = false,
                 expertCacheSlots: Int = 16,
                 rdadvise: String = "off",
-                reasoningEffort: String? = nil) {
+                reasoningEffort: String? = nil,
+                scoreTokensFile: String? = nil,
+                logitsOut: String? = nil) {
         self.reasoningEffort = reasoningEffort
+        self.scoreTokensFile = scoreTokensFile
+        self.logitsOut = logitsOut
         self.model = model
         self.prompt = prompt
         self.messagesFile = messagesFile
@@ -78,6 +86,7 @@ extension Args {
     TurboFieldfareCLI — Gemma 4 26B-A4B / Qwen3.6 35B-A3B / Inkling 2 Mini text generation
 
     usage: TurboFieldfareCLI --model <dir> (--prompt <string> | --messages-file <path>) [options]
+           TurboFieldfareCLI --model <dir> --score-tokens <path> --logits-out <path>
 
     required:
       --model <dir>             Path to a .gturbo model directory.
@@ -103,6 +112,13 @@ extension Args {
                                 or 0...0.99 (default high). Thinking text goes
                                 to stderr unless quiet.
       --quiet                   Suppress the timing footer.
+
+    scoring (diagnostics):
+      --score-tokens <path>     JSON array of token ids; each is fed through
+                                the decode path in order (teacher forcing).
+      --logits-out <path>       Raw FP16 logits after each token, one row of
+                                the model's vocab size per token. The final
+                                logit softcap is not applied.
       --help                    Show this message.
     """
 
@@ -122,6 +138,8 @@ extension Args {
         var expertCacheSlots = 16
         var rdadvise = "off"
         var reasoningEffort: String?
+        var scoreTokensFile: String?
+        var logitsOut: String?
 
         var index = 0
         while index < argv.count {
@@ -201,6 +219,10 @@ extension Args {
                     throw ArgsError.invalidValue(flag: flag, value: value)
                 }
                 reasoningEffort = value
+            case "--score-tokens":
+                scoreTokensFile = try takeValue(argv, &index, flag: flag)
+            case "--logits-out":
+                logitsOut = try takeValue(argv, &index, flag: flag)
             default:
                 throw ArgsError.unknownFlag(flag)
             }
@@ -210,6 +232,15 @@ extension Args {
         if prompt != nil && messagesFile != nil {
             throw ArgsError.mutuallyExclusive("--prompt", "--messages-file")
         }
+        if let scoreTokensFile {
+            if prompt != nil { throw ArgsError.mutuallyExclusive("--score-tokens", "--prompt") }
+            if messagesFile != nil { throw ArgsError.mutuallyExclusive("--score-tokens", "--messages-file") }
+            guard let logitsOut else { throw ArgsError.requiredMissing("--logits-out") }
+            return Args(model: model, maxContext: maxContext, quiet: quiet,
+                        expertCacheSlots: expertCacheSlots, rdadvise: rdadvise,
+                        scoreTokensFile: scoreTokensFile, logitsOut: logitsOut)
+        }
+        if logitsOut != nil { throw ArgsError.requiredMissing("--score-tokens") }
         if prompt == nil && messagesFile == nil { throw ArgsError.modeMissing }
         if temperature > 0, topK == nil, let topP, topP < 1 {
             throw ArgsError.invalidValue(

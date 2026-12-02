@@ -15,6 +15,10 @@ public struct RunResult: Equatable, Sendable {
 public func run(args: Args,
                 stdout: FileHandle = .standardOutput,
                 stderr: FileHandle = .standardError) async -> RunResult {
+    if let scoreTokensFile = args.scoreTokensFile, let logitsOut = args.logitsOut {
+        return await score(args: args, tokensFile: scoreTokensFile, logitsOut: logitsOut,
+                           stderr: stderr)
+    }
     do {
         let modelURL = URL(fileURLWithPath: args.model)
         let tokenizer = try await GFTokenizer.load(forModelDirectory: modelURL)
@@ -133,6 +137,62 @@ public func run(args: Args,
         return RunResult(exitCode: 0)
     } catch is CancellationError {
         stdout.write(Data("\n".utf8))
+        return RunResult(exitCode: 130)
+    } catch {
+        return errored(stderr, "\(error)", 1)
+    }
+}
+
+/// Teacher forcing: every id goes through `produce` (the decode path) at its
+/// position, and the FP16 logits after it are appended to `logitsOut`.
+private func score(args: Args, tokensFile: String, logitsOut: String,
+                   stderr: FileHandle) async -> RunResult {
+    do {
+        let data = try Data(contentsOf: URL(fileURLWithPath: tokensFile))
+        let ids = try JSONDecoder().decode([Int32].self, from: data)
+        guard !ids.isEmpty else { return errored(stderr, "empty --score-tokens", 2) }
+        guard ids.count <= args.maxContext else {
+            return errored(stderr, "context overflow: \(ids.count) tokens exceed maxContext \(args.maxContext)", 2)
+        }
+        guard MTLCreateSystemDefaultDevice() != nil else {
+            return errored(stderr, "no Metal device", 1)
+        }
+        let runtime = RuntimeConfiguration(
+            expertCacheSlots: args.expertCacheSlots,
+            rdadvisePolicy: RDAdvicePolicyMode.parse(args.rdadvise))
+        let context = try MetalContext()
+        let model = try Model.load(
+            directoryURL: URL(fileURLWithPath: args.model),
+            device: context.device,
+            streamingMode: .pread(slotCount: runtime.expertCacheSlots),
+            expertCachePolicy: runtime.modelExpertCachePolicy,
+            integrityPolicy: .fullSha256)
+        let runner = try makeForwardRunner(model: model, context: context,
+                                           maxContext: args.maxContext,
+                                           runtimeConfiguration: runtime)
+        let vocab = model.config.vocabSize
+        guard let logits = context.device.makeBuffer(length: vocab * 2, options: .storageModeShared) else {
+            return errored(stderr, "could not allocate the logits buffer", 1)
+        }
+        guard FileManager.default.createFile(atPath: logitsOut, contents: nil),
+              let out = FileHandle(forWritingAtPath: logitsOut) else {
+            return errored(stderr, "cannot write \(logitsOut)", 1)
+        }
+        defer { try? out.close() }
+        let start = Date()
+        for (position, id) in ids.enumerated() {
+            try Task.checkCancellation()
+            try await runner.produce(token: id, position: position, into: logits)
+            try out.write(contentsOf: Data(bytes: logits.contents(), count: vocab * 2))
+        }
+        if !args.quiet {
+            let seconds = Date().timeIntervalSince(start)
+            let line = "[score tokens=\(ids.count) vocab=\(vocab) softcap=\(model.config.finalLogitSoftcap) "
+                + "seconds=\(String(format: "%.2f", seconds))]\n"
+            stderr.write(Data(line.utf8))
+        }
+        return RunResult(exitCode: 0)
+    } catch is CancellationError {
         return RunResult(exitCode: 130)
     } catch {
         return errored(stderr, "\(error)", 1)

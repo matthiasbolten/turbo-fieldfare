@@ -745,8 +745,59 @@ Stand (29./30.11.2026, Commit `a1225b0`, MacBook Pro M3 Max, 48 GB, macOS
   - Bis zur Obergrenze ohne Barrieren bleibt etwa die Hälfte; der Rest von
     cb1 ist eine Kette abhängiger Schritte (Norm, Depth Attention,
     Attention, o-Projektion, Faltung, Norm, Depth Attention, Gate, Router).
-- Offen: KL-Abweichung und Top-1-Übereinstimmung unter Teacher Forcing
-  (bräuchte eine Logit-Ausgabe im Runner).
+- Review der Performance-Commits (Codex, 2.12.2026, `0a5fa0b..0ef27f7`,
+  nur Lesen): kein neuer Fehler im normalen Ablauf. Geprüft und als korrekt
+  bestätigt: disjunkte Schreibbereiche in allen `concurrently`-Gruppen,
+  innere Barrieren der Encode-Aufrufe mit zwei Dispatches, Schutz der
+  Cache-Slots ohne Warten nach den Experten (jeder Visit wartet vor dem
+  Planen; die Planung reserviert Treffer-Slots vor den Fehlgriffen; Batches
+  über `expertBatchLimit` warten weiter), Split-K an den Rändern (ungerade
+  Aufteilung, Sliding Window, Sink und Gate je einmal, Rückfall bei weniger
+  als zwei Teilen und bei `rows > 1`), Offsets und Grenzen der Stück-Lesungen,
+  Lebensdauer des gemeinsamen Encoders. Befunde und Behebung:
+  - Bug (bestand schon vorher, wiegt jetzt schwerer): `drain()` leerte die
+    Liste offener Command Buffer und brach beim ersten Fehler ab, ohne auf
+    die übrigen zu warten. Jetzt wartet es auf alle und wirft danach den
+    ersten Fehler.
+  - Testlücke: Split-K lief in den Kernel-Tests nur mit eigenen Encodern.
+    `relativeAttentionDecode` prüft jetzt jeden Fall zusätzlich auf einem
+    nebenläufigen gemeinsamen Encoder.
+- Qualitätsabgleich unter Teacher Forcing (2.12.2026, `0ef27f7` plus
+  Bewertungsmodus): `TurboFieldfareCLI --score-tokens <ids.json>
+  --logits-out <datei>` gibt jede Token-Id der Reihe nach durch den
+  Decode-Pfad und schreibt danach die FP16-Logits (ohne Softcap).
+  `Scripts/quality/mlx_score.py` erzeugt die Logits von mlx-lm PR #2086
+  (Commit `e2b5bbd3`, mlx 0.32.5) auf dem MLX-Checkpoint derselben Revision
+  in einem Durchlauf, wahlweise mit FP32-Aktivierungen (`float32`: Norm-,
+  Skalen- und Bias-Parameter in FP32, die gepackten 4-Bit-Gewichte
+  unverändert). `Scripts/quality/compare_logits.py` berechnet KL, Top-1 und
+  Top-5. Folge: die greedy-Antwort von mlx-lm auf short-explanation mit
+  Effort `none` (62 Prompt- und 971 Antwort-Token, siehe oben).
+
+  | Vergleich gegen mlx-lm FP32 | KL Mittel | KL Median | KL p99 | Top-1 | Top-5 |
+  | --- | ---: | ---: | ---: | ---: | ---: |
+  | TurboFieldfare, Antwort (971) | 0,00094 | 0,00025 | 0,0095 | 98,35 % | 97,90 % |
+  | mlx-lm BF16, Antwort (971) | 0,00249 | 0,00083 | 0,0253 | 97,94 % | 96,87 % |
+  | TurboFieldfare, Prompt (61) | 0,01197 | 0,00031 | 0,2095 | 95,08 % | 97,70 % |
+  | mlx-lm BF16, Prompt (61) | 0,01799 | 0,00344 | 0,1686 | 96,72 % | 94,75 % |
+
+  (KL in Nat, KL(Referenz ‖ Vergleich); Top-5 als mittlere Überlappung der
+  fünf besten Token.)
+  - TurboFieldfare liegt näher an der FP32-Rechnung als mlx-lm in BF16; die
+    direkte KL zwischen TurboFieldfare und mlx-lm BF16 beträgt im
+    Antwortteil 0,0029 (Top-1 98,04 %). Die mittlere NLL der Antwort-Token
+    ist praktisch gleich (FP32 0,4760, TurboFieldfare 0,4768, BF16 0,4752).
+  - Alle 19 Top-1-Abweichungen gegen FP32 liegen an knappen Stellen: Der
+    Abstand zwischen bestem und zweitbestem Token beträgt dort höchstens
+    0,126 Nat (6,6 % aller Positionen sind so knapp). Bis auf eine
+    Prompt-Position wählt TurboFieldfare dort das zweitbeste Token.
+  - Keine Verschlechterung mit der Länge: Positionen 61–255, 255–512 und
+    512–1.032 liegen bei 0,00083 / 0,00106 / 0,00093 (Split-K ab 256
+    Schlüsseln).
+  - Nicht abgedeckt: der Prefill-Pfad (QMM, Chunks) – der Bewertungsmodus
+    gibt auch den Prompt Token für Token durch den Decode-Pfad; den Prefill
+    prüft der Toy-Test gegen die CPU-Referenz. Nur ein Prompt und Effort
+    `none`.
 
 ## 4. Reihenfolge und Commits
 
