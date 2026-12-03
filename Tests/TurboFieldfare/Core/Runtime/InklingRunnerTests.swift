@@ -110,6 +110,31 @@ import Testing
         #expect(runner.continuationPosition == 0)
     }
 
+    /// The scoring mode's prefill path: every row's logits of every chunk
+    /// against the token-by-token CPU pass, including a last partial chunk.
+    @Test(arguments: [3, 7])
+    func prefillScoringWritesEveryRowsLogits(chunk: Int) async throws {
+        let toy = try InklingToy.build(seed: 0x1A4C_7017)
+        defer { try? FileManager.default.removeItem(at: toy.root) }
+        let ctx = try MetalContext()
+        let model = try Model.load(directoryURL: toy.model, device: ctx.device, expecting: InklingToy.arch)
+        let runner = try InklingForwardRunner(model: model, context: ctx, maxContext: 32, chunkTokens: chunk)
+        let tokens: [Int32] = [3, 17, 99, 42, 7, 200, 128]
+        let rowCount = InklingToy.vocab
+        let all = try #require(ctx.device.makeBuffer(length: tokens.count * rowCount * 2,
+                                                     options: .storageModeShared))
+        try await runner.scoreChunked(tokens: tokens, startPosition: 0, chunkTokens: chunk, into: all)
+        #expect(runner.continuationPosition == tokens.count)
+        let reference = InklingReference(weights: toy.weights)
+        let half = all.contents().bindMemory(to: Float16.self, capacity: tokens.count * rowCount)
+        for (position, token) in tokens.enumerated() {
+            let want = reference.step(token: Int(token), position: position)
+            let got = (0..<rowCount).map { Float(half[position * rowCount + $0]) }
+            expectClose(got, want, "row \(position) of chunk size \(chunk)")
+            #expect(got[InklingToy.unpaddedVocab...].allSatisfy { $0 == -.infinity })
+        }
+    }
+
     private func expectClose(_ got: [Float], _ want: [Float], _ label: String,
                              sourceLocation: SourceLocation = #_sourceLocation) {
         let finite = 0..<InklingToy.unpaddedVocab

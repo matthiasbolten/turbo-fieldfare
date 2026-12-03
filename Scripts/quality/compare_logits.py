@@ -53,8 +53,9 @@ def summary(name, sl):
 summary("all", slice(0, T))
 summary("prompt", slice(0, prompt_len - 1))
 summary("generated", slice(prompt_len - 1, T - 1))
-for lo, hi in ((prompt_len - 1, 255), (255, 512), (512, T - 1)):
-    if hi > lo: summary(f"pos {lo}-{hi}", slice(lo, hi))
+edges = sorted({0, T - 1, *(e for e in (128, 256, 512, 1024, 2048, 4096) if e < T - 1)})
+for lo, hi in zip(edges, edges[1:]):
+    summary(f"pos {lo}-{hi}", slice(lo, hi))
 gen = slice(prompt_len - 1, T - 1)
 print(f"generated tokens: mean NLL mlx={np.mean(nll_ref[prompt_len-1:]):.4f} tff={np.mean(nll_tff[prompt_len-1:]):.4f}")
 worst = np.argsort(-kl)[:8]

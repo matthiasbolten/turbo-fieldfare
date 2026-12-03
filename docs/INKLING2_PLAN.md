@@ -794,10 +794,38 @@ Stand (29./30.11.2026, Commit `a1225b0`, MacBook Pro M3 Max, 48 GB, macOS
   - Keine Verschlechterung mit der Länge: Positionen 61–255, 255–512 und
     512–1.032 liegen bei 0,00083 / 0,00106 / 0,00093 (Split-K ab 256
     Schlüsseln).
-  - Nicht abgedeckt: der Prefill-Pfad (QMM, Chunks) – der Bewertungsmodus
-    gibt auch den Prompt Token für Token durch den Decode-Pfad; den Prefill
-    prüft der Toy-Test gegen die CPU-Referenz. Nur ein Prompt und Effort
-    `none`.
+  - Erweiterung (3.12.2026): `--score-prefill` gibt die Ids stattdessen in
+    Chunks zu 128 Zeilen durch den Prefill-Pfad (QMM, gruppierte Experten,
+    mehrzeilige Attention und Convs) und schreibt die Logits jeder Zeile;
+    ein Toy-Test vergleicht jede Zeile mit der CPU-Referenz. Drei weitere
+    greedy-Antworten von mlx-lm aus `docs/benchmark-prompts/real-generation-v1`
+    (`Scripts/quality/mlx_reference.py`), 32 Slots, KL der Antwort-Token
+    gegen mlx-lm FP32:
+
+    | Fall (Prompt / Antwort) | TFF Decode | TFF Prefill | mlx-lm BF16 |
+    | --- | ---: | ---: | ---: |
+    | short-explanation, `none` (62 / 971) | 0,00094 | 0,00081 | 0,00249 |
+    | medium-review, `none` (464 / 1.500, abgeschnitten) | 0,00126 | 0,00151 | 0,00297 |
+    | long-synthesis, `none` (3.250 / 800, abgeschnitten) | 0,00237 | 0,00299 | 0,00368 |
+    | short-explanation, `high` (64 / 2.160 mit Denkteil) | 0,00036 | 0,00048 | 0,00177 |
+
+    Top-1 im Antwortteil liegt für beide Pfade bei 98,3–99,4 % (BF16:
+    96,9–99,0 %), die mittlere NLL der Antwort-Token von TFF weicht höchstens um
+    0,0021 Nat von FP32 ab. TurboFieldfare liegt in jedem Fall und in beiden
+    Pfaden näher an der FP32-Rechnung als mlx-lm in BF16.
+  - Prompt-Positionen langer Prompts sind dagegen numerisch instabil: Bei
+    long-synthesis liegt die KL über die Prompt-Positionen bei 0,45 (mlx-lm
+    BF16), 0,30 (TFF Decode) und 0,37 (TFF Prefill) gegen FP32, und auch TFF
+    Prefill gegen BF16 bei 0,48. Zwei FP32-Läufe von mlx-lm, die sich nur in
+    der Chunk-Größe (256 gegen 64) unterscheiden, weichen dort schon um
+    bis zu 3,3 Nat ab (Mittel 0,0087), im Antwortteil dagegen nur um 0,00004.
+    An einzelnen Stellen im Nutzertext sagt selbst FP32 unsinnige Token
+    voraus (etwa `<|content_thinking|>`). Die Ausgaben an Nutzertext-
+    Positionen sind damit kein Maßstab; sie gehen in keine Generierung ein,
+    und die Antwort, die über den KV-Cache vom ganzen Prompt abhängt, stimmt
+    eng überein.
+  - Nicht abgedeckt: kalter Page-Cache, andere Effort-Stufen als `none` und
+    `high`, Kontexte über 4.050 Token.
 - Tempo gegenüber mlx-lm (2.12.2026, `89c2722`, gleicher Fall:
   short-explanation, Effort `none`, greedy, je zwei Läufe nacheinander, nicht
   im Wechsel; CPU beim Start ~84 % frei):

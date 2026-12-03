@@ -77,7 +77,7 @@ import Testing
             "--temperature", "--top-k", "--top-p", "--repetition-penalty",
             "--seed", "--stop", "--quiet", "--help",
             "--rdadvise", "--expert-cache-slots", "--reasoning-effort",
-            "--score-tokens", "--logits-out",
+            "--score-tokens", "--logits-out", "--score-prefill",
         ]
         let words = Args.usage.split { $0.isWhitespace || $0 == "(" || $0 == ")" }
         let options = Set(words.map(String.init).filter { $0.hasPrefix("--") })
@@ -127,6 +127,14 @@ import Testing
         #expect(scoring.logitsOut == "out.f16")
         #expect(scoring.prompt == nil && scoring.messagesFile == nil)
         #expect(scoring.maxContext == 2048 && scoring.expertCacheSlots == 32)
+        #expect(!scoring.scorePrefill)
+        let prefill = try Args.parse([
+            "--model", "m", "--score-tokens", "ids.json", "--logits-out", "out.f16", "--score-prefill",
+        ])
+        #expect(prefill.scorePrefill)
+        #expect(throws: ArgsError.requiredMissing("--score-tokens")) {
+            try Args.parse(["--model", "m", "--prompt", "hi", "--score-prefill"])
+        }
         #expect(throws: ArgsError.requiredMissing("--logits-out")) {
             try Args.parse(["--model", "m", "--score-tokens", "ids.json"])
         }

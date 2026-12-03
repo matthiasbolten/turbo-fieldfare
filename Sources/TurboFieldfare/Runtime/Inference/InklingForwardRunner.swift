@@ -402,11 +402,37 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
         return PrefillResult(newPosition: cursor, seed: .logitsWritten)
     }
 
+    /// Diagnostics: runs `tokens` through the prefill path in chunks of up
+    /// to `chunkTokens` rows and writes the FP16 logits after every token
+    /// (`tokens.count` rows of `vocabSize` values) to `logits`, as a decode
+    /// step would for each of them.
+    public func scoreChunked(tokens: [Int32], startPosition: Int, chunkTokens limit: Int,
+                             into logits: MTLBuffer) async throws {
+        let rowBytes = cfg.vocabSize * 2
+        precondition(limit >= 1 && limit <= chunkTokens)
+        precondition(logits.length >= tokens.count * rowBytes)
+        guard let rowScratch = ctx.device.makeBuffer(length: rowBytes, options: .storageModeShared),
+              let chunkLogits = ctx.device.makeBuffer(length: limit * rowBytes, options: .storageModeShared)
+        else { throw PrefillError.prefillCursorMismatch("could not allocate the scoring buffers") }
+        var done = 0
+        while done < tokens.count {
+            try Task.checkCancellation()
+            let chunk = Array(tokens[done..<min(done + limit, tokens.count)])
+            try await step(tokens: chunk, startPosition: startPosition + done,
+                           logits: chunkLogits, everyRow: rowScratch)
+            logits.contents().advanced(by: done * rowBytes)
+                .copyMemory(from: chunkLogits.contents(), byteCount: chunk.count * rowBytes)
+            done += chunk.count
+        }
+    }
+
     // MARK: - Step
 
     /// Runs `tokens` at positions `startPosition...`; writes the FP16 logits
-    /// of the last row when `logits` is given.
-    private func step(tokens: [Int32], startPosition: Int, logits: MTLBuffer?) async throws {
+    /// of the last row when `logits` is given. With `everyRow` (a scratch of
+    /// one logit row) it writes the logits of every row, row after row.
+    private func step(tokens: [Int32], startPosition: Int, logits: MTLBuffer?,
+                      everyRow: MTLBuffer? = nil) async throws {
         let rows = tokens.count
         precondition(rows >= 1 && rows <= chunkTokens)
         guard !inconsistent else { throw inconsistentError() }
@@ -465,20 +491,21 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
 
         if let logits {
             let tHead = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
-            let last = rows - 1
             cb = try commandBuffer()
-            kernels.encodeRMSNorm(commandBuffer: cb, x: hidden, xOffset: last * floatRow, out: blocks,
-                                  outOffset: (blockCount * blockStride + last * D) * 4, d: D, eps: 1e-6)
-            kernels.encodeDepthAttention(commandBuffer: cb, sources: blocks,
-                                         sourcesOffset: last * floatRow, count: blockCount + 1,
-                                         sourceStride: blockStride,
-                                         queries: finalQuery.buffer, queriesOffset: Int(finalQuery.offset),
-                                         queryCount: 1, out: finalHidden, d: D)
-            kernels.encodeRMSNormToHalf(commandBuffer: cb, x: finalHidden, gamma: view(finalNorm),
-                                        out: finalHalf, d: D, eps: eps)
-            project(cb, lmHead, x: finalHalf, y: logits, rows: 1, outFeatures: cfg.vocabSize, inFeatures: D)
-            kernels.encodeMaskPaddedLogits(commandBuffer: cb, logits: logits,
-                                           unpadded: ink.unpaddedVocabSize, vocab: cfg.vocabSize)
+            if let everyRow {
+                // Row by row through the decode head; each row's logits are
+                // copied out before the next row reuses the head scratch.
+                let rowBytes = cfg.vocabSize * 2
+                for row in 0..<rows {
+                    encodeHead(cb, row: row, blockCount: blockCount, blockStride: blockStride, into: everyRow)
+                    let blit = try blitEncoder(cb)
+                    blit.copy(from: everyRow, sourceOffset: 0, to: logits,
+                              destinationOffset: row * rowBytes, size: rowBytes)
+                    blit.endEncoding()
+                }
+            } else {
+                encodeHead(cb, row: rows - 1, blockCount: blockCount, blockStride: blockStride, into: logits)
+            }
             submit(cb)
             try drain()
             counters.headNanos &+= clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - tHead
@@ -490,6 +517,25 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
         }
         position = startPosition + rows
         inconsistent = false
+    }
+
+    /// Final norm, depth attention over the recorded blocks, output norm and
+    /// LM head for one row of the current step.
+    private func encodeHead(_ cb: MTLCommandBuffer, row: Int, blockCount: Int, blockStride: Int,
+                            into logits: MTLBuffer) {
+        let D = d
+        kernels.encodeRMSNorm(commandBuffer: cb, x: hidden, xOffset: row * floatRow, out: blocks,
+                              outOffset: (blockCount * blockStride + row * D) * 4, d: D, eps: 1e-6)
+        kernels.encodeDepthAttention(commandBuffer: cb, sources: blocks,
+                                     sourcesOffset: row * floatRow, count: blockCount + 1,
+                                     sourceStride: blockStride,
+                                     queries: finalQuery.buffer, queriesOffset: Int(finalQuery.offset),
+                                     queryCount: 1, out: finalHidden, d: D)
+        kernels.encodeRMSNormToHalf(commandBuffer: cb, x: finalHidden, gamma: view(finalNorm),
+                                    out: finalHalf, d: D, eps: Float(ink.rmsNormEps))
+        project(cb, lmHead, x: finalHalf, y: logits, rows: 1, outFeatures: cfg.vocabSize, inFeatures: D)
+        kernels.encodeMaskPaddedLogits(commandBuffer: cb, logits: logits,
+                                       unpadded: ink.unpaddedVocabSize, vocab: cfg.vocabSize)
     }
 
     /// Bank for the next pass, per row: the blocks recorded after the previous

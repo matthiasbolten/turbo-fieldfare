@@ -21,6 +21,8 @@ public struct Args: Equatable, Sendable {
     /// forcing); the FP16 logits after each token go to `logitsOut`.
     public var scoreTokensFile: String?
     public var logitsOut: String?
+    /// Scoring through the chunked prefill path instead of the decode path.
+    public var scorePrefill: Bool
 
     public init(model: String,
                 prompt: String? = nil,
@@ -38,7 +40,9 @@ public struct Args: Equatable, Sendable {
                 rdadvise: String = "off",
                 reasoningEffort: String? = nil,
                 scoreTokensFile: String? = nil,
-                logitsOut: String? = nil) {
+                logitsOut: String? = nil,
+                scorePrefill: Bool = false) {
+        self.scorePrefill = scorePrefill
         self.reasoningEffort = reasoningEffort
         self.scoreTokensFile = scoreTokensFile
         self.logitsOut = logitsOut
@@ -86,7 +90,7 @@ extension Args {
     TurboFieldfareCLI — Gemma 4 26B-A4B / Qwen3.6 35B-A3B / Inkling 2 Mini text generation
 
     usage: TurboFieldfareCLI --model <dir> (--prompt <string> | --messages-file <path>) [options]
-           TurboFieldfareCLI --model <dir> --score-tokens <path> --logits-out <path>
+           TurboFieldfareCLI --model <dir> --score-tokens <path> --logits-out <path> [--score-prefill]
 
     required:
       --model <dir>             Path to a .gturbo model directory.
@@ -119,6 +123,8 @@ extension Args {
       --logits-out <path>       Raw FP16 logits after each token, one row of
                                 the model's vocab size per token. The final
                                 logit softcap is not applied.
+      --score-prefill           Feed the ids through the chunked prefill
+                                path instead (Inkling 2 Mini only).
       --help                    Show this message.
     """
 
@@ -140,6 +146,7 @@ extension Args {
         var reasoningEffort: String?
         var scoreTokensFile: String?
         var logitsOut: String?
+        var scorePrefill = false
 
         var index = 0
         while index < argv.count {
@@ -223,6 +230,9 @@ extension Args {
                 scoreTokensFile = try takeValue(argv, &index, flag: flag)
             case "--logits-out":
                 logitsOut = try takeValue(argv, &index, flag: flag)
+            case "--score-prefill":
+                scorePrefill = true
+                index += 1
             default:
                 throw ArgsError.unknownFlag(flag)
             }
@@ -238,9 +248,10 @@ extension Args {
             guard let logitsOut else { throw ArgsError.requiredMissing("--logits-out") }
             return Args(model: model, maxContext: maxContext, quiet: quiet,
                         expertCacheSlots: expertCacheSlots, rdadvise: rdadvise,
-                        scoreTokensFile: scoreTokensFile, logitsOut: logitsOut)
+                        scoreTokensFile: scoreTokensFile, logitsOut: logitsOut,
+                        scorePrefill: scorePrefill)
         }
-        if logitsOut != nil { throw ArgsError.requiredMissing("--score-tokens") }
+        if logitsOut != nil || scorePrefill { throw ArgsError.requiredMissing("--score-tokens") }
         if prompt == nil && messagesFile == nil { throw ArgsError.modeMissing }
         if temperature > 0, topK == nil, let topP, topP < 1 {
             throw ArgsError.invalidValue(

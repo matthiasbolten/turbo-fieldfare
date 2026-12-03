@@ -180,14 +180,30 @@ private func score(args: Args, tokensFile: String, logitsOut: String,
         }
         defer { try? out.close() }
         let start = Date()
-        for (position, id) in ids.enumerated() {
-            try Task.checkCancellation()
-            try await runner.produce(token: id, position: position, into: logits)
-            try out.write(contentsOf: Data(bytes: logits.contents(), count: vocab * 2))
+        var path = "decode"
+        if args.scorePrefill {
+            guard let inkling = runner as? InklingForwardRunner else {
+                return errored(stderr, "--score-prefill supports Inkling 2 Mini only", 2)
+            }
+            let chunk = min(runtime.prefillChunkTokens, inkling.chunkTokens)
+            path = "prefill chunk=\(chunk)"
+            guard let all = context.device.makeBuffer(length: ids.count * vocab * 2,
+                                                      options: .storageModeShared) else {
+                return errored(stderr, "could not allocate the logits buffer", 1)
+            }
+            try await inkling.scoreChunked(tokens: ids, startPosition: 0, chunkTokens: chunk, into: all)
+            try out.write(contentsOf: Data(bytesNoCopy: all.contents(), count: ids.count * vocab * 2,
+                                           deallocator: .none))
+        } else {
+            for (position, id) in ids.enumerated() {
+                try Task.checkCancellation()
+                try await runner.produce(token: id, position: position, into: logits)
+                try out.write(contentsOf: Data(bytes: logits.contents(), count: vocab * 2))
+            }
         }
         if !args.quiet {
             let seconds = Date().timeIntervalSince(start)
-            let line = "[score tokens=\(ids.count) vocab=\(vocab) softcap=\(model.config.finalLogitSoftcap) "
+            let line = "[score path=\(path) tokens=\(ids.count) vocab=\(vocab) softcap=\(model.config.finalLogitSoftcap) "
                 + "seconds=\(String(format: "%.2f", seconds))]\n"
             stderr.write(Data(line.utf8))
         }
