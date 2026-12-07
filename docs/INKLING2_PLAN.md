@@ -937,8 +937,24 @@ Stand (29./30.11.2026, Commit `a1225b0`, MacBook Pro M3 Max, 48 GB, macOS
       0,00004.
     - Der höhere Prefill-Wert von B liegt damit in der Streuung. Ein
       systematischer Verlust ist nicht erkennbar: Top-1 bleibt gleich, und
-      die NLL weicht um höchstens 0,0011 von FP32 ab. Gemessen ist aber nur
-      dieser eine Fall.
+      die NLL weicht um höchstens 0,0011 von FP32 ab.
+    - Zweiter Fall: medium-review mit Effort `none`, 464 Prompt-Ids und
+      1.500 Antwort-Ids, abgeschnitten. Die mlx-Referenz ist neu erzeugt.
+      Die Werte gelten für den Antwortteil:
+
+      | Pfad | KL Mittel | KL Median | Top-1 | NLL (FP32 0,4311) |
+      | --- | ---: | ---: | ---: | ---: |
+      | Decode A | 0,00126 | 0,00033 | 98,73 % | 0,4307 |
+      | Decode B | 0,00123 | 0,00033 | 98,73 % | 0,4308 |
+      | Prefill A | 0,00151 | 0,00041 | 98,27 % | 0,4311 |
+      | Prefill B | 0,00138 | 0,00036 | 98,07 % | 0,4317 |
+
+      - Decode A und Prefill A treffen die Werte vom 3.12. genau.
+      - Hier liegt Prefill B näher an FP32 als Prefill A. Damit ist der
+        erste Fall bestätigt: Die neuen Kernels ändern die Qualität nicht
+        messbar.
+      - Die Varianten untereinander liegen wieder bei 0,0011–0,0016 KL im
+        Antwortteil.
 
 ## 4. Reihenfolge und Commits
 
