@@ -906,6 +906,39 @@ Stand (29./30.11.2026, Commit `a1225b0`, MacBook Pro M3 Max, 48 GB, macOS
     - Der Vergleich gegen die Per-Token-Kernels (`groupedExpertsEqualPerTokenExperts`)
       deckt jetzt auch eine breite Form mit mehreren, ungleichen Durchläufen
       pro Lane ab. Die Abweichung bleibt dort unter 1e-4 relativ.
+  - Teacher Forcing (7.12.2026): Fall short-explanation mit Effort `none`,
+    62 + 971 Ids. Referenz ist mlx-lm FP32, neu erzeugt und unverändert
+    zum 2.12. A ist `0235161`, B ist `2df84a3`. Die Werte gelten für den
+    Antwortteil:
+
+    | Pfad | KL Mittel | KL Median | Top-1 | NLL (FP32 0,4760) |
+    | --- | ---: | ---: | ---: | ---: |
+    | Decode A | 0,00094 | 0,00025 | 98,35 % | 0,4768 |
+    | Decode B | 0,00091 | 0,00025 | 98,66 % | 0,4771 |
+    | Prefill A | 0,00081 | 0,00021 | 98,76 % | 0,4758 |
+    | Prefill B | 0,00150 | 0,00038 | 98,76 % | 0,4771 |
+
+    - Decode A reproduziert den Wert vom 2.12. genau, die Referenz ist also
+      dieselbe.
+    - Die Varianten untereinander liegen so weit auseinander wie jede von
+      FP32, gemessen als KL im Antwortteil:
+
+      | Paar | KL im Antwortteil |
+      | --- | ---: |
+      | Decode A gegen B | 0,00090 |
+      | Prefill A gegen B | 0,00135 |
+      | Decode gegen Prefill, A | 0,00101 |
+      | Decode gegen Prefill, B | 0,00129 |
+
+    - Die neuen Kernels rechnen dasselbe in FP32, nur in anderer
+      Summationsreihenfolge. Über die FP16-Aktivierungen und 24 Layer
+      wächst das zu einer Streuung von etwa 0,001 Nat an. Zum Vergleich:
+      mlx-lm in FP32 streut bei anderer Chunk-Größe im Antwortteil nur um
+      0,00004.
+    - Der höhere Prefill-Wert von B liegt damit in der Streuung. Ein
+      systematischer Verlust ist nicht erkennbar: Top-1 bleibt gleich, und
+      die NLL weicht um höchstens 0,0011 von FP32 ab. Gemessen ist aber nur
+      dieser eine Fall.
 
 ## 4. Reihenfolge und Commits
 
