@@ -163,9 +163,9 @@ final class InklingKernels {
         gateUpMXFP8 = try context.pipeline("inkling_expert_gate_up_mxfp8")
         downNVFP4 = try context.pipeline("inkling_expert_down_nvfp4")
         downMXFP8 = try context.pipeline("inkling_expert_down_mxfp8")
-        groupedGateUpNVFP4 = try context.pipeline("inkling_expert_gate_up_grouped_nvfp4")
+        groupedGateUpNVFP4 = try context.pipeline("inkling_expert_gate_up_grouped_nvfp4_l16")
         groupedGateUpMXFP8 = try context.pipeline("inkling_expert_gate_up_grouped_mxfp8")
-        groupedDownNVFP4 = try context.pipeline("inkling_expert_down_grouped_nvfp4")
+        groupedDownNVFP4 = try context.pipeline("inkling_expert_down_grouped_nvfp4_quad")
         groupedDownMXFP8 = try context.pipeline("inkling_expert_down_grouped_mxfp8")
         moeReduce = try context.pipeline("inkling_moe_reduce")
         routerLogits = try context.pipeline("inkling_router_logits")
@@ -267,7 +267,11 @@ final class InklingKernels {
         encoder.setBuffer(acts, offset: 0, index: 3)
         encoder.setBuffer(assignments, offset: assignmentsOffset, index: 4)
         encoder.setBytes(&params, length: MemoryLayout<InklingGroupedParams>.stride, index: 5)
-        encoder.dispatchThreadgroups(MTLSize(width: (count * f + 7) / 8, height: 1, depth: 1),
+        // Gate/up pairs per threadgroup of eight SIMD groups: NVFP4 gives each
+        // weight row 16 lanes (one pair per SIMD group), MXFP8 a SIMD group.
+        let pairsPerThreadgroup = 8
+        encoder.dispatchThreadgroups(MTLSize(width: (count * f + pairsPerThreadgroup - 1) / pairsPerThreadgroup,
+                                             height: 1, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
         finish(encoder)
     }
@@ -293,7 +297,10 @@ final class InklingKernels {
         encoder.setBuffer(partial, offset: 0, index: 4)
         encoder.setBuffer(assignments, offset: assignmentsOffset, index: 5)
         encoder.setBytes(&params, length: MemoryLayout<InklingGroupedParams>.stride, index: 6)
-        encoder.dispatchThreadgroups(MTLSize(width: (count * d + 7) / 8, height: 1, depth: 1),
+        // NVFP4: four rows per SIMD group (eight lanes per row); MXFP8: one.
+        let rowsPerThreadgroup = format.mode == .nvfp4 ? 32 : 8
+        encoder.dispatchThreadgroups(MTLSize(width: (count * d + rowsPerThreadgroup - 1) / rowsPerThreadgroup,
+                                             height: 1, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
         finish(encoder)
     }

@@ -864,6 +864,48 @@ Stand (29./30.11.2026, Commit `a1225b0`, MacBook Pro M3 Max, 48 GB, macOS
   - Die Prefill-Zeit der CLI (~7,8 s für 62 Token) enthält die
     SHA-256-Prüfung der Layer-Dateien beim ersten Zugriff und ist kein
     Prefill-Tempo.
+- NVFP4-Expert-Kernels für Decode (7.12.2026, Basis `0235161`):
+  - NVFP4-Zeilen sind kurz (gate/up 144 Chunks zu 16 Werten, down 72).
+    Eine SIMD-Gruppe pro Zeile ließ die meisten Lanes leer laufen.
+    `inkling_expert_gate_up_grouped_nvfp4_l16` gibt jedem gate/up-Paar
+    16 Lanes, `inkling_expert_down_grouped_nvfp4_quad` jeder down-Zeile
+    8 Lanes. MXFP8 bleibt unverändert, es lag schon bei ~346 GB/s.
+  - Eine Dekodierung von E2M1 über Bitoperationen statt Tabelle war
+    langsamer (down 42 statt 37 µs) und wurde verworfen.
+  - Mikrobenchmark `InklingExpertKernelBenchmark` (nur mit
+    `TURBO_FIELDFARE_INKLING_EXPERT_BENCH=1`). Gemessen wurde die GPU-Zeit
+    pro Besuch mit 8 Experten aus einem Pool größer als der Systemcache,
+    jeweils als Median über 8 Runden:
+
+    | NVFP4 pro Besuch | vorher | nachher |
+    | --- | ---: | ---: |
+    | down | 50–51 µs (238 GB/s) | 37–39 µs (~315 GB/s) |
+    | gate/up + down + Reduktion | 124–125 µs | 107–111 µs |
+    | 1 Experte (typischer Fehlgriff bei 32 Slots) | 26 µs | 26–28 µs |
+
+    Bei 44 NVFP4-Besuchen pro Token macht das rechnerisch 0,6–0,8 ms pro
+    Token.
+  - Decode-A/B: Fall short-explanation mit Seed 20260721 und RDADVISE aus.
+    A und B liefen im Wechsel, je drei Läufe pro Variante und Slot-Zahl, nur
+    nach drei Proben mit mindestens 93 % freier CPU:
+
+    | Slots | cb1 pro Token A / B | Decode A / B (Median) |
+    | ---: | ---: | ---: |
+    | 16 | 30,3 / 29,0 ms | 13,4 / 15,8 tok/s |
+    | 32 | 28,4 / 27,8 ms | 19,3 / 19,1 tok/s |
+
+    - Die GPU-Arbeit pro Token sinkt um 0,6–1,3 ms, das passt zum
+      Mikrobenchmark.
+    - Im Decode-Tempo ist der Unterschied nicht messbar: Während der Messung
+      liefen ein Arq-Backup, `mediaanalysisd` und `CGPDFService`, und die
+      Wartezeit auf Experten-I/O schwankte von Lauf zu Lauf um bis zu 40 %.
+      Alle Raten liegen deshalb unter denen vom 2.12.
+    - Innerhalb einer Variante sind die Antworten über alle Läufe und
+      Slot-Zahlen identisch. A (1.206 Token) und B (1.295 Token) trennen
+      sich, weil sich die Summationsreihenfolge geändert hat.
+    - Der Vergleich gegen die Per-Token-Kernels (`groupedExpertsEqualPerTokenExperts`)
+      deckt jetzt auch eine breite Form mit mehreren, ungleichen Durchläufen
+      pro Lane ab. Die Abweichung bleibt dort unter 1e-4 relativ.
 
 ## 4. Reihenfolge und Commits
 

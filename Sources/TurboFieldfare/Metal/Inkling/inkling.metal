@@ -992,6 +992,149 @@ static inline void inkling_grouped_down_body(device const InklingRoutedBlobs& ro
     if (lane == 0) partial[a.x * p.D + d] = weights[a.x] * value;
 }
 
+// NVFP4 down rows are short (F / 2 bytes, 576 at F = 1152), so one SIMD group
+// per row leaves most lanes idle in the last pass. Here eight lanes share a
+// row and a SIMD group covers four rows: every lane walks the same number of
+// 8-byte chunks and the reduction takes three shuffles. Rows past the end
+// still take part in the shuffles and write nothing.
+constant constexpr uint kInklingDownLanesPerRow = 8;
+
+static inline void inkling_grouped_down_nvfp4_quad(device const InklingRoutedBlobs& routed,
+                                                   constant InklingExpertOffsets& off,
+                                                   device const half* acts,
+                                                   device const float* weights,
+                                                   device float* partial,
+                                                   device const uint2* assign,
+                                                   constant InklingGroupedParams& p,
+                                                   uint sgid, uint lane) {
+    const uint row = sgid * (32u / kInklingDownLanesPerRow) + lane / kInklingDownLanesPerRow;
+    const uint sub = lane % kInklingDownLanesPerRow;
+    const bool valid = row < p.count * p.D;
+    float acc = 0.0f;
+    uint2 a = uint2(0u);
+    uint d = 0u;
+    device const uint8_t* base = routed.blob[0];
+    if (valid) {
+        a = assign[row / p.D];
+        d = row % p.D;
+        base = routed.blob[a.y];
+        const uint N = p.F;
+        const uint chunks = N / 16u;
+        device const uint2* w = (device const uint2*)(base + off.down_w + d * (N / 2u));
+        device const uint8_t* s = base + off.down_s + d * chunks;
+        device const half* x = acts + a.x * p.F;
+        for (uint c = sub; c < chunks; c += kInklingDownLanesPerRow) {
+            const uint2 words = w[c];
+            device const half4* xv = (device const half4*)(x + c * 16u);
+            float dot = 0.0f;
+            for (uint q = 0; q < 4u; ++q) {
+                const uint word = (q < 2u) ? words.x : words.y;
+                const uint shift = (q & 1u) * 16u;
+                const half4 xs = xv[q];
+                dot = fma(inkling_e2m1(word >> shift), float(xs.x), dot);
+                dot = fma(inkling_e2m1(word >> (shift + 4u)), float(xs.y), dot);
+                dot = fma(inkling_e2m1(word >> (shift + 8u)), float(xs.z), dot);
+                dot = fma(inkling_e2m1(word >> (shift + 12u)), float(xs.w), dot);
+            }
+            acc = fma(inkling_e4m3(s[c]), dot, acc);
+        }
+    }
+    acc += simd_shuffle_xor(acc, 4u);
+    acc += simd_shuffle_xor(acc, 2u);
+    acc += simd_shuffle_xor(acc, 1u);
+    if (valid && sub == 0u) {
+        const float global = *(device const float*)(base + off.down_g);
+        partial[a.x * p.D + d] = weights[a.x] * (acc * (global / kInklingNVFP4GlobalDivisor));
+    }
+}
+
+kernel void inkling_expert_down_grouped_nvfp4_quad(
+    device const InklingRoutedBlobs& routed [[buffer(0)]],
+    constant InklingExpertOffsets& off [[buffer(1)]],
+    device const half* acts [[buffer(2)]],
+    device const float* weights [[buffer(3)]],
+    device float* partial [[buffer(4)]],
+    device const uint2* assign [[buffer(5)]],
+    constant InklingGroupedParams& p [[buffer(6)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint sgs [[simdgroups_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    inkling_grouped_down_nvfp4_quad(routed, off, acts, weights, partial, assign, p, tg * sgs + sg, lane);
+}
+
+// NVFP4 gate/up with LANES lanes per weight row: a SIMD group covers
+// 32 / LANES consecutive rows, i.e. (32 / LANES) / 2 gate/up pairs (gate rows
+// are even). After the in-group reduction the gate lane fetches its up value
+// from the next row group.
+template <uint LANES>
+static inline void inkling_grouped_gate_up_nvfp4_lanes(device const InklingRoutedBlobs& routed,
+                                                       constant InklingExpertOffsets& off,
+                                                       device const half* x,
+                                                       device half* acts,
+                                                       device const uint2* assign,
+                                                       constant InklingGroupedParams& p,
+                                                       uint sgid, uint lane) {
+    const uint rowFlat = sgid * (32u / LANES) + lane / LANES;
+    const uint sub = lane % LANES;
+    const uint rowsPerAssign = 2u * p.F;
+    const bool valid = rowFlat < p.count * rowsPerAssign;
+    float acc = 0.0f;
+    uint2 a = uint2(0u);
+    uint row = 0u;
+    device const uint8_t* base = routed.blob[0];
+    if (valid) {
+        a = assign[rowFlat / rowsPerAssign];
+        row = rowFlat % rowsPerAssign;
+        base = routed.blob[a.y];
+        const uint N = p.D;
+        const uint chunks = N / 16u;
+        device const uint2* w = (device const uint2*)(base + off.gate_up_w + row * (N / 2u));
+        device const uint8_t* s = base + off.gate_up_s + row * chunks;
+        device const half* xr = x + (a.x / p.K) * p.D;
+        for (uint c = sub; c < chunks; c += LANES) {
+            const uint2 words = w[c];
+            device const half4* xv = (device const half4*)(xr + c * 16u);
+            float dot = 0.0f;
+            for (uint q = 0; q < 4u; ++q) {
+                const uint word = (q < 2u) ? words.x : words.y;
+                const uint shift = (q & 1u) * 16u;
+                const half4 xs = xv[q];
+                dot = fma(inkling_e2m1(word >> shift), float(xs.x), dot);
+                dot = fma(inkling_e2m1(word >> (shift + 4u)), float(xs.y), dot);
+                dot = fma(inkling_e2m1(word >> (shift + 8u)), float(xs.z), dot);
+                dot = fma(inkling_e2m1(word >> (shift + 12u)), float(xs.w), dot);
+            }
+            acc = fma(inkling_e4m3(s[c]), dot, acc);
+        }
+    }
+    for (uint m = LANES / 2u; m > 0u; m >>= 1u) acc += simd_shuffle_xor(acc, ushort(m));
+    const float upRaw = simd_shuffle_down(acc, ushort(LANES));
+    if (valid && sub == 0u && (row & 1u) == 0u) {
+        const float global = *(device const float*)(base + off.gate_up_g) / kInklingNVFP4GlobalDivisor;
+        const float g = acc * global, u = upRaw * global;
+        const float gc = inkling_tanh(g / p.gate_softcap) * p.gate_softcap;
+        const float uc = inkling_tanh(u / p.up_softcap) * p.up_softcap;
+        acts[a.x * p.F + row / 2u] = half(gc * inkling_sigmoid(g) * uc);
+    }
+}
+
+#define INKLING_GATE_UP_LANES_KERNEL(LANES)                                                \
+kernel void inkling_expert_gate_up_grouped_nvfp4_l##LANES(                                 \
+    device const InklingRoutedBlobs& routed [[buffer(0)]],                                 \
+    constant InklingExpertOffsets& off [[buffer(1)]],                                      \
+    device const half* x [[buffer(2)]],                                                    \
+    device half* acts [[buffer(3)]],                                                       \
+    device const uint2* assign [[buffer(4)]],                                              \
+    constant InklingGroupedParams& p [[buffer(5)]],                                        \
+    uint tg [[threadgroup_position_in_grid]],                                              \
+    uint sg [[simdgroup_index_in_threadgroup]],                                            \
+    uint sgs [[simdgroups_per_threadgroup]],                                               \
+    uint lane [[thread_index_in_simdgroup]]) {                                             \
+    inkling_grouped_gate_up_nvfp4_lanes<LANES>(routed, off, x, acts, assign, p, tg * sgs + sg, lane); \
+}
+INKLING_GATE_UP_LANES_KERNEL(16)
+
 #define INKLING_GROUPED_KERNELS(SUFFIX, NV)                                              \
 kernel void inkling_expert_gate_up_grouped_##SUFFIX(                                     \
     device const InklingRoutedBlobs& routed [[buffer(0)]],                               \
@@ -1022,7 +1165,7 @@ kernel void inkling_expert_down_grouped_##SUFFIX(                               
                                   tg * sgs + sg, lane);                                  \
 }
 
-INKLING_GROUPED_KERNELS(nvfp4, true)
+// NVFP4 uses the gate/up and down kernels above, shaped for its short rows.
 INKLING_GROUPED_KERNELS(mxfp8, false)
 
 // out[t, d] = sum_k partial[t * K + k, d]

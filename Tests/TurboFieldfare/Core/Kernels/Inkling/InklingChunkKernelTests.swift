@@ -125,9 +125,15 @@ import Testing
         }
     }
 
-    @Test(arguments: [ExpertQuantFormat.Mode.nvfp4, .mxfp8])
-    func groupedExpertsEqualPerTokenExperts(mode: ExpertQuantFormat.Mode) throws {
-        let d = 128, f = 64, k = 2, rows = 3, pool = 4
+    /// The second shape gives the NVFP4 kernels several, uneven passes per
+    /// lane (33 gate/up and 11 down chunks) and a last threadgroup only
+    /// partly filled with down rows (3 * 528 rows, 32 per threadgroup).
+    /// MXFP8 needs multiples of 32 there (544 and 160).
+    @Test(arguments: [ExpertQuantFormat.Mode.nvfp4, .mxfp8], [false, true])
+    func groupedExpertsEqualPerTokenExperts(mode: ExpertQuantFormat.Mode, wide: Bool) throws {
+        let nvfp4 = mode == .nvfp4
+        let d = wide ? (nvfp4 ? 528 : 544) : 128, f = wide ? (nvfp4 ? 176 : 160) : 64
+        let k = wide ? 1 : 2, rows = 3, pool = 4
         let format = mode == .nvfp4
             ? ExpertQuantFormat(mode: .nvfp4, bits: 4, groupSize: 16)
             : ExpertQuantFormat(mode: .mxfp8, bits: 8, groupSize: 32)
@@ -154,12 +160,12 @@ import Testing
             }
             return ctx.device.makeBuffer(bytes: bytes, length: bytes.count, options: .storageModeShared)!
         }
-        let choices = [[2, 0], [1, 2], [3, 1]]
+        let choices = wide ? [[2], [1], [3]] : [[2, 0], [1, 2], [3, 1]]
         let routeWeights = (0..<(rows * k)).map { _ in Float.random(in: 0.2...2, using: &rng) }
         let x = (0..<(rows * d)).map { _ in Float.random(in: -1...1, using: &rng) }
 
-        // Grouped: distinct experts {2, 0, 1, 3} in one table.
-        let distinct = [2, 0, 1, 3]
+        // Grouped: the distinct experts in one table.
+        let distinct = wide ? [2, 1, 3] : [2, 0, 1, 3]
         var pairs: [UInt32] = []
         for (g, e) in choices.flatMap({ $0 }).enumerated() {
             pairs += [UInt32(g), UInt32(distinct.firstIndex(of: e)!)]
@@ -193,9 +199,14 @@ import Testing
             }
             expected += readFloat(o1, count: d)
         }
+        // The NVFP4 grouped kernels split rows over 16 (gate/up) or 8 (down)
+        // lanes, so their FP32 sums run in another order than the per-token
+        // kernels; an activation can then round to a neighbouring FP16 value.
+        // That stays near 1e-4 relative, while a skipped chunk would be 1e-2.
         let got = readFloat(out, count: rows * d)
+        let tolerance: Float = nvfp4 && wide ? 1e-4 : 1e-5
         for (g, e) in zip(got, expected) {
-            #expect(abs(g - e) <= 1e-5 * max(1, abs(e)), "grouped \(g) vs per-token \(e)")
+            #expect(abs(g - e) <= tolerance * max(1, abs(e)), "grouped \(g) vs per-token \(e)")
         }
     }
 
