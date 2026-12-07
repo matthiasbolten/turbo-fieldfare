@@ -1,0 +1,319 @@
+# Plan: Unterstützung für Qwen4-35B-A3B
+
+Stand: 2026-12-07 · Basis: Branch `inkling2-support` (Commit `9f525db`).
+Status: Machbarkeitsanalyse und Phasenplan. Es gibt noch keinen Code.
+
+## 1. Entscheidungen (Vorschlag)
+
+| Thema | Vorschlag |
+| --- | --- |
+| Quelle | `mlx-community/Qwen4-35B-A3B-4bit-text`, Revision `a273992c21ffb7ce7fdfd67c360a6497d5bb364f`, SHA-256 des Index `189aef351de2337359ca5f46db86de309162ced960caa1d306a557ce14d20ac2` |
+| Umfang | Nur Text. Das Pack enthält weder Vision-Tower noch MTP-Layer. Spekulatives Dekodieren mit MTP oder DFlash ist nicht Teil des Plans |
+| Familie | Neuer Wert `qwen4` in `manifest.json -> arch.family`. CLI und Server bleiben unverändert (`--model <Verzeichnis>`) |
+| Mac-App | Ein weiterer Descriptor `qwen4` im vorhandenen Modell-Picker |
+| Numerik-Referenz | Transformers `models/qwen4_moe` (PR #51678, gemergt am 2026-12-03, Merge-Commit `e5f7ee3`); es erbt von `qwen4_exp` |
+| Checkpoint-Referenz | mlx-lm `mlx_lm/models/qwen4_exp/` auf `main` (`checkpoint.py` beschreibt die Konventionen des MLX-Packs). mlx-lm PR #2140 („Add Qwen4 MoE“) war am 2026-12-05 noch ein Draft |
+| Git | Nur lokal, eigener Branch `qwen4-support`; kein Push |
+
+## 2. Machbarkeit
+
+**Ergebnis: machbar, und näher am Bestand als Inkling 2.** Das Grundgerüst ist
+mit Qwen 3.6 identisch: 40 Layer im Muster 3× Gated DeltaNet + 1× Full
+Attention, hidden 2048, 16 Q- und 2 KV-Köpfe mit head_dim 256, partielles
+RoPE (Faktor 0,25), 256 Experten top-8 mit Softmax-Router und Renormierung,
+ein Shared Expert mit 512 und Sigmoid-Gate, Vokabular 248 320. Die
+GDN-Tensoren heißen gleich, und die Experten haben dasselbe Format und
+dieselbe Größe wie bei Qwen 3.6.
+
+Neu sind vier Bausteine: **Hyper-Connections** statt der Layernorms,
+eine **N-Gramm-Embedding-Tabelle (PLE)** mit 11,5 GB, ein **QSA-Indexer**
+für Sparse Attention ab 2048 Tokens Kontext und ein **neues Chat-Template**.
+Neue Quantformate oder Loop-Strukturen wie bei Inkling gibt es nicht.
+
+### 2.1 Checkpoint (aus den Safetensors-Headern der gepinnten Revision)
+
+| Teil | Format | Größe |
+| --- | --- | ---: |
+| Routed Experts, 40 × 256, `switch_mlp.{gate,up,down}_proj` | MLX affine 4-bit, gs 64; **1.769.472 B je Experte** wie bei Qwen 3.6 | 18,12 GB |
+| N-Gramm-Tabellen, nur Layer 1: `ple.ple_embedding.ngram_embedding.{0..15}` | affine 4-bit, gs 64; 16 Tabellen × ~10,0 Mio. Zeilen × 128; Zeilenzahl je Tabelle eine eigene Primzahl (10.000.019 … 10.000.339) | 11,52 GB |
+| Embedding, LM-Head (untied) | affine 4-bit | 0,57 GB |
+| Hyper-Connections: je Layer `attn_`/`mlp_hyper_connection`, dazu `model.hyper_connection_mixer` | affine 4-bit, `hc_norm` BF16 | ~0,19 GB |
+| Attention, GDN, Shared Expert, Indexer, PLE-Projektionen | affine 4-bit | Rest von 1,62 GB |
+| Router `mlp.gate.weight` [256, 2048] | **BF16, unquantisiert** (bei Qwen 3.6: 8-bit) | 1 MB/Layer |
+| Gesamt | 2.271 Tensoren in 7 Shards | **31,26 GB** |
+
+Konventionen des Packs laut mlx-lm `checkpoint.py`:
+
+- `block_inject_weight` (8192 → 4) ist bereits in `input_mix_weight_down` eingefaltet: 260 = 256 Low-Rank-Zeilen + 4 Inject-Zeilen. Die Reihenfolge der Zeilen ist in Phase 0 zu prüfen.
+- Die Norm-Gewichte `q_norm`, `k_norm`, `hc_norm`, `norm_key`, `norm_query`, `norm_conv` und die Indexer-Layernorms sind vermutlich schon als `1 + w` gespeichert. `linear_attn.norm` ist keine solche Norm. Auch das ist in Phase 0 zu prüfen.
+- Die PLE liegt auf `model.layers.1`. Die Config sagt `ple_layer_ids: [2]`, die Ids sind aber 1-basiert (`layer_idx + 1 in ple_layer_ids`). Das ist also kein Fehler, anders als im mlx-serve-Issue vermutet.
+
+### 2.2 Architektur und Abgleich mit dem Bestand
+
+| Merkmal | Qwen4-35B-A3B | Im Runtime vorhanden? |
+| --- | --- | --- |
+| Layer-Muster, Dimensionen, partielles RoPE (Text: alle M-RoPE-Sections gleich) | wie Qwen 3.6 | ja |
+| Gated DeltaNet (Conv k=4, Delta-Regel, FP32-State) | wie Qwen 3.6, **aber Ausgangs-Gate `sigmoid(z)` statt `silu(z)`** (`output_gate_type`) | fast: eine Kernel-Variante |
+| Full Attention mit Sigmoid-Ausgangsgate, q/k-Norm | wie Qwen 3.6 | ja |
+| MoE: Softmax-Router top-8, renormiert; Shared Expert × sigmoid(gate) | wie Qwen 3.6; Router BF16 statt 8-bit | fast: Router-GEMV in FP16/FP32 |
+| `input_layernorm`, `post_attention_layernorm`, `model.norm` | **entfallen** | — |
+| **Hyper-Connections**: 4 Residual-Streams (Zustand 4 × 2048), Mischung vor jedem Attention- und MLP-Block, finaler Mixer | | **nein** |
+| **PLE**: gehashte 2- und 3-Gramme, 16 Tabellen, Gate gegen die Streams, dilatierte Depthwise-Conv | | **nein** |
+| **QSA-Indexer** auf den 10 Attention-Layern | | **nein** |
+| Chat-Template: ChatML mit Pflicht-System-Zeile zur Denktiefe, Rolle `tool`, `{% generation %}` | | teilweise (`chatml`) |
+
+### 2.3 Rechenvorschriften der neuen Bausteine
+
+Aus `modeling_qwen4_moe.py`. RMSNorm hier immer mit Skala `1 + w`; „gruppiert“
+heißt, dass die Norm je 2048er-Gruppe, also je Stream, getrennt läuft.
+
+**Hyper-Connection (`GatedResidual`)**, Eingang `H` mit 4 × 2048 Werten:
+
+```
+Hn   = RMSNorm_gruppiert(H)                       # hc_norm
+a    = silu(W_down · Hn / 4)                      # 8192 → 256
+m    = sigmoid(W_up · a)                          # 256 → 8192, je Stream s: m_s
+x    = mean_s(m_s ⊙ Hn_s)                         # 2048, Eingang des Blocks
+inj  = 2 · sigmoid(W_inject · Hn / 4)             # 8192 → 4 (Zeilen 256..259 von W_down)
+H'   = H + inj_s · Block(x)    für jeden Stream s
+```
+
+Am Anfang ist `H = [e, e, e, e]` für das Token-Embedding `e`. Am Ende liefert
+der Mixer (ohne Inject) `x` direkt an den LM-Head; eine finale Norm gibt es
+nicht.
+
+**Layer-Ablauf:** `H += PLE(H, ids)` (nur Layer 1) → HC → Attention bzw. GDN →
+Inject → HC → MoE → Inject.
+
+**N-Gramm-Hash** für das Token an Position t, mit `seed = 1234`, PLE-Index 0
+und 64-Bit-Arithmetik mit Überlauf:
+
+- Kontext: die zwei vorigen Tokens. Vor dem Anfang und hinter jedem EOS der
+  Text-Config wird EOS eingesetzt. Das ist 248044 `<|endoftext|>`, nicht das
+  Turn-Ende `<|im_end|>` (248046), das also keinen neuen Abschnitt beginnt.
+- Multiplikatoren `m_i = 2·(splitmix64(seed + γ·(i+1)) mod half) + 1` mit
+  `half = ((2^63−1) div 248320) div 2`, i = 0..2.
+- 2-Gramm: `h = t0·m0 xor t1·m1`; 3-Gramm: zusätzlich `xor t2·m2`.
+- Je 8 Köpfe pro n-Gramm-Länge: Zeile `h mod P_k` in Tabelle k, wobei `P_k`
+  die k-te Primzahl nach 10⁷ ist.
+- Ergebnis: 16 Zeilen à 128 Werte, aneinandergehängt zu `E` (2048).
+
+**PLE-Layer:**
+
+```
+K    = RMSNorm_gruppiert(W_key · E)                     # 2048 → 8192
+V    = W_value · E                                      # 2048 → 2048
+Q    = RMSNorm_gruppiert(H)
+g_s  = <K_s, Q_s> / sqrt(2048);  g_s = sign(g_s)·sqrt(max(|g_s|, 1e-6))
+G_s  = sigmoid(g_s) · V                                 # 4 × 2048
+out  = G + silu(DepthwiseConv_k4_d3(RMSNorm_gruppiert(G)))
+```
+
+Die Conv ist um 3 dilatiert und braucht deshalb einen Zustand von 9 Zeilen
+à 8192 Werten.
+
+**QSA-Indexer** (je Attention-Layer):
+
+- `index_qk_proj`: 2048 → 4 Query-Köpfe à 128 + 1 Key à 128. Query mit
+  RMSNorm und RoPE (auf den ersten 64 Dimensionen) an der eigenen Position.
+- Die rohen Keys werden je Token gespeichert. Je 4 sichtbare Tokens bilden
+  einen Block: Mittelwert der Keys, RMSNorm, RoPE an der Startposition des
+  Blocks.
+- Score je Block: `Σ_Köpfe relu(q·k) / sqrt(128)`. Ausgewählt werden die
+  besten 512 Blöcke (= 2048 Tokens) plus der unvollständige Rest (bis
+  3 Tokens). Die Attention sieht nur diese Tokens.
+- **Folgerung:** Solange höchstens 2051 Tokens sichtbar sind, wird jeder
+  Block gewählt, und die Attention ist exakt dicht. Bis 2048 Tokens Kontext
+  kann der Runner den Indexer also weglassen, ohne vom Modell abzuweichen.
+
+### 2.4 Speicher und Leistung (Schätzung)
+
+- **Resident:** ~1,62 GB Gewichte (Qwen 3.6: 1,39 GB). KV-Cache wie Qwen 3.6
+  (84 MB bei 4K), GDN-State 64 MB. Neu: Index-Keys 10 Layer × 256 B je Token
+  (10 MB bei 4K), PLE-Conv-State 9 × 8192 Werte. Der Hidden-State ist viermal
+  so groß, das ist aber vernachlässigbar.
+- **Platte:** ~31,3 GB installiert plus 1 GB Reserve (Qwen 3.6: 19,5 GB).
+- **Experten-I/O:** unverändert gegenüber Qwen 3.6, im schlechtesten Fall
+  40 × 8 × 1,77 MB ≈ 0,57 GB pro Token.
+- **PLE-I/O:** 16 zufällige Zeilen pro Token. Nach dem Umpacken ist eine Zeile
+  ein Datensatz von 72 B (64 B Gewichte, 4 B Skalen, 4 B Biases). Bei 16-KB-Seiten
+  sind das höchstens 256 KB Seiten-I/O pro Token, also unter 0,1 % des
+  Experten-I/O. Kritisch ist die Latenz von 16 Einzel-Reads, nicht das
+  Volumen. Sie lassen sich gleich nach dem Sampling starten und laufen dann
+  parallel zu Layer 0.
+- **Rechnen:** Die Hyper-Connections kosten je Layer zwei Low-Rank-Paare
+  (8192 → 260 → 8192), zusammen etwa 0,19 GB zusätzliche Gewichtsleseleistung
+  pro Token. Die Dekodierung dürfte etwas langsamer sein als bei Qwen 3.6. Das
+  ist eine Schätzung, keine Messung.
+- **Page-Cache:** Die 11,5 GB große Tabelle konkurriert mit den Experten um den
+  Page-Cache. Häufige N-Gramme sollten im Cache bleiben. Das muss gemessen
+  werden.
+
+### 2.5 Risiken
+
+1. **Hash-Bitgenauigkeit:** Ein Fehler im N-Gramm-Hash (Überlauf, EOS-Regel,
+   Primzahlen) liefert falsche, aber plausible Zeilen. Das Modell läuft dann
+   weiter, nur schlechter. Gegenmaßnahme: Golden-Ids aus der Python-Referenz
+   für einen festen Token-Strom.
+2. **Packkonventionen:** `1 + w` bei den Normen und die Reihenfolge der
+   Zeilen von Inject und Down müssen stimmen. Ein Fehler hier wirkt sich in
+   allen 80 Hyper-Connections aus.
+3. **Numerik der Hyper-Connections in FP16:** Die Streams summieren 40 Layer
+   lang auf. Wie bei Inkling sollten Hidden-State und Residual in FP32 bleiben.
+4. **Golden-Werte vom echten Modell:** mlx-lm braucht für das 31-GB-Pack
+   mehr Speicher, als ein 24-GB-Mac hat. Auf dieser Maschine gehen Goldens nur
+   für ein Toy-Modell (Transformers auf der CPU) und eventuell für wenige Tokens
+   mit gestreamten Gewichten. Laut AGENTS.md darf mlx-lm nicht neben einem
+   Modellprozess laufen.
+5. **Lange Kontexte:** Der Indexer braucht pro Decode-Schritt einen Top-k über
+   bis zu Kontext/4 Blöcke je Layer. Bei 4K sind das 1024 Blöcke, das ist
+   unkritisch. Bei großen Kontexten muss es gemessen werden.
+6. **`RealForwardRunner` ist monolithisch** (~2350 Zeilen). Die
+   Hyper-Connections ändern den Residual-Pfad jedes Layers. Weitere
+   Familienzweige würden ihn noch unübersichtlicher machen (siehe Phase 4).
+
+## 3. Phasen
+
+### Phase 0 – Vorarbeiten (klein)
+
+- Verbleibende Konventionen am Pack prüfen, mit Range-Reads einzelner Tensoren,
+  ohne Volldownload:
+  - Zeilen 256–259 von `input_mix_weight_down` gegen die Referenz-Konvertierung
+  - `1 + w` bei den Normen (Werte nahe 1 statt nahe 0)
+- `tokenizer.json` mit dem von Qwen 3.6 vergleichen. Die Vokabulargröße ist
+  gleich, Spezial-Tokens und Merges sind noch zu prüfen.
+- Eine Python-Umgebung für Referenzwerte einrichten, im Scratch-Verzeichnis
+  und mit `-I`. Ein Toy-Config mit allen Mechanismen: Hyper-Connections, PLE
+  mit kleinen Primzahl-Tabellen, Indexer mit kleinem Budget (z. B. 8 Tokens),
+  damit die Auswahl tatsächlich greift.
+
+### Phase 1 – Format und Installer (`qwen4`, mittel)
+
+- `ModelFamily.qwen4` (Runtime) und `RepackModelFamily.qwen4`;
+  `ArchConfig.qwen4_35B_A3B` mit den Erweiterungen `hcCount`, `hcLowrank`,
+  `pleLayer`, N-Gramm-Parameter (Größe, Köpfe, Primzahlen, Multiplikatoren,
+  Seed), Indexer-Parameter und `gdnGateActivation`. `ArchInfo.loadQwen4` für
+  `model_type == "qwen4_moe"` mit Abgleich gegen die Baseline.
+- `SupportedModelSource.qwen4` mit Repo, Revision, Index-SHA und den Größen aus
+  `--dry-run`. `--model qwen4` im Repack-CLI.
+- `RepackPlanner`:
+  - Experten wie bei Qwen 3.6. Der Stride ist identisch, das Layout ändert sich
+    nicht.
+  - Hyper-Connection-, Indexer- und PLE-Projektionen resident.
+  - Router BF16 → FP16 oder FP32 resident.
+  - **Neue Datei `ple.bin`:** 16 Tabellen, Zeilen als verschränkte
+    72-B-Datensätze (Gewichte, Skala, Bias). Dazu Offsets und Zeilenzahlen in
+    `layout.json`. So braucht eine Zeile genau einen Read statt drei.
+- Tests: Planner und Installer gegen einen synthetischen Qwen4-Snapshot, analog
+  zu `QwenRepackPlannerTests` und `RemoteQwenInstallTests`.
+
+### Phase 2 – Tokenizer und Chat-Dialekt (mittel)
+
+- `ChatDialect.qwen4` (oder eine Variante von `chatml`):
+  - Die erste System-Nachricht ist immer `Reasoning effort is set to <x>.`
+    mit `xhigh`, `high`, `low` oder `off`; Standard ist `high`. Tools werden in
+    derselben Nachricht angehängt. Eine System-Nachricht des Nutzers folgt als
+    eigener `<|im_start|>system`-Turn.
+  - Der Generation-Prompt ist `<|im_start|>assistant\n<think>`. Bei `off` folgt
+    direkt `</think>`.
+  - Tool-Ergebnisse stehen als Rolle `tool` (`<|im_start|>tool\n…\n<|im_end|>`),
+    nicht mehr als `<tool_response>` im User-Turn. Sie werden nach
+    `tool_call_id` sortiert.
+  - `preserve_thinking` ist standardmäßig `true`: Das Reasoning früherer Turns
+    bleibt im Verlauf. Das ist anders als bei Qwen 3.6 und wichtig für den
+    Prompt-Cache des Servers.
+- Das Template nutzt `{% generation %}`. Wie bei Inkling wird es deshalb in Swift
+  gerendert und gegen Golden-Strings aus `chat_template.jinja` getestet.
+- Das Tool-Call-Format (`<tool_call><function=…><parameter=…>`) ist dasselbe
+  wie bei Qwen 3.6, der Parser lässt sich wiederverwenden.
+- Stop-Token `<|im_end|>`, kein BOS.
+- Denktiefe als Option in App, CLI und Server; `reasoning_effort` aus der
+  OpenAI-API auf die vier Stufen abbilden.
+
+### Phase 3 – Kernels (groß)
+
+Für Decode (eine Zeile) und Prefill (Chunk), jeweils gegen CPU-Referenzen
+getestet:
+
+1. Gruppierte RMSNorm über 4 × 2048 mit `1 + w`.
+2. Hyper-Connection-Mix: Low-Rank-GEMV (int4 vorhanden), silu und sigmoid,
+   Mittel über die Streams; Inject mit `2·sigmoid(·/4)` und Residual-Update in
+   FP32. Ziel ist eine Fusion pro Hyper-Connection.
+3. GDN mit Sigmoid-Gate: Variante des vorhandenen `RMSNormGated`.
+4. Router-GEMV für FP16/FP32-Gewichte. Top-k und Renormierung sind vorhanden.
+5. PLE: N-Gramm-Hash auf der CPU (trivial, liefert direkt die Zeilen-Ids für
+   den Streamer). Dequant der 16 Zeilen, `key_proj` und `value_proj`,
+   Gate je Stream, dilatierte Depthwise-Conv mit Zustand.
+6. Indexer: Projektion, Norm, partielles RoPE, Block-Pooling mit
+   Pending-Ring für unvollständige Blöcke, Scores, Top-k über die Blöcke und
+   Attention über eine Indexliste (Variante der vorhandenen Attention).
+
+### Phase 4 – `Qwen4ForwardRunner` (groß)
+
+- Empfehlung: ein eigener Runner wie bei Inkling, der die Kernels für GDN,
+  Attention und MoE, den Expert-Streamer, den KV-Cache und `GDNStateManager`
+  aus dem Bestand nutzt. Die Hyper-Connections ziehen sich durch jeden Layer,
+  ein weiterer Familienzweig in `RealForwardRunner` wäre schwer wartbar.
+- Zustand: KV-Cache (10 Layer), GDN-State (30 Layer), Index-Keys (10 Layer),
+  PLE-Conv-State und die letzten zwei Token-Ids für den Hash.
+- PLE-Streaming: Nach dem Sampling werden die 16 Zeilen-Ids berechnet und mit
+  `pread` in einen Staging-Puffer gelesen. Die Reads laufen parallel zu
+  Layer 0, gebraucht werden die Zeilen erst in Layer 1.
+- **Meilenstein M1:** Dichte Attention, Kontext auf 2048 begrenzt. Das ist
+  exakt (§2.3) und reicht für die ersten Ende-zu-Ende-Tests.
+- **Meilenstein M2:** Der Indexer ist aktiv, der volle Kontext erlaubt
+  (App-Standard 4K, mehr nach Messung).
+- Chunked Prefill wie bei Inkling. Die PLE-Zeilen eines Chunks werden
+  gesammelt gelesen.
+
+### Phase 5 – Produktintegration (mittel)
+
+- App: `qwen4` im Picker, Installationsstatus, Denktiefe als Einstellung.
+- CLI und Server: Familienerkennung über das Manifest, `reasoning_effort`,
+  `reasoning_content` in der Ausgabe; Prompt-Cache mit `preserve_thinking`.
+- Dokumentation: README, `RUNTIME_CONTROLS.md`, `OPENAI_SERVER.md`.
+
+### Phase 6 – Validierung und Performance
+
+- Toy-Modell: GPU-Runner gegen die Transformers-Referenz (Logits,
+  Router-Auswahl, Index-Auswahl) über mehrere Seeds. Prefill gefolgt von
+  Decode muss mit tokenweisem Decode übereinstimmen.
+- Echtes Modell: Hash-Goldens; Teacher Forcing auf kurzen Prompts, soweit
+  Referenzwerte verfügbar sind (Risiko 4); Plausibilität der Ausgaben über
+  2048 Tokens hinaus (M2).
+- Benchmark streng nach [COMMUNITY_BENCHMARKS.md](COMMUNITY_BENCHMARKS.md),
+  dazu eine Messung bei emulierten 8 GB wie in
+  [QWEN36_PERFORMANCE.md](QWEN36_PERFORMANCE.md). Besonders zu beobachten:
+  Latenz der PLE-Reads und Page-Cache-Konkurrenz durch die Tabelle.
+
+## 4. Reihenfolge
+
+Phase 0 → 1 → 2 (parallel zu 3 möglich) → 3 → 4 (M1, dann M2) → 5 → 6.
+Gegenüber Inkling entfallen die neuen Quantformate (NVFP4/MXFP8), Layout-Strides
+je Layer, Loop, Depth-Attention und relative Attention. Den größten Teil der
+Arbeit machen Phase 3 und 4 aus, und dort vor allem Hyper-Connections, PLE und
+Indexer.
+
+## 5. Offene Fragen
+
+- **EOS für den Hash:** Die Text-Config nennt 248044 `<|endoftext|>`, die
+  Top-Level-Config `[248046, 248044]`. Der Hash in Transformers nutzt die
+  Text-Config (248044). In Phase 0 ist zu bestätigen, dass mlx-lm dieselbe Id
+  verwendet.
+- Ist ein Kontext über 4K für TurboFieldfare überhaupt sinnvoll (Prefill-Zeit,
+  Index-Top-k)? Davon hängt ab, wie viel Aufwand M2 verdient.
+- Sollen die Downloads (31 GB) und der Platzbedarf in der App
+  deutlicher angezeigt werden als bisher?
+
+## 6. Quellen
+
+- Offizielle Config: <https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/main/config.json>
+- MLX-Pack: <https://huggingface.co/mlx-community/Qwen4-35B-A3B-4bit-text>
+  (Header, Index und Template der gepinnten Revision ausgewertet)
+- Transformers PR #51678: <https://github.com/huggingface/transformers/pull/51678>
+- mlx-lm `qwen4_exp`: <https://github.com/ml-explore/mlx-lm/tree/main/mlx_lm/models/qwen4_exp>,
+  PR #2140: <https://github.com/ml-explore/mlx-lm/pull/2140>
+- Erfahrungsberichte anderer Engines (nicht maßgeblich):
+  <https://github.com/ddalcu/mlx-serve/issues/1457>,
+  <https://github.com/FlashML-org/FreeToken/issues/979>,
+  <https://github.com/jesdga95/basalt/blob/main/docs/models/qwen4-35b-a3b.md>
