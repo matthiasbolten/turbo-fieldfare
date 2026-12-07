@@ -403,14 +403,13 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
     }
 
     /// Diagnostics: runs `tokens` through the prefill path in chunks of up
-    /// to `chunkTokens` rows and writes the FP16 logits after every token
-    /// (`tokens.count` rows of `vocabSize` values) to `logits`, as a decode
-    /// step would for each of them.
+    /// to `chunkTokens` rows and hands `onChunk` the FP16 logits after every
+    /// token of each chunk (one row of `vocabSize` values per token, as a
+    /// decode step would write them). The bytes are valid only during the call.
     public func scoreChunked(tokens: [Int32], startPosition: Int, chunkTokens limit: Int,
-                             into logits: MTLBuffer) async throws {
+                             onChunk: (UnsafeRawBufferPointer) throws -> Void) async throws {
         let rowBytes = cfg.vocabSize * 2
         precondition(limit >= 1 && limit <= chunkTokens)
-        precondition(logits.length >= tokens.count * rowBytes)
         guard let rowScratch = ctx.device.makeBuffer(length: rowBytes, options: .storageModeShared),
               let chunkLogits = ctx.device.makeBuffer(length: limit * rowBytes, options: .storageModeShared)
         else { throw PrefillError.prefillCursorMismatch("could not allocate the scoring buffers") }
@@ -420,8 +419,8 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
             let chunk = Array(tokens[done..<min(done + limit, tokens.count)])
             try await step(tokens: chunk, startPosition: startPosition + done,
                            logits: chunkLogits, everyRow: rowScratch)
-            logits.contents().advanced(by: done * rowBytes)
-                .copyMemory(from: chunkLogits.contents(), byteCount: chunk.count * rowBytes)
+            try onChunk(UnsafeRawBufferPointer(start: chunkLogits.contents(),
+                                               count: chunk.count * rowBytes))
             done += chunk.count
         }
     }

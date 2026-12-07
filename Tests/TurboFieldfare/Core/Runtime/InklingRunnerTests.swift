@@ -121,15 +121,19 @@ import Testing
         let runner = try InklingForwardRunner(model: model, context: ctx, maxContext: 32, chunkTokens: chunk)
         let tokens: [Int32] = [3, 17, 99, 42, 7, 200, 128]
         let rowCount = InklingToy.vocab
-        let all = try #require(ctx.device.makeBuffer(length: tokens.count * rowCount * 2,
-                                                     options: .storageModeShared))
-        try await runner.scoreChunked(tokens: tokens, startPosition: 0, chunkTokens: chunk, into: all)
+        var all: [Float16] = []
+        var chunkRows: [Int] = []
+        try await runner.scoreChunked(tokens: tokens, startPosition: 0, chunkTokens: chunk) { bytes in
+            chunkRows.append(bytes.count / (rowCount * 2))
+            all.append(contentsOf: bytes.bindMemory(to: Float16.self))
+        }
         #expect(runner.continuationPosition == tokens.count)
+        #expect(chunkRows == stride(from: 0, to: tokens.count, by: chunk).map { min(chunk, tokens.count - $0) })
+        #expect(all.count == tokens.count * rowCount)
         let reference = InklingReference(weights: toy.weights)
-        let half = all.contents().bindMemory(to: Float16.self, capacity: tokens.count * rowCount)
         for (position, token) in tokens.enumerated() {
             let want = reference.step(token: Int(token), position: position)
-            let got = (0..<rowCount).map { Float(half[position * rowCount + $0]) }
+            let got = (0..<rowCount).map { Float(all[position * rowCount + $0]) }
             expectClose(got, want, "row \(position) of chunk size \(chunk)")
             #expect(got[InklingToy.unpaddedVocab...].allSatisfy { $0 == -.infinity })
         }

@@ -64,7 +64,7 @@ your prompt, and press **Generate**.
 
 | Metric          | Value                                                                                                                    |
 | --------------- | ------------------------------------------------------------------------------------------------------------------------ |
-| Models          | Gemma 4 26B-A4B IT (26B total, ~3.88B active per token), Qwen 3.6 35B-A3B (35B total, ~3B active per token) and Inkling 2 Mini (text only, unbenchmarked) |
+| Models          | Gemma 4 26B-A4B IT (26B total, ~3.88B active per token), Qwen 3.6 35B-A3B (35B total, ~3B active per token) and Inkling 2 Mini (text only) |
 | Weights         | MLX affine 4-bit, group 64; 8-bit router; 4-bit shared and routed experts                                                |
 | Memory          | ~2 GB of weights and 4K KV cache for Gemma 4; ~1.45 GB for Qwen 3.6                                                      |
 | Storage         | About 14.3 GB installed for Gemma 4; about 19.6 GB for Qwen 3.6; about 16.7 GB for Inkling 2 Mini                        |
@@ -73,6 +73,7 @@ your prompt, and press **Generate**.
 | M2 measured decode | [5.1-6.3 tok/s](docs/BENCHMARKS.md#m2-measured-decode) on an 8 GB M2 MacBook Air |
 | M5 measured decode | [31-35 tok/s](docs/BENCHMARKS.md#m5-measured-decode) on a 24 GB M5 Pro |
 | M5 measured decode, Qwen 3.6 | [18.8-23.1 tok/s](docs/BENCHMARKS.md#qwen-36-35b-a3b-measured-decode) at ~1.45 GB footprint |
+| M3 Max measured decode, Inkling 2 Mini | [20.0 tok/s](docs/RUNTIME_CONTROLS.md#inkling-2-mini-measurement) at 2.9 GB peak memory (16 expert slots), one Mac, outside the community protocol |
 
 The measured result is a reference point, not a performance ceiling. Prompt
 length, generated length, page-cache state, and hardware all affect throughput.
@@ -408,8 +409,22 @@ server takes `reasoning_effort` and returns the thinking as
 `reasoning_content`. The server serves Inkling as `inkling-2-mini`.
 
 The forward pass is validated against a CPU reference on a small synthetic
-model. Logits of the production checkpoint have not yet been compared with
-mlx-lm, and no benchmark has been measured.
+model. On the production checkpoint, teacher-forced logits on four prompts
+(up to 4,050 tokens, thinking effort `none` and `high`) stay closer to mlx-lm
+with FP32 activations than mlx-lm in BF16 does, through both the decode and
+the chunked prefill path; the
+[implementation plan](docs/INKLING2_PLAN.md) has the numbers and the scripts
+in `Scripts/quality`.
+
+On one M3 Max with 48 GB and the model in the page cache, a seeded
+1,206-token answer decoded at 20.0 tok/s with 16 expert-cache slots (2.9 GB
+peak memory) and 24.9 tok/s with 32 slots (4.9 GB). On a greedy
+short-explanation answer, TurboFieldfare decoded at 21.2-21.6 tok/s (16 slots)
+and 26.3-26.4 tok/s (32 slots), mlx-lm at 29.5-33.5 tok/s with about 17.5 GB
+resident. These are single-Mac
+measurements outside the [community benchmark protocol](docs/COMMUNITY_BENCHMARKS.md);
+a Mac that cannot cache the model may behave differently. See
+[Runtime controls](docs/RUNTIME_CONTROLS.md#inkling-2-mini-measurement).
 
 ### Future work
 

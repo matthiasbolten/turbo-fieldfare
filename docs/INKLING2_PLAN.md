@@ -813,6 +813,12 @@ Stand (29./30.11.2026, Commit `a1225b0`, MacBook Pro M3 Max, 48 GB, macOS
     96,9–99,0 %), die mittlere NLL der Antwort-Token von TFF weicht höchstens um
     0,0021 Nat von FP32 ab. TurboFieldfare liegt in jedem Fall und in beiden
     Pfaden näher an der FP32-Rechnung als mlx-lm in BF16.
+    Die BF16-Logits der drei neuen Fälle waren als FP16 gespeichert. mlx-lm
+    gibt die Logits nach dem Softcap aber in FP32 zurück, die Speicherung
+    rundet also. Nachgemessen am ersten Fall: Die Rundung verschiebt die
+    Verteilung im Mittel um 4·10⁻⁶ Nat (höchstens 2·10⁻⁵), die KL gegen FP32
+    bleibt auf vier Stellen gleich (0,002493). `mlx_score.py` speichert seit
+    der Codex-Review wieder in FP32.
   - Prompt-Positionen langer Prompts sind dagegen numerisch instabil: Bei
     long-synthesis liegt die KL über die Prompt-Positionen bei 0,45 (mlx-lm
     BF16), 0,30 (TFF Decode) und 0,37 (TFF Prefill) gegen FP32, und auch TFF
@@ -826,6 +832,17 @@ Stand (29./30.11.2026, Commit `a1225b0`, MacBook Pro M3 Max, 48 GB, macOS
     eng überein.
   - Nicht abgedeckt: kalter Page-Cache, andere Effort-Stufen als `none` und
     `high`, Kontexte über 4.050 Token.
+- Codex-Review des Bewertungsmodus (7.12.2026, `853b369..96ad8de`): kein
+  Befund im normalen Decode- und Prefill-Kopf. Behoben:
+  - Gemma 4 und Qwen 3.6 schrieben im Bewertungsmodus keine Logits (der
+    fusionierte Greedy-Kopf); die CLI erzwingt jetzt den vollen Logit-Kopf.
+  - Token-Ids werden vor dem Lauf gegen das Vokabular geprüft.
+  - `--score-prefill` hält nur noch einen Chunk Logits im Speicher und
+    schreibt Chunk für Chunk; die Ausgabe entsteht als `.partial` und wird
+    erst nach vollständigem Lauf umbenannt; alle Prüfungen laufen davor.
+  - `compare_logits.py` prüft Zeilenzahl und Zeilenbreite der Rohdatei statt
+    sie zu raten und übersteht leere Bereiche; `mlx_score.py` speichert in
+    FP32 und lehnt leere Eingaben ab.
 - Tempo gegenüber mlx-lm (2.12.2026, `89c2722`, gleicher Fall:
   short-explanation, Effort `none`, greedy, je zwei Läufe nacheinander, nicht
   im Wechsel; CPU beim Start ~84 % frei):

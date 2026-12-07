@@ -144,9 +144,12 @@ public func run(args: Args,
 }
 
 /// Teacher forcing: every id goes through `produce` (the decode path) at its
-/// position, and the FP16 logits after it are appended to `logitsOut`.
+/// position, or with `--score-prefill` through the chunked prefill path, and
+/// the FP16 logits after it are appended to `logitsOut`. The file appears
+/// only after a complete run; a failed run leaves an existing file untouched.
 private func score(args: Args, tokensFile: String, logitsOut: String,
                    stderr: FileHandle) async -> RunResult {
+    let partial = logitsOut + ".partial"
     do {
         let data = try Data(contentsOf: URL(fileURLWithPath: tokensFile))
         let ids = try JSONDecoder().decode([Int32].self, from: data)
@@ -157,9 +160,12 @@ private func score(args: Args, tokensFile: String, logitsOut: String,
         guard MTLCreateSystemDefaultDevice() != nil else {
             return errored(stderr, "no Metal device", 1)
         }
+        // The full logits head: the fused greedy head of Gemma 4 and Qwen 3.6
+        // writes only the chosen token.
         let runtime = RuntimeConfiguration(
             expertCacheSlots: args.expertCacheSlots,
-            rdadvisePolicy: RDAdvicePolicyMode.parse(args.rdadvise))
+            rdadvisePolicy: RDAdvicePolicyMode.parse(args.rdadvise),
+            forceLogitsHead: true)
         let context = try MetalContext()
         let model = try Model.load(
             directoryURL: URL(fileURLWithPath: args.model),
@@ -167,39 +173,47 @@ private func score(args: Args, tokensFile: String, logitsOut: String,
             streamingMode: .pread(slotCount: runtime.expertCacheSlots),
             expertCachePolicy: runtime.modelExpertCachePolicy,
             integrityPolicy: .fullSha256)
+        let vocab = model.config.vocabSize
+        if let bad = ids.first(where: { $0 < 0 || Int($0) >= vocab }) {
+            return errored(stderr, "token id \(bad) is outside the vocabulary (\(vocab))", 2)
+        }
         let runner = try makeForwardRunner(model: model, context: context,
                                            maxContext: args.maxContext,
                                            runtimeConfiguration: runtime)
-        let vocab = model.config.vocabSize
+        let inkling = runner as? InklingForwardRunner
+        if args.scorePrefill && inkling == nil {
+            return errored(stderr, "--score-prefill supports Inkling 2 Mini only", 2)
+        }
         guard let logits = context.device.makeBuffer(length: vocab * 2, options: .storageModeShared) else {
             return errored(stderr, "could not allocate the logits buffer", 1)
         }
-        guard FileManager.default.createFile(atPath: logitsOut, contents: nil),
-              let out = FileHandle(forWritingAtPath: logitsOut) else {
-            return errored(stderr, "cannot write \(logitsOut)", 1)
+        guard FileManager.default.createFile(atPath: partial, contents: nil),
+              let out = FileHandle(forWritingAtPath: partial) else {
+            return errored(stderr, "cannot write \(partial)", 1)
         }
-        defer { try? out.close() }
         let start = Date()
         var path = "decode"
-        if args.scorePrefill {
-            guard let inkling = runner as? InklingForwardRunner else {
-                return errored(stderr, "--score-prefill supports Inkling 2 Mini only", 2)
+        do {
+            defer { try? out.close() }
+            if args.scorePrefill, let inkling {
+                let chunk = min(runtime.prefillChunkTokens, inkling.chunkTokens)
+                path = "prefill chunk=\(chunk)"
+                try await inkling.scoreChunked(tokens: ids, startPosition: 0, chunkTokens: chunk) { bytes in
+                    try out.write(contentsOf: Data(bytes))
+                }
+            } else {
+                for (position, id) in ids.enumerated() {
+                    try Task.checkCancellation()
+                    try await runner.produce(token: id, position: position, into: logits)
+                    try out.write(contentsOf: Data(bytes: logits.contents(), count: vocab * 2))
+                }
             }
-            let chunk = min(runtime.prefillChunkTokens, inkling.chunkTokens)
-            path = "prefill chunk=\(chunk)"
-            guard let all = context.device.makeBuffer(length: ids.count * vocab * 2,
-                                                      options: .storageModeShared) else {
-                return errored(stderr, "could not allocate the logits buffer", 1)
-            }
-            try await inkling.scoreChunked(tokens: ids, startPosition: 0, chunkTokens: chunk, into: all)
-            try out.write(contentsOf: Data(bytesNoCopy: all.contents(), count: ids.count * vocab * 2,
-                                           deallocator: .none))
+        }
+        if FileManager.default.fileExists(atPath: logitsOut) {
+            _ = try FileManager.default.replaceItemAt(URL(fileURLWithPath: logitsOut),
+                                                      withItemAt: URL(fileURLWithPath: partial))
         } else {
-            for (position, id) in ids.enumerated() {
-                try Task.checkCancellation()
-                try await runner.produce(token: id, position: position, into: logits)
-                try out.write(contentsOf: Data(bytes: logits.contents(), count: vocab * 2))
-            }
+            try FileManager.default.moveItem(atPath: partial, toPath: logitsOut)
         }
         if !args.quiet {
             let seconds = Date().timeIntervalSince(start)
@@ -209,8 +223,10 @@ private func score(args: Args, tokensFile: String, logitsOut: String,
         }
         return RunResult(exitCode: 0)
     } catch is CancellationError {
+        try? FileManager.default.removeItem(atPath: partial)
         return RunResult(exitCode: 130)
     } catch {
+        try? FileManager.default.removeItem(atPath: partial)
         return errored(stderr, "\(error)", 1)
     }
 }
