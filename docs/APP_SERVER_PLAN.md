@@ -1,0 +1,218 @@
+# Plan: HTTP-Server in der Mac-App
+
+Stand: 2026-12-07 · Basis: Branch `inkling2-support`, Commit `7abf89b`.
+Status: Entwurf. Der Plan stützt sich auf gelesenen Code; nichts davon ist
+gebaut oder gemessen.
+
+## 1. Ausgangslage
+
+Die Mac-App lädt das Modell nicht im eigenen Prozess. Sie startet über
+`launchctl` den `TurboFieldfareDecodeService` und spricht mit ihm über einen
+Unix-Socket (`DecodeServiceInferenceClient`). Der `TurboFieldfareServer` lädt
+ein eigenes Modell (`ServerModelSession.load`). Wer App und Server zusammen
+nutzt, hat also zwei Modellprozesse: Gewichte, Experten-Cache und KV-Cache sind
+doppelt vorhanden.
+
+Die Runtime ist auf einen Strom ausgelegt:
+
+- Ein `RealForwardRunner` besitzt genau einen `KVCacheManager` und eigene
+  Scratch-Puffer.
+- Die Slots für gestreamte Experten hängen am `Model` (`StreamersBox`, Zugriff
+  über `streamersQueue`). Kein Slot darf wiederverwendet werden, solange
+  GPU-Arbeit in der Warteschlange ihn noch benutzt.
+- Decode läuft über GEMV-Kernel für genau ein Token.
+- Der Server führt eine Generierung aus und hält bis zu vier weitere in der
+  Warteschlange (`ServerCoordinator`). Auch der Decode-Service arbeitet Befehle
+  strikt der Reihe nach ab.
+- [SYSTEM_DESIGN](SYSTEM_DESIGN.md) nennt Server-Batching ausdrücklich als
+  außerhalb des Umfangs.
+
+## 2. Entscheidungen
+
+| Thema | Entscheidung |
+| --- | --- |
+| Ort des HTTP-Listeners | Im Decode-Service-Prozess, nicht im GUI-Prozess |
+| Modellprozesse | Genau einer für Chat und HTTP |
+| Netz | Nur `127.0.0.1`, wie beim eigenständigen Server |
+| Echtes Batching (Stufe 3) | Nicht Teil dieses Plans |
+| Reihenfolge | Stufe 1 vollständig; für Stufe 2 zuerst nur die Machbarkeitsprüfung (2.0) |
+
+## 3. Stufe 1: ein Modellprozess, eine Warteschlange
+
+**Ziel:** Die Mac-App und der HTTP-Server teilen sich den Decode-Service-Prozess.
+Anfragen laufen nacheinander.
+
+### 3.1 Einen gemeinsamen Inferenz-Kern bauen
+
+Heute halten zwei Klassen das Modell, und sie arbeiten verschieden:
+
+| | `RealInferenceSession` (App) | `ServerModelSession` (Server) |
+| --- | --- | --- |
+| Eingabe | Prompt-String, Chat-Template | Nachrichtenverlauf und Tools |
+| KV-Cache | `runner.reset()` bei jeder Generierung | Ein Präfix wird wiederverwendet (`singlePrefix`) |
+| Laufzeit-Optionen | kommen aus der App | fest `RuntimeConfiguration(forceLogitsHead: true)` |
+
+- **Gemeinsamer Kern:** `ServerModelSession` wird der gemeinsame Kern. Eine
+  Chat-Anfrage der App wird auf einen `ValidatedChatRequest` abgebildet.
+  Schickt die App später den ganzen Verlauf mit, profitiert auch der Chat vom
+  Präfix-Cache.
+- **Optionen beim Laden:** `ServerModelSession.load` bekommt die
+  Laufzeit-Optionen der App als Parameter. Die Optionen gehen schon in den Hash
+  der Prompt-Cache-Domain ein; die Domain bleibt also stimmig.
+- **forceLogitsHead:** Entweder gilt es immer, oder es gilt immer dann, wenn der
+  Server eingeschaltet ist.
+- **Sampling-Parameter:** Zu prüfen ist, ob die App Temperatur, Top-K und Top-P
+  vollständig auf `generationConfig` abbilden kann.
+
+### 3.2 Eine Warteschlange für Chat und HTTP
+
+- **Gemeinsamer Coordinator:** Auch die Chat-Generierung läuft über
+  `ServerCoordinator.run`.
+- **Chat ohne Limit, an der Spitze:** Eine Chat-Anfrage wird immer angenommen
+  und an die Spitze der Warteschlange gestellt. Eine laufende Generierung
+  unterbricht sie nicht, auch keine HTTP-Generierung: Der HTTP-Client bekäme
+  sonst eine abgebrochene Antwort. Die App erlaubt ohnehin nur eine
+  Chat-Generierung zur selben Zeit (`GenerationTaskRegistry`); es wartet also
+  höchstens eine Chat-Anfrage.
+- **Limit nur für HTTP:** Die Belegung ist höchstens eine laufende Generierung,
+  eine wartende Chat-Anfrage und `queueLimit` (Standard 4) wartende
+  HTTP-Anfragen. Jede weitere HTTP-Anfrage bekommt wie heute HTTP 429 mit dem
+  Code `queue_full`.
+- **Anpassung im Coordinator:** `ServerCoordinator.run` bekommt einen
+  Parameter, etwa `priority: .interactive`. Er reiht die Anfrage vorn ein und
+  nimmt sie von der Prüfung `waiters.count < queueLimit` aus.
+- **Wartezeit des Chats:** Der Chat wartet höchstens auf das Ende der gerade
+  laufenden Generierung, nie auf die ganze Warteschlange. Bei großem
+  `max_completion_tokens` einer HTTP-Anfrage kann das trotzdem dauern.
+- **Wartestatus in der App:** Das Gegenstück zum Heartbeat beim Streaming ist
+  ein Status im HUD, etwa „wartet auf laufende Server-Anfrage“. Ohne ihn wirkt
+  die App beim Warten eingefroren.
+- **Gezieltes Abbrechen:** Heute bricht `.cancel` alles ab, was gerade läuft
+  (`Sources/TurboFieldfareDecodeService/Entry.swift`). Nötig ist ein
+  `cancel(generationID)`, damit ein abgebrochener HTTP-Client nicht den Chat
+  stoppt und der Chat nur sich selbst abbricht.
+- **Bewusste Einschränkung:** Chat und HTTP verdrängen sich gegenseitig das
+  KV-Präfix; nach jedem Wechsel muss neu vorgerechnet werden (Prefill). Das
+  wird dokumentiert und erst in Stufe 2 gelöst.
+
+### 3.3 Den HTTP-Listener in den Decode-Service verlegen
+
+- **Abhängigkeit:** Das Target `TurboFieldfareDecodeService` bekommt
+  `TurboFieldfareServerCore` als Abhängigkeit in `Package.swift`; damit kommt
+  NIO in das Service-Binary.
+- **Neue Protokoll-Elemente:**
+  - Befehle: `.startHTTPServer(port, queueLimit, modelID)` und `.stopHTTPServer`
+  - Events: `serverStarted`, `serverFailed` und `serverStatus(active, queued)`
+- **Hauptschleife umbauen:** Die Schleife in `Entry.swift` arbeitet heute streng
+  seriell und blockiert, solange generiert wird. Generierungen müssen dort als
+  Tasks über den Coordinator laufen, nicht inline.
+- **Socket-Schreibzugriffe:** Jede Generierung hat heute einen eigenen
+  Writer-Thread (`DecodeServiceOutbox`). Diese Schreibzugriffe auf den Socket
+  müssen serialisiert werden. Die Events tragen schon eine `generationID`.
+- **Lebenszyklus:**
+  - Der Listener bindet weiter nur an `127.0.0.1`; das ist in
+    `TurboFieldfareHTTPServer.start` schon fest eingestellt.
+  - Ist der Port belegt, etwa weil ein eigenständiger `TurboFieldfareServer`
+    läuft, erscheint ein Fehler in der UI.
+  - Wird das Modell neu geladen, zum Beispiel nach einer Änderung der
+    Kontextlänge, stoppt der Server vorher oder antwortet mit 503.
+  - Der Server lebt nur so lange wie die App.
+
+### 3.4 Die App-Oberfläche erweitern
+
+- **Einstellungen:** Schalter „Lokaler Server“, Port und Größe der
+  Warteschlange.
+- **HUD:** URL sowie Anzeige, ob gerade generiert wird und wie viele Anfragen
+  warten.
+- **Neustart-Hinweis:** Steuerelemente, die einen Neustart des Modells
+  auslösen, zeigen einen Hinweis, solange der Server läuft.
+
+### 3.5 Tests
+
+- **Unit-Tests:** zwei Quellen in einem Coordinator, Abbrechen über die ID,
+  Codec der neuen Befehle. Eine Chat-Anfrage wird bei voller HTTP-Schlange
+  angenommen und als nächste ausgeführt; die nächste HTTP-Anfrage bekommt 429.
+- **Integrationstest:** über `Scripts/test.sh`, mit nur einem Modellprozess. Ein
+  Chat läuft, während eine curl-Anfrage wartet. Geprüft werden Reihenfolge,
+  Abbrechen und `/health`.
+
+## 4. Stufe 2: zwei Sitzungen, abwechselnd Token für Token
+
+**Ziel:** Chat und HTTP generieren verzahnt, jede Seite mit eigenem KV-Cache und
+eigenem Präfix.
+
+### 4.0 Machbarkeitsprüfung vor jedem Umbau
+
+- **Was geteilt wäre:** Ein `RealForwardRunner` besitzt seinen eigenen KV-Cache
+  und eigene Scratch-Puffer. Geteilt wäre nur das `Model` mit den
+  Experten-Slots in `StreamersBox`; dieser Zugriff ist schon über
+  `streamersQueue` serialisiert.
+- **Sichere Wechselpunkte:** `produce` und das Ende eines Prefill-Abschnitts
+  scheinen auf die GPU zu warten (`waitForCompletion` in
+  `RealForwardRunner.swift`). Danach wären Token-Grenzen sichere Wechselpunkte.
+  Das ist zu bestätigen, vor allem für den Zustand der LFU-Zählung und der
+  Slots in `PreadExpertStreamer`.
+- **Speicher:** messen, was ein zweiter Runner mit KV-Cache, Scratch und
+  `RawCompletionScratch` je Kontextlänge kostet.
+- **Korrektheitsprobe:** Zwei Runner auf einem `Model` erzeugen abwechselnd
+  Tokens mit Temperatur 0. Die Ausgabe muss Token für Token mit einem
+  Einzellauf übereinstimmen. Scheitert diese Probe, endet Stufe 2 hier.
+
+### 4.1 Scheduler für den GPU-Zugriff
+
+- **Ein Turn für alle:** Ein Actor `ModelTurnScheduler` vergibt einen einzigen
+  globalen Turn. Jede Sitzung holt ihn pro Decode-Token beziehungsweise pro
+  Prefill-Abschnitt und gibt ihn danach zurück. Die Reihenfolge ist
+  Round-Robin; Chat-Priorität ist optional.
+- **Einbau:** `runRawCompletion` wartet bei jedem Token auf `produce`. Ein
+  Wrapper `TurnGatedProducer` um den Runner kann den Turn dort holen, ohne die
+  Runtime anzufassen.
+- **Prefill:** Zuerst wird der ganze Prefill gesperrt. Das ist einfach, aber ein
+  langer Prompt blockiert den anderen Strom dann für Sekunden. Danach kommt ein
+  asynchroner Haken pro Abschnitt in `prefillChunked`; der heutige `onProgress`
+  ist synchron und reicht dafür nicht.
+
+### 4.2 Pool aus geladenem Modell und Generierungsplätzen
+
+- **Aufteilung:** `ServerModelSession` wird geteilt in `LoadedModel` (Context,
+  Model, Tokenizer, einmal vorhanden) und `GenerationSlot` (Runner, Scratch,
+  Prompt-Cache, mehrfach vorhanden).
+- **Zuordnung:** Am Anfang N = 2 Plätze, Chat fest auf A und HTTP fest auf B.
+  Später können HTTP-Clients über einen Präfix-Treffer zugeordnet werden.
+- **Warteschlangen:** Der Coordinator führt eine Warteschlange pro Platz statt
+  einer globalen. Die Chat-Regel aus 3.2 entfällt dann: Der Chat wartet nicht
+  mehr auf HTTP, und `queueLimit` gilt nur für den HTTP-Platz.
+
+### 4.3 Experten-Cache beobachten
+
+Zwei Kontexte konkurrieren um 16 LFU-Slots pro Schicht. `evictionCount` und I/O
+pro Token werden getrennt nach Solo- und Zwei-Strom-Betrieb gemessen. Defaults
+wie die Slot-Zahl ändern sich nur auf Grundlage dieser Messungen.
+
+### 4.4 Diagnose und Oberfläche
+
+- **Rate pro Strom:** Das HUD zeigt die Rate je Strom. Die Zähler des Runners
+  gelten pro Strom, die I/O-Zähler im Model sind global und müssen den Strömen
+  zugeordnet werden.
+- **Kleine Macs:** Auf 8-GB-Macs wird der zweite Platz eventuell gesperrt oder
+  auf 4K begrenzt.
+
+### 4.5 Abnahme
+
+- **Korrektheit:** Verzahnte und einzelne Ausgaben sind bei Temperatur 0
+  identisch.
+- **Leistung:** Nach [COMMUNITY_BENCHMARKS](COMMUNITY_BENCHMARKS.md) messen:
+  Solo-Betrieb gegen zwei Ströme, jeweils Gesamtrate, Rate pro Strom und Zeit
+  bis zum ersten Token.
+- **Abbruchkriterium:** Liegt die Gesamtrate mit zwei Strömen deutlich unter dem
+  Solo-Betrieb, bringt Stufe 2 nur Bequemlichkeit und keinen Durchsatz. Dann
+  reicht Stufe 1.
+
+## 5. Stufe 3: echtes Batching (nicht geplant)
+
+Zwei Sequenzen pro Vorwärtsdurchlauf bräuchten neue Decode-Kernel für kleine
+Batches statt GEMV, eine Attention über getrennte KV-Caches und Expert-Routing
+über die Vereinigungsmenge der Experten. Weil jedes Token andere Experten
+wählt, steigt der I/O-Aufwand; der Gewinn ist bei diesem SSD-Streaming-Design
+deshalb viel kleiner als bei Modellen, die komplett im RAM liegen. Der
+batched-MoE-Pfad aus dem Prefill wäre ein möglicher Ausgangspunkt.
