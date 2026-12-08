@@ -1,7 +1,8 @@
 # Plan: Unterstützung für Qwen4-35B-A3B
 
 Stand: 2026-12-07 · Basis: Branch `inkling2-support` (Commit `9f525db`).
-Status: Machbarkeitsanalyse und Phasenplan. Es gibt noch keinen Code.
+Status: Machbarkeitsanalyse und Phasenplan; Phase 0 ist erledigt
+(2026-12-08). Es gibt noch keinen Runtime-Code.
 
 ## 1. Entscheidungen (Vorschlag)
 
@@ -44,8 +45,8 @@ Neue Quantformate oder Loop-Strukturen wie bei Inkling gibt es nicht.
 
 Konventionen des Packs laut mlx-lm `checkpoint.py`:
 
-- `block_inject_weight` (8192 → 4) ist bereits in `input_mix_weight_down` eingefaltet: 260 = 256 Low-Rank-Zeilen + 4 Inject-Zeilen. Die Reihenfolge der Zeilen ist in Phase 0 zu prüfen.
-- Die Norm-Gewichte `q_norm`, `k_norm`, `hc_norm`, `norm_key`, `norm_query`, `norm_conv` und die Indexer-Layernorms sind vermutlich schon als `1 + w` gespeichert. `linear_attn.norm` ist keine solche Norm. Auch das ist in Phase 0 zu prüfen.
+- `block_inject_weight` (8192 → 4) ist bereits in `input_mix_weight_down` eingefaltet: 260 = 256 Low-Rank-Zeilen + 4 Inject-Zeilen (Zeilen 256–259; in Phase 0 bestätigt).
+- Die Norm-Gewichte `q_norm`, `k_norm`, `hc_norm`, `norm_key`, `norm_query`, `norm_conv` und die Indexer-Layernorms sind schon als `1 + w` gespeichert. `linear_attn.norm` ist keine solche Norm (in Phase 0 bestätigt).
 - Die PLE liegt auf `model.layers.1`. Die Config sagt `ple_layer_ids: [2]`, die Ids sind aber 1-basiert (`layer_idx + 1 in ple_layer_ids`). Das ist also kein Fehler, anders als im mlx-serve-Issue vermutet.
 
 ### 2.2 Architektur und Abgleich mit dem Bestand
@@ -157,7 +158,8 @@ Die Conv ist um 3 dilatiert und braucht deshalb einen Zustand von 9 Zeilen
    für einen festen Token-Strom.
 2. **Packkonventionen:** `1 + w` bei den Normen und die Reihenfolge der
    Zeilen von Inject und Down müssen stimmen. Ein Fehler hier wirkt sich in
-   allen 80 Hyper-Connections aus.
+   allen 80 Hyper-Connections aus. In Phase 0 gegen das Original geprüft;
+   ein Test im Repacker sollte die Konvention trotzdem festhalten.
 3. **Numerik der Hyper-Connections in FP16:** Die Streams summieren 40 Layer
    lang auf. Wie bei Inkling sollten Hidden-State und Residual in FP32 bleiben.
 4. **Golden-Werte vom echten Modell:** mlx-lm braucht für das 31-GB-Pack
@@ -174,18 +176,102 @@ Die Conv ist um 3 dilatiert und braucht deshalb einen Zustand von 9 Zeilen
 
 ## 3. Phasen
 
-### Phase 0 – Vorarbeiten (klein)
+### Phase 0 – Vorarbeiten (klein) – erledigt
 
-- Verbleibende Konventionen am Pack prüfen, mit Range-Reads einzelner Tensoren,
-  ohne Volldownload:
-  - Zeilen 256–259 von `input_mix_weight_down` gegen die Referenz-Konvertierung
-  - `1 + w` bei den Normen (Werte nahe 1 statt nahe 0)
-- `tokenizer.json` mit dem von Qwen 3.6 vergleichen. Die Vokabulargröße ist
-  gleich, Spezial-Tokens und Merges sind noch zu prüfen.
-- Eine Python-Umgebung für Referenzwerte einrichten, im Scratch-Verzeichnis
-  und mit `-I`. Ein Toy-Config mit allen Mechanismen: Hyper-Connections, PLE
-  mit kleinen Primzahl-Tabellen, Indexer mit kleinem Budget (z. B. 8 Tokens),
-  damit die Auswahl tatsächlich greift.
+Geprüft am 2026-12-08 mit Range-Reads einzelner Tensoren, ohne Volldownload:
+gepinntes Pack (`a273992c`) gegen das BF16-Original `Qwen/Qwen4-35B-A3B`
+(Revision `c93e56b88723044caa5fb44d752795e41f7a0cc8`). Die 4-Bit-Werte wurden
+in Python dequantisiert (MLX affine, `scale·q + bias`, Nibbles mit dem
+niedrigen zuerst).
+
+- **Normen `1 + w`: bestätigt.** `hc_norm` (Layer und Mixer), `q_norm`,
+  `k_norm`, die Indexer-Layernorms und `norm_key`, `norm_query`, `norm_conv`
+  der PLE sind im Pack genau Original + 1 (Abweichung nur BF16-Rundung,
+  Kosinus 0,999998). `linear_attn.norm` ist unverändert übernommen. Der
+  Runtime multipliziert also direkt mit dem gespeicherten Gewicht; der
+  Repacker addiert nichts.
+- **Inject-Zeilen: bestätigt.** In `input_mix_weight_down` [260, 8192] sind
+  die Zeilen 0–255 die Low-Rank-Projektion und die Zeilen 256–259 der
+  `block_inject_weight` (Kosinus ≥ 0,991 gegen das Original, Abweichung im
+  Rahmen der 4-Bit-Quantisierung; Zeile 256 gegen Down-Zeile 0: Kosinus 0,17).
+  Der Runtime liest beide aus einem GEMV und trennt danach.
+- **Hash-Multiplikatoren: bitgleich.** Das Original enthält
+  `ple_embedding.layer_multipliers` = `[23703573157769, 20109073645365,
+  8052911324071]`. Die Formel aus §2.3 mit `seed = 1234` liefert genau diese
+  Werte.
+- **N-Gramm-Tabellen: Split bestätigt.** Das Original speichert eine
+  zusammenhängende Tabelle in 128 gleich großen Shards (je 1.250.028 Zeilen à
+  128, BF16). Tabelle k im Pack beginnt bei der Summe der Primzahlen der
+  Tabellen davor. Stichproben (Tabelle 0 Zeilen 0 und 12345, Tabelle 1 Zeile 0,
+  letzte Zeile von Tabelle 15) stimmen mit Kosinus ≥ 0,9956 überein.
+- **EOS für den Hash: 248044 `<|endoftext|>` in beiden Referenzen.**
+  Transformers und mlx-lm lesen `text_config.eos_token_id`; im Pack wie im
+  Original ist das 248044. `<|im_end|>` (248046) beginnt keinen neuen
+  Abschnitt.
+- **Tokenizer gegenüber Qwen 3.6:**
+  - Vokabular (248.044 Einträge), Merges (247.587, nur anders serialisiert),
+    Pre-Tokenizer, Post-Processor und Decoder sind identisch, ebenso die 33
+    Added Tokens mit ihren Ids.
+  - **Kein NFC-Normalizer mehr** (Qwen 3.6: `NFC`). Text, der nicht in NFC
+    vorliegt, wird also anders tokenisiert.
+  - **`ignore_merges: true`** (Qwen 3.6: `false`). swift-transformers
+    unterstützt das nicht; für Inkling fand der Opt-in-Test keinen
+    Unterschied. Für Qwen4 braucht es einen eigenen Vergleich gegen die
+    Python-Referenz.
+  - `<think>`, `</think>`, `<tool_call>`, `</tool_call>`, `<tool_response>`
+    und `</tool_response>` sind jetzt **Spezial-Tokens**. `Tokenizer.decode`
+    entfernt Spezial-Tokens standardmäßig (`skipSpecialTokens: true`). Der
+    Decoder für Reasoning und Tool-Calls muss diese Tokens deshalb über ihre
+    Ids erkennen oder ohne Überspringen dekodieren (Phase 2).
+- **Speicherplatz:** Auf dem Datenvolume dieses Macs waren beim Prüfen nur
+  13 GB frei. Die Installation braucht ~31,3 GB plus 1 GB Reserve. Vor
+  Phase 1 mit echtem Download muss also Platz geschaffen werden.
+
+**Referenzumgebung (2026-12-08):** Python 3.12, PyTorch 2.15.0, Transformers
+5.26.0.dev0 vom Merge-Commit `e5f7ee3`, als venv im Scratch-Verzeichnis der
+Sitzung (~0,8 GB). Ergebnisse:
+
+- **Toy-Modell mit allen Mechanismen:** 4 Layer (3 GDN, 1 Attention mit
+  Indexer), hidden 64, 4 Hyper-Connection-Streams mit Rang 16, PLE auf
+  Layer 1 mit 4 Tabellen (Primzahlen 101, 103, 107, 109), Indexer mit Budget
+  8 und Blöcken à 4, 8 Experten top-2, Sigmoid-Gate im GDN, Norm-Gewichte
+  zufällig um 0 (damit `1 + w` greift). 30 Tokens mit zwei EOS in der Mitte.
+  Gespeichert sind Config, Gewichte (1,8 MB), Eingabe, Hash-Ids und Logits.
+- **Cache-Pfad der Referenz:** Prefill mit 13 Tokens und danach tokenweises
+  Decode stimmt mit dem vollen Forward überein (maximal 3,8·10⁻⁷ bei
+  Logits um 1). Die Goldens gelten also für beide Pfade.
+- **Indexer greift genau wie in §2.3 beschrieben:** Gegen dieselben Gewichte
+  mit unbegrenztem Budget sind die Logits bis Position 10 gleich (höchstens
+  11 = 8 + 3 sichtbare Tokens) und weichen ab Position 11 um 0,2–0,5 ab.
+- **Hash:** Eine unabhängige Implementierung der Formel aus §2.3 in reinem
+  Python (64-Bit mit Vorzeichen, Überlauf, EOS-Regel) trifft die Referenz
+  bitgenau, im Toy-Modell und für die echte Config. Für die echte Config gibt
+  es Goldens zu drei Fällen: ein gerenderter Chat (69 Tokens), „The capital
+  of France is“ und ein Text mit `<|endoftext|>` in der Mitte. Sie enthalten
+  die Zeilen-Ids je Tabelle und global.
+- **Tokenizer:** Auf 214 Texten (alle Markdown- und Swift-Dateien dieses
+  Repos ohne `scratch/`, plus Mehrsprachiges, Emoji, Code, URLs; 423.401
+  Tokens) ändert
+  `ignore_merges` nichts. Dass swift-transformers das Flag ignoriert, ist
+  also unkritisch. Gegenüber dem Qwen-3.6-Tokenizer unterscheiden sich nur
+  Texte in NFD-Form (z. B. `e` + kombinierender Akzent). Sie zerfallen ohne
+  NFC in mehr Tokens. Für die Bitgleichheit muss die Runtime den Text wie die
+  Referenz **nicht** normalisieren.
+- **Chat-Template:** Der von Transformers gerenderte Prompt bestätigt das Format
+  aus Phase 2: `<|im_start|>system\nReasoning effort is set to high.<|im_end|>`,
+  danach die eigene System-Nachricht als zweiter System-Turn, frühere
+  Assistant-Turns als `<think>…</think>Antwort` und als Generation-Prompt
+  `<|im_start|>assistant\n<think>`.
+
+Die Skripte liegen in [`Scripts/qwen4`](../Scripts/qwen4/README.md), mit
+Anleitung für die Referenzumgebung. Darunter ist `ngram_hash.py`, die
+unabhängige Hash-Implementierung als Vorlage für den Swift-Port. Die Goldens
+liegen in
+[`Tests/TurboFieldfare/Core/Tokenization/Fixtures/Qwen4`](../Tests/TurboFieldfare/Core/Tokenization/Fixtures/Qwen4/README.md)
+und werden als Ressourcen des Test-Targets mitkopiert. Die Toy-Gewichte
+(1,8 MB) sind wegen `*.safetensors` in `.gitignore` nicht versioniert. Eine
+Kopie liegt lokal in `scratch/qwen4-toy/`; `toy_reference.py` erzeugt sie
+reproduzierbar neu.
 
 ### Phase 1 – Format und Installer (`qwen4`, mittel)
 
@@ -298,8 +384,7 @@ Indexer.
 
 - **EOS für den Hash:** Die Text-Config nennt 248044 `<|endoftext|>`, die
   Top-Level-Config `[248046, 248044]`. Der Hash in Transformers nutzt die
-  Text-Config (248044). In Phase 0 ist zu bestätigen, dass mlx-lm dieselbe Id
-  verwendet.
+  Text-Config (248044); mlx-lm ebenso (in Phase 0 bestätigt, erledigt).
 - Ist ein Kontext über 4K für TurboFieldfare überhaupt sinnvoll (Prefill-Zeit,
   Index-Top-k)? Davon hängt ab, wie viel Aufwand M2 verdient.
 - Sollen die Downloads (31 GB) und der Platzbedarf in der App
