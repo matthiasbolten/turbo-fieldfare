@@ -138,6 +138,8 @@ public struct GFTokenizer: @unchecked Sendable {
         case .gemma4: .gemma
         case .qwen36: .chatml
         case .inkling2: .inkling
+        // ChatML framing; the Qwen4 template details follow in phase 2.
+        case .qwen4: .chatml
         }
     }
 

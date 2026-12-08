@@ -273,7 +273,60 @@ und werden als Ressourcen des Test-Targets mitkopiert. Die Toy-Gewichte
 Kopie liegt lokal in `scratch/qwen4-toy/`; `toy_reference.py` erzeugt sie
 reproduzierbar neu.
 
-### Phase 1 – Format und Installer (`qwen4`, mittel)
+### Phase 1 – Format und Installer (`qwen4`, mittel) – erledigt
+
+Umgesetzt am 2026-12-08 auf Basis von `45593a3` (M3 Max, 48 GB, macOS 26.7.3,
+Swift 6.4.2). Abweichungen vom Plan unten:
+
+- **`ple.bin` ohne verschränkte Datensätze.** Jede Tabelle liegt als drei
+  seitenausgerichtete Bereiche in der Datei: Gewichte [rows, 64 B], dann
+  Skalen und Biases [rows, 4 B] (BF16). So bleibt die Installation eine reine
+  Range-Kopie mit Resume und Prüfsummen wie bei den Experten. Eine Zeile
+  braucht damit drei Reads (64 + 4 + 4 B) statt einem. Ob sich ein Umsortieren
+  in 72-B-Datensätze lohnt, wird in Phase 4 an der gemessenen Latenz
+  entschieden; es wäre ein zusätzlicher Schritt nach dem Download.
+- **Offsets im Manifest statt in `layout.json`:** `manifest.json -> ple` nennt
+  Datei, Layer, Größe und je Tabelle Zeilen, Spalten, Bits, Gruppengröße sowie
+  Offset und Größe der drei Bereiche. `layout.json` bleibt das unveränderte
+  Experten-Layout.
+- **Router bleibt BF16** (`quant.router`: Schema `none`, 16 Bit), ohne
+  Umwandlung nach FP16 oder FP32. Ob der Kernel BF16 direkt liest oder der
+  Loader umwandelt, entscheidet Phase 3.
+- `Qwen4Config` (Runtime) und `Qwen4ArchInfo` (Installer) beschreiben die
+  Erweiterung unabhängig mit denselben Schlüsseln; `manifest.json -> arch.qwen4`
+  wird beim Laden gegen `ArchConfig.qwen4_35B_A3B` geprüft. Der Runtime
+  validiert außerdem Quantisierung und `ple` (Tabellenzahl, Primzahlen, Breite,
+  Bereichsgrößen, keine Überlappung, Lage innerhalb von `ple.bin`).
+- Der `RealForwardRunner` lehnt `qwen4` mit `unsupportedFamily` ab, bis Phase 4
+  den eigenen Runner bringt. Die App kennt den Installer-Deskriptor, bietet
+  Qwen4 aber erst ab Phase 5 im Picker an. Der Tokenizer-Dialekt ist bis
+  Phase 2 vorläufig `chatml`.
+
+`--dry-run` gegen das gepinnte Pack (`TurboFieldfareRepack --model qwen4
+--output scratch/qwen4.gturbo --dry-run`):
+
+| | |
+|---|---|
+| Payload | 31.261.491.440 B in 487 Range-Requests |
+| Ausgabe | 31.262.022.912 B |
+| davon `ple.bin` | 11.520.638.976 B |
+| `layout.json` | 22.493.846 B |
+| Experten | affine 4-bit, Stride 1.769.472 B |
+| Platzbedarf | 32,4 GB; frei waren 16,66 GB (zu wenig, kein echter Download) |
+
+Tests: `Qwen4RepackPlannerTests` (Config-Parsing und Baseline-Abgleich,
+Hash-Konstanten, Reihenfolge der residenten Tensoren, `ple.bin`-Layout,
+fehlende Tabelle, falsche Zeilenzahl, Manifest), `RemoteQwen4InstallTests`
+(vollständige Installation mit byte-genauem Vergleich aller PLE-Bereiche,
+Abbruch und Resume, Prüfung mit `verify-install`) und `Qwen4FormatTests`
+(Installer-Manifest gegen Runtime-Baseline, sieben Arten defekter Manifeste)
+gegen einen synthetischen Snapshot (`SyntheticQwen4Snapshot`). Alle laufen
+mit `Scripts/test.sh` grün. In der vollen Suite schlug nur
+`AppModelTests.changingModelPathInvalidatesLoadedStateAndDiagnostics` fehl:
+Die App meldet „Not enough storage“, weil auf dem Volume nur 14 GiB frei
+waren. Der Test hängt vom freien Platz ab, nicht von dieser Änderung.
+
+Ursprünglicher Plan:
 
 - `ModelFamily.qwen4` (Runtime) und `RepackModelFamily.qwen4`;
   `ArchConfig.qwen4_35B_A3B` mit den Erweiterungen `hcCount`, `hcLowrank`,

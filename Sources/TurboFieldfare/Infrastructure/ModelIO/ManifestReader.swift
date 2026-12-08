@@ -45,6 +45,36 @@ public struct ManifestArch: Decodable, Equatable, Sendable {
     public let linearConvKernelSize: Int?
     /// Inkling 2 only.
     public let inkling: InklingConfig?
+    /// Qwen4 only.
+    public let qwen4: Qwen4Config?
+}
+
+/// One Qwen4 n-gram table in `ple.bin`: `rows` rows of `columns` MLX affine
+/// values, with the weights, BF16 scales and BF16 biases in three regions.
+public struct ManifestPLETable: Decodable, Equatable, Sendable {
+    public let table: Int
+    public let rows: Int
+    public let columns: Int
+    public let bits: Int
+    public let groupSize: Int
+    public let weightsOffset: UInt64
+    public let weightsSize: UInt64
+    public let scalesOffset: UInt64
+    public let scalesSize: UInt64
+    public let biasesOffset: UInt64
+    public let biasesSize: UInt64
+
+    /// Bytes of one row in each region.
+    public var weightsRowBytes: UInt64 { UInt64(columns * bits / 8) }
+    public var scalesRowBytes: UInt64 { UInt64(columns / groupSize * 2) }
+}
+
+/// `manifest.json -> ple` (Qwen4): the n-gram tables of the PLE layer.
+public struct ManifestPLE: Decodable, Equatable, Sendable {
+    public let file: String
+    public let layer: Int
+    public let size: UInt64
+    public let tables: [ManifestPLETable]
 }
 
 public struct ManifestQuantSlot: Decodable, Equatable, Sendable {
@@ -76,6 +106,8 @@ public struct Manifest: Decodable, Equatable, Sendable {
     public let expertsPerLayer: Int
     public let numLayers: Int
     public let expertStride: UInt64
+    /// Qwen4 only.
+    public let ple: ManifestPLE?
 }
 
 public enum ManifestReader {
@@ -160,12 +192,67 @@ public enum ManifestReader {
         for f in requiredFiles {
             if m.files[f] == nil { throw ModelError.missingFile(name: f) }
         }
+        if expected.family == .qwen4 {
+            try validatePLE(m, expected: expected)
+        } else if m.ple != nil {
+            throw ModelError.indexCorrupt(detail: "manifest.ple is only valid for qwen4")
+        }
         for L in 0..<m.numLayers {
             let padded = String(format: "packed_experts/layer_%02d.bin", L)
             let plain  = "packed_experts/layer_\(L).bin"
             if m.files[padded] == nil && m.files[plain] == nil {
                 throw ModelError.missingFile(name: padded)
             }
+        }
+    }
+
+    /// Qwen4: `ple.bin` must be listed, and every n-gram table must match the
+    /// configured row count and width and fit inside the file without overlap.
+    static func validatePLE(_ m: Manifest, expected: ArchConfig) throws {
+        guard let q = expected.qwen4 else {
+            throw ModelError.indexCorrupt(detail: "qwen4 baseline without qwen4 config")
+        }
+        guard let ple = m.ple else {
+            throw ModelError.indexCorrupt(detail: "manifest.ple is required for qwen4")
+        }
+        guard ple.file == "ple.bin", let entry = m.files[ple.file] else {
+            throw ModelError.missingFile(name: "ple.bin")
+        }
+        guard entry.size == ple.size else {
+            throw ModelError.indexCorrupt(
+                detail: "manifest.ple.size \(ple.size) != files[ple.bin].size \(entry.size)")
+        }
+        guard ple.layer == q.pleLayer, ple.tables.count == q.ngramTableCount else {
+            throw ModelError.indexCorrupt(
+                detail: "manifest.ple: \(ple.tables.count) tables on layer \(ple.layer); "
+                    + "expected \(q.ngramTableCount) on layer \(q.pleLayer)")
+        }
+        var regions: [(UInt64, UInt64)] = []
+        for (k, t) in ple.tables.enumerated() {
+            let name = "manifest.ple.tables[\(k)]"
+            guard t.table == k, t.rows == q.ngramTableSizes[k], t.columns == q.ngramTableDim,
+                  t.bits == 4, t.groupSize == Quantization.groupSize,
+                  t.columns % t.groupSize == 0 else {
+                throw ModelError.indexCorrupt(detail: "\(name) does not match the qwen4 config")
+            }
+            let rows = UInt64(t.rows)
+            guard t.weightsSize == rows * t.weightsRowBytes,
+                  t.scalesSize == rows * t.scalesRowBytes,
+                  t.biasesSize == rows * t.scalesRowBytes else {
+                throw ModelError.indexCorrupt(detail: "\(name) region sizes do not match its rows")
+            }
+            for (offset, size) in [(t.weightsOffset, t.weightsSize),
+                                   (t.scalesOffset, t.scalesSize),
+                                   (t.biasesOffset, t.biasesSize)] {
+                guard offset <= ple.size, size <= ple.size - offset else {
+                    throw ModelError.indexCorrupt(detail: "\(name) region exceeds ple.bin")
+                }
+                regions.append((offset, size))
+            }
+        }
+        regions.sort { $0.0 < $1.0 }
+        for (a, b) in zip(regions, regions.dropFirst()) where a.0 + a.1 > b.0 {
+            throw ModelError.indexCorrupt(detail: "manifest.ple regions overlap")
         }
     }
 
@@ -186,6 +273,10 @@ public enum ManifestReader {
             try validateInklingQuant(quant)
             return
         }
+        if family == .qwen4 {
+            try validateQwen4Quant(quant)
+            return
+        }
         let slots: [(String, ManifestQuantSlot, Set<Int>)] = [
             ("embedding", quant.embedding, [4]),
             ("attention", quant.attention, [4]),
@@ -201,6 +292,24 @@ public enum ManifestReader {
                   slot.groupSize == Quantization.groupSize else {
                 throw ModelError.indexCorrupt(detail: "unsupported quantization for \(name)")
             }
+        }
+    }
+
+    /// Qwen4: affine 4-bit everywhere except the BF16 router.
+    private static func validateQwen4Quant(_ quant: ManifestQuant) throws {
+        for (name, slot) in [("embedding", quant.embedding), ("attention", quant.attention),
+                             ("sharedExpert", quant.sharedExpert),
+                             ("routedExpert", quant.routedExpert)] {
+            guard slot.weightBits == 4,
+                  slot.scheme.lowercased() == "affine",
+                  slot.scaleType.lowercased() == "bf16",
+                  slot.biasType.lowercased() == "bf16",
+                  slot.groupSize == Quantization.groupSize else {
+                throw ModelError.indexCorrupt(detail: "unsupported quantization for \(name)")
+            }
+        }
+        guard quant.router.scheme == "none", quant.router.weightBits == 16 else {
+            throw ModelError.indexCorrupt(detail: "unsupported quantization for router")
         }
     }
 
@@ -304,6 +413,11 @@ public enum ManifestReader {
             throw ModelError.archMismatch(field: "inkling",
                                           expected: e.inkling?.description ?? "absent",
                                           actual: a.inkling?.description ?? "absent")
+        }
+        if a.qwen4 != e.qwen4 {
+            throw ModelError.archMismatch(field: "qwen4",
+                                          expected: e.qwen4?.description ?? "absent",
+                                          actual: a.qwen4?.description ?? "absent")
         }
     }
 

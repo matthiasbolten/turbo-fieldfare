@@ -7,6 +7,7 @@ enum RepackModelFamily: String, Sendable, Equatable {
     case gemma4 = "gemma4"
     case qwen36 = "qwen36"
     case inkling2 = "inkling2"
+    case qwen4 = "qwen4"
 }
 
 /// Inkling 2 (`model_type == "inkling2_loop"`) facts that have no slot in the
@@ -110,6 +111,8 @@ struct ArchInfo: Sendable, Equatable {
     let linearConvKernelSize: Int
     /// Present only for the Inkling 2 family.
     var inkling: InklingArchInfo? = nil
+    /// Present only for the Qwen4 family.
+    var qwen4: Qwen4ArchInfo? = nil
 
     static func load(configPath: String) throws -> ArchInfo {
         let data = try Data(contentsOf: URL(fileURLWithPath: configPath))
@@ -124,6 +127,9 @@ struct ArchInfo: Sendable, Equatable {
         }
         if (root["model_type"] as? String) == "inkling2_loop" {
             return try loadInkling2(configPath: configPath, tc: tc)
+        }
+        if (root["model_type"] as? String) == "qwen4_moe" {
+            return try loadQwen4(configPath: configPath, tc: tc)
         }
         return try loadGemma4(configPath: configPath, tc: tc)
     }

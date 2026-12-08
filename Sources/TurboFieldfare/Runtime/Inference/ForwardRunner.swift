@@ -36,7 +36,8 @@ public func makeForwardRunner(model: Model,
     case .inkling2:
         return try InklingForwardRunner(model: model, context: context, maxContext: maxContext,
                                         chunkTokens: runtimeConfiguration.prefillChunkTokens)
-    case .gemma4, .qwen36:
+    case .gemma4, .qwen36, .qwen4:
+        // Qwen4 is rejected by RealForwardRunner until its runner exists.
         return try RealForwardRunner(model: model, context: context, maxContext: maxContext,
                                      runtimeConfiguration: runtimeConfiguration)
     }

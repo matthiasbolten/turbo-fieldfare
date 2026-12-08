@@ -197,6 +197,10 @@ private func run(_ values: [String]) async -> Int32 {
             print("Planned output bytes: \(result.plannedOutputBytes)")
             print("Planned layout.json bytes: \(try result.plannedLayoutBytes())")
             for line in result.plannedExpertFormats { print("Experts \(line)") }
+            if let ple = result.plannedPLE {
+                print("PLE: \(ple.tables) n-gram tables for layer \(ple.layer), "
+                      + "ple.bin \(ple.bytes) bytes (included in output bytes)")
+            }
             print("Disk: \(disk.availableBytes) bytes available, "
                   + "\(disk.requiredBytes) required including staging and reserve"
                   + (disk.canInstall ? "" : " (insufficient)"))

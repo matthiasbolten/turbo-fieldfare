@@ -67,9 +67,15 @@ public struct RemoteStreamingRepackResult: Sendable {
     /// remaining output, one staging chunk and the reserve.
     public let diskRequirement: DiskSpaceRequirement
 
-    /// Bytes of `model_weights.bin` plus every `packed_experts/layer_*.bin`.
+    /// Bytes of `model_weights.bin`, every `packed_experts/layer_*.bin` and
+    /// (Qwen4) `ple.bin`.
     public var plannedOutputBytes: UInt64 {
-        plan.resident.totalSize + plan.layers.reduce(UInt64(0)) { $0 + $1.fileSize }
+        plan.payloadBytes
+    }
+
+    /// Qwen4 only: size of `ple.bin` and its table count.
+    public var plannedPLE: (bytes: UInt64, tables: Int, layer: Int)? {
+        plan.ple.map { ($0.fileSize, $0.tables.count, $0.layer) }
     }
 
     /// Size of the `packed_experts/layout.json` the install writes.
@@ -300,8 +306,7 @@ public final class RemoteStreamingRepacker {
                 to: paths.checkpointFile,
                 parentDirectory: paths.parentDirectory)
         }
-        let outputBytes = plan.resident.totalSize
-            + plan.layers.reduce(UInt64(0)) { $0 + $1.fileSize }
+        let outputBytes = plan.payloadBytes
         progress(.planning(downloadBytes: rangePlan.remoteBytesToDownload,
                            outputBytes: outputBytes))
         let reusedDestinationBytes = checkpoint.completedRanges.reduce(UInt64(0)) {
@@ -400,6 +405,11 @@ public final class RemoteStreamingRepacker {
             let rel = "packed_experts/" + (layer.path as NSString).lastPathComponent
             try recordOutputFile(relativePath: rel, path: layer.path, progress: progress)
         }
+        if let ple = plan.ple {
+            try Task.checkCancellation()
+            try recordOutputFile(relativePath: PLEFilePlan.fileName, path: ple.path,
+                                 progress: progress)
+        }
 
         let layoutPath = ((paths.partialDirectory as NSString)
             .appendingPathComponent("packed_experts") as NSString)
@@ -489,6 +499,12 @@ public final class RemoteStreamingRepacker {
             let descriptor = try Posix.openCreateRW(layer.path)
             try Posix.ftruncate(descriptor, path: layer.path, size: layer.fileSize)
             try Posix.fsync(descriptor, path: layer.path)
+            close(descriptor)
+        }
+        if let ple = plan.ple {
+            let descriptor = try Posix.openCreateRW(ple.path)
+            try Posix.ftruncate(descriptor, path: ple.path, size: ple.fileSize)
+            try Posix.fsync(descriptor, path: ple.path)
             close(descriptor)
         }
         try Posix.fsyncDirectory(paths.partialDirectory)

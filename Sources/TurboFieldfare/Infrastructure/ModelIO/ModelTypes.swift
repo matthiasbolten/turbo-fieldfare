@@ -9,6 +9,7 @@ public enum ModelFamily: String, Sendable, Equatable {
     case gemma4 = "gemma4"
     case qwen36 = "qwen36"
     case inkling2 = "inkling2"
+    case qwen4 = "qwen4"
 }
 
 /// Inkling 2 (looped transformer) parameters without a slot in the shared
@@ -83,6 +84,83 @@ public struct InklingConfig: Sendable, Equatable, Codable, CustomStringConvertib
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         guard let data = try? encoder.encode(self) else { return "InklingConfig" }
+        return String(decoding: data, as: UTF8.self)
+    }
+}
+
+/// Qwen4 MoE parameters without a slot in the shared `ArchConfig` fields:
+/// hyper-connections, the PLE n-gram layer, the QSA indexer and the GDN
+/// output gate. Decoded from `manifest.json -> arch.qwen4`; the installer
+/// writes the same key names. docs/QWEN4_PLAN.md section 2.3 describes the
+/// arithmetic.
+public struct Qwen4Config: Sendable, Equatable, Codable, CustomStringConvertible {
+    /// Residual streams and the rank of their low-rank mix.
+    public let hcCount: Int
+    public let hcLowrank: Int
+    /// 0-based decoder layer whose input receives the PLE features.
+    public let pleLayer: Int
+    public let pleEmbedDim: Int
+    public let pleConvKernelSize: Int
+    public let pleConvDilation: Int
+    public let ngramSize: Int
+    public let headsPerNgram: Int
+    public let ngramVocabSizeBase: Int
+    public let ngramSeed: Int
+    /// An occurrence of this token starts a new n-gram segment.
+    public let ngramEosTokenID: Int
+    /// Rows of each n-gram table (tables of 2-grams first).
+    public let ngramTableSizes: [Int]
+    /// Hash multipliers, one per n-gram position.
+    public let ngramMultipliers: [Int64]
+    public let indexerNumHeads: Int
+    public let indexerKVHeads: Int
+    public let indexerHeadDim: Int
+    /// Tokens the indexer keeps per query; below `indexerBudget +
+    /// indexerCompressRatio - 1` visible tokens attention is dense.
+    public let indexerBudget: Int
+    public let indexerCompressRatio: Int
+    /// Activation of the gated-DeltaNet output gate ("sigmoid" for Qwen4).
+    public let gdnOutputGateActivation: String
+    public let rmsNormEps: Double
+
+    public init(hcCount: Int, hcLowrank: Int, pleLayer: Int, pleEmbedDim: Int,
+                pleConvKernelSize: Int, pleConvDilation: Int, ngramSize: Int,
+                headsPerNgram: Int, ngramVocabSizeBase: Int, ngramSeed: Int,
+                ngramEosTokenID: Int, ngramTableSizes: [Int], ngramMultipliers: [Int64],
+                indexerNumHeads: Int, indexerKVHeads: Int, indexerHeadDim: Int,
+                indexerBudget: Int, indexerCompressRatio: Int,
+                gdnOutputGateActivation: String, rmsNormEps: Double) {
+        self.hcCount = hcCount
+        self.hcLowrank = hcLowrank
+        self.pleLayer = pleLayer
+        self.pleEmbedDim = pleEmbedDim
+        self.pleConvKernelSize = pleConvKernelSize
+        self.pleConvDilation = pleConvDilation
+        self.ngramSize = ngramSize
+        self.headsPerNgram = headsPerNgram
+        self.ngramVocabSizeBase = ngramVocabSizeBase
+        self.ngramSeed = ngramSeed
+        self.ngramEosTokenID = ngramEosTokenID
+        self.ngramTableSizes = ngramTableSizes
+        self.ngramMultipliers = ngramMultipliers
+        self.indexerNumHeads = indexerNumHeads
+        self.indexerKVHeads = indexerKVHeads
+        self.indexerHeadDim = indexerHeadDim
+        self.indexerBudget = indexerBudget
+        self.indexerCompressRatio = indexerCompressRatio
+        self.gdnOutputGateActivation = gdnOutputGateActivation
+        self.rmsNormEps = rmsNormEps
+    }
+
+    /// N-gram tables the PLE layer reads.
+    public var ngramTableCount: Int { (ngramSize - 1) * headsPerNgram }
+    /// Columns of one n-gram table row.
+    public var ngramTableDim: Int { pleEmbedDim / max(ngramTableCount, 1) }
+
+    public var description: String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        guard let data = try? encoder.encode(self) else { return "Qwen4Config" }
         return String(decoding: data, as: UTF8.self)
     }
 }
@@ -174,6 +252,8 @@ public struct ArchConfig: Sendable, Equatable {
     public let linearAttention: LinearAttentionConfig
     /// Inkling 2 extension; nil for every other family.
     public let inkling: InklingConfig?
+    /// Qwen4 extension; nil for every other family.
+    public let qwen4: Qwen4Config?
 
     public init(
         hiddenSize: Int,
@@ -206,7 +286,8 @@ public struct ArchConfig: Sendable, Equatable {
         sharedExpertGated: Bool = false,
         ropeNeoxSubdim: Bool = false,
         linearAttention: LinearAttentionConfig = .none,
-        inkling: InklingConfig? = nil
+        inkling: InklingConfig? = nil,
+        qwen4: Qwen4Config? = nil
     ) {
         self.hiddenSize = hiddenSize
         self.intermediateSize = intermediateSize
@@ -239,6 +320,7 @@ public struct ArchConfig: Sendable, Equatable {
         self.ropeNeoxSubdim = ropeNeoxSubdim
         self.linearAttention = linearAttention
         self.inkling = inkling
+        self.qwen4 = qwen4
     }
 
     /// Canonical Gemma 4 26B-A4B baseline, checked against the installed
@@ -386,11 +468,78 @@ public struct ArchConfig: Sendable, Equatable {
             loopGateRank: 64)
     )
 
+    /// Canonical Qwen4-35B-A3B baseline. The backbone equals Qwen 3.6
+    /// (40 layers, 3 gated-DeltaNet : 1 full attention, 256 experts top-8,
+    /// sigmoid-gated shared expert); the hyper-connections, the PLE n-gram
+    /// layer on layer 1 and the QSA indexer live in `qwen4`.
+    public static let qwen4_35B_A3B = ArchConfig(
+        hiddenSize: 2048,
+        intermediateSize: 512,
+        moeIntermediateSize: 512,
+        numHeads: 16,
+        numKVHeads: 2,
+        numFullKVHeads: 2,
+        headDim: 256,
+        fullHeadDim: 256,
+        vocabSize: 248_320,
+        slidingWindow: 0,
+        finalLogitSoftcap: 0.0,
+        ropeTheta: 10_000_000.0,
+        fullRopeTheta: 10_000_000.0,
+        partialRotaryFactor: 0.25,
+        numLayers: 40,
+        numExperts: 256,
+        topKExperts: 8,
+        tieWordEmbeddings: false,
+        attentionKEqV: false,
+        fullAttentionLayerMask: Self.qwen36LayerMask(),
+        hiddenActivation: "silu",
+        family: .qwen4,
+        attnOutputGate: true,
+        attentionScale: 0.0625,
+        embeddingScaledBySqrtHidden: false,
+        routerScaled: false,
+        ffnSandwichNorms: false,
+        sharedExpertGated: true,
+        ropeNeoxSubdim: true,
+        linearAttention: LinearAttentionConfig(
+            numKHeads: 16, numVHeads: 32,
+            keyHeadDim: 128, valueHeadDim: 128,
+            convKernelSize: 4),
+        qwen4: Qwen4Config(
+            hcCount: 4,
+            hcLowrank: 256,
+            pleLayer: 1,
+            pleEmbedDim: 2048,
+            pleConvKernelSize: 4,
+            pleConvDilation: 3,
+            ngramSize: 3,
+            headsPerNgram: 8,
+            ngramVocabSizeBase: 10_000_000,
+            ngramSeed: 1234,
+            ngramEosTokenID: 248_044,
+            ngramTableSizes: [
+                10_000_019, 10_000_079, 10_000_103, 10_000_121,
+                10_000_139, 10_000_141, 10_000_169, 10_000_189,
+                10_000_223, 10_000_229, 10_000_247, 10_000_253,
+                10_000_261, 10_000_271, 10_000_303, 10_000_339,
+            ],
+            ngramMultipliers: [23_703_573_157_769, 20_109_073_645_365, 8_052_911_324_071],
+            indexerNumHeads: 4,
+            indexerKVHeads: 1,
+            indexerHeadDim: 128,
+            indexerBudget: 2048,
+            indexerCompressRatio: 4,
+            gdnOutputGateActivation: "sigmoid",
+            rmsNormEps: 1e-6)
+    )
+
     /// Registry keyed by `manifest.arch.family` for auto-detection at load.
     public static let knownArchitectures: [ModelFamily: ArchConfig] = [
         .gemma4: .gemma4_26B_A4B,
         .qwen36: .qwen36_35B_A3B,
         .inkling2: .inkling2Mini,
+        .qwen4: .qwen4_35B_A3B,
     ]
 
     /// Resident INT4 GEMV shapes this architecture issues during decode, for

@@ -75,6 +75,9 @@ enum GTurboJSON {
         if let inkling = arch.inkling {
             archDict["inkling"] = inkling.manifestDictionary
         }
+        if let qwen4 = arch.qwen4 {
+            archDict["qwen4"] = qwen4.manifestDictionary
+        }
         let quantBits = [
             "embedding": bitWidths.embedding,
             "attention": bitWidths.attention,
@@ -106,12 +109,17 @@ enum GTurboJSON {
             ]
         }
 
+        if arch.family == .qwen4 {
+            // The router stays in the checkpoint's BF16.
+            quantDict["router"] = unquantizedSlot(bits: 16)
+        }
+
         var filesDict: [String: Any] = [:]
         for (path, info) in files {
             filesDict[path] = ["size": info.size, "sha256": info.sha256]
         }
 
-        let manifest: [String: Any] = [
+        var manifest: [String: Any] = [
             "magic": GTurboJSON.magic,
             "versionMajor": GTurboJSON.versionMajor,
             "versionMinor": GTurboJSON.versionMinor,
@@ -130,8 +138,38 @@ enum GTurboJSON {
             "expertStride": expertStride,
             "bitWidthOverridesHonored": plan.bitsOverrideCount
         ]
+        if let ple = plan.ple {
+            manifest["ple"] = pleDictionary(ple)
+        }
         return try JSONSerialization.data(withJSONObject: manifest,
             options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+    }
+
+    /// `manifest.json -> ple`: where each Qwen4 n-gram table lives in
+    /// `ple.bin`. Rows are `columns` MLX affine values (`bits`, BF16 scale and
+    /// bias per `groupSize`); row r of table k starts at
+    /// `weightsOffset + r * weightsSize / rows` (likewise scales and biases).
+    static func pleDictionary(_ ple: PLEFilePlan) -> [String: Any] {
+        [
+            "file": PLEFilePlan.fileName,
+            "layer": ple.layer,
+            "size": ple.fileSize,
+            "tables": ple.tables.map { t -> [String: Any] in
+                [
+                    "table": t.table,
+                    "rows": t.rows,
+                    "columns": t.columns,
+                    "bits": t.bits,
+                    "groupSize": t.groupSize,
+                    "weightsOffset": t.weightsOffset,
+                    "weightsSize": t.weightsSize,
+                    "scalesOffset": t.scalesOffset,
+                    "scalesSize": t.scalesSize,
+                    "biasesOffset": t.biasesOffset,
+                    "biasesSize": t.biasesSize,
+                ]
+            },
+        ]
     }
 
     /// `quant.routedExpert.scheme` when each layer's format is recorded in

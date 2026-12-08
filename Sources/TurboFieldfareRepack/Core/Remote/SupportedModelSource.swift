@@ -85,10 +85,30 @@ public struct SupportedModelSource: Sendable, Equatable {
         installedBytes: 16_735_288_369,
         reserveBytes: 1_073_741_824)
 
+    /// Text-only pack (no vision tower, no MTP layer). Routed experts have
+    /// the Qwen 3.6 format; the 16 PLE n-gram tables go to `ple.bin`. From
+    /// `TurboFieldfareRepack --model qwen4 --dry-run` against the pinned
+    /// revision: 31,261,491,440 payload bytes in 487 range requests, then
+    /// 31,262,022,912 bytes of weight files (`ple.bin` 11,520,638,976) and a
+    /// 22.5 MB layout.json. The download adds the index and the config and
+    /// tokenizer sidecars (13.3 MB); the installed size adds layout, sidecars
+    /// and an allowance of 16 KB for manifest and receipt (not measured).
+    public static let qwen4 = SupportedModelSource(
+        name: "qwen4",
+        displayName: "Qwen4 35B-A3B 4-bit",
+        repoID: "mlx-community/Qwen4-35B-A3B-4bit-text",
+        revision: "a273992c21ffb7ce7fdfd67c360a6497d5bb364f",
+        sourceIndexSHA256:
+            "189aef351de2337359ca5f46db86de309162ced960caa1d306a557ce14d20ac2",
+        modelID: "qwen4-35b-a3b-4bit",
+        approximateDownloadBytes: 31_275_042_322,
+        installedBytes: 31_297_863_231,
+        reserveBytes: 1_073_741_824)
+
     /// Default source when no `--model` selector is given.
     public static let `default` = gemma4
 
-    public static let all: [SupportedModelSource] = [gemma4, qwen36, inkling2]
+    public static let all: [SupportedModelSource] = [gemma4, qwen36, inkling2, qwen4]
 
     public static func named(_ name: String) -> SupportedModelSource? {
         all.first { $0.name == name }

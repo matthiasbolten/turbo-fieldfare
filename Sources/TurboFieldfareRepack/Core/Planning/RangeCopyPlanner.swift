@@ -92,6 +92,22 @@ public enum RangeCopyPlanner {
             }
         }
 
+        if let ple = repackPlan.ple {
+            for table in ple.tables {
+                for (source, offset, size) in [
+                    (table.sourceWeights, table.weightsOffset, table.weightsSize),
+                    (table.sourceScales, table.scalesOffset, table.scalesSize),
+                    (table.sourceBiases, table.biasesOffset, table.biasesSize),
+                ] {
+                    copies.append(RangeCopy(shardID: source.shardPath,
+                                            sourceOffset: source.absoluteOffset,
+                                            size: size,
+                                            destinationPath: ple.path,
+                                            destinationOffset: offset))
+                }
+            }
+        }
+
         try validateDestinationIntervals(copies, outputRoot: outputRoot(for: repackPlan))
         let coalesced = try coalesce(copies: copies, rangeChunkBytes: rangeChunkBytes,
                                      excluded: bridgingExcludedGaps ? [] : repackPlan.excludedSourceRanges)
@@ -227,18 +243,9 @@ public enum RangeCopyPlanner {
     }
 
     private static func expectedOutputList(for plan: RepackPlan) -> [RemoteExpectedOutput] {
-        var outputs = [
-            RemoteExpectedOutput(relativePath: "model_weights.bin",
-                                 size: plan.resident.totalSize)
-        ]
-        outputs.append(contentsOf: plan.layers
-            .filter { $0.expertsPerLayer > 0 }
-            .map {
-                RemoteExpectedOutput(
-                    relativePath: "packed_experts/" + ($0.path as NSString).lastPathComponent,
-                    size: $0.fileSize)
-            })
-        return outputs.sorted { $0.relativePath < $1.relativePath }
+        plan.payloadFiles
+            .map { RemoteExpectedOutput(relativePath: $0.relativePath, size: $0.size) }
+            .sorted { $0.relativePath < $1.relativePath }
     }
 
     static func validateDestinationIntervals(_ copies: [RangeCopy],

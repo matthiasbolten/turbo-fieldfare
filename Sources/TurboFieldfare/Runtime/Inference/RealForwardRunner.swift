@@ -260,6 +260,13 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                 family: model.config.family.rawValue,
                 detail: "the Inkling 2 forward pass is not implemented yet")
         }
+        // Qwen4's hyper-connections, PLE and indexer get their own runner
+        // (docs/QWEN4_PLAN.md, phase 4).
+        guard model.config.family != .qwen4 else {
+            throw ModelError.unsupportedFamily(
+                family: model.config.family.rawValue,
+                detail: "the Qwen4 forward pass is not implemented yet")
+        }
         self.model = model
         self.ctx = context
         self.cfg = model.config

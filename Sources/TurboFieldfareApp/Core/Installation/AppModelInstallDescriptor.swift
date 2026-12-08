@@ -76,12 +76,26 @@ public struct AppModelInstallDescriptor: Equatable, Sendable, Identifiable {
         rangeStagingBytes: UInt64(RemoteChunkPolicy.defaultBytes),
         reserveBytes: 1_073_741_824)
 
+    /// Text-only Qwen4-35B-A3B. Installable, but not offered in the picker
+    /// until the runtime can run it (docs/QWEN4_PLAN.md, phase 5).
+    public static let qwen4 = AppModelInstallDescriptor(
+        id: "qwen4",
+        displayName: "Qwen4 35B-A3B 4-bit",
+        repoID: "mlx-community/Qwen4-35B-A3B-4bit-text",
+        revision: "a273992c21ffb7ce7fdfd67c360a6497d5bb364f",
+        sourceIndexSHA256: "189aef351de2337359ca5f46db86de309162ced960caa1d306a557ce14d20ac2",
+        approximateDownloadBytes: 31_275_042_322,
+        installedBytes: 31_297_863_231,
+        rangeStagingBytes: UInt64(RemoteChunkPolicy.defaultBytes),
+        reserveBytes: 1_073_741_824)
+
     /// The shipped descriptor for a model family, if one exists.
     public static func descriptor(for family: ModelFamily) -> AppModelInstallDescriptor? {
         switch family {
         case .gemma4: return .default
         case .qwen36: return .qwen36
         case .inkling2: return .inkling2
+        case .qwen4: return .qwen4
         }
     }
 

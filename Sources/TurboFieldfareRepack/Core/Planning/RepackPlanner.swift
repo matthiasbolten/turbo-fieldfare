@@ -104,6 +104,38 @@ struct LayerFilePlan: Sendable {
     }
 }
 
+/// One Qwen4 n-gram table inside `ple.bin`: MLX affine weights, then BF16
+/// scales, then BF16 biases, each region starting on a 16 KB page. The rows
+/// keep the source order, so every region is a plain range copy.
+struct PLETablePlan: Sendable {
+    let table: Int
+    let rows: Int
+    /// Logical columns per row (the n-gram head dimension).
+    let columns: Int
+    let bits: Int
+    let groupSize: Int
+    let weightsOffset: UInt64
+    let weightsSize: UInt64
+    let scalesOffset: UInt64
+    let scalesSize: UInt64
+    let biasesOffset: UInt64
+    let biasesSize: UInt64
+    let sourceWeights: SourceTensor
+    let sourceScales: SourceTensor
+    let sourceBiases: SourceTensor
+}
+
+/// `ple.bin`: the Qwen4 PLE n-gram tables (11.5 GB for the production
+/// model), streamed row by row at run time like the routed experts.
+struct PLEFilePlan: Sendable {
+    static let fileName = "ple.bin"
+    let path: String
+    /// 0-based decoder layer that owns the tables.
+    let layer: Int
+    let tables: [PLETablePlan]
+    let fileSize: UInt64
+}
+
 struct RepackPlan: Sendable {
     let arch: ArchInfo
     let baseMode: String                  // "affine"
@@ -115,6 +147,29 @@ struct RepackPlan: Sendable {
     let excludedMultimodalTensorNames: [String]
     /// Source byte ranges of the excluded tensors; downloads never span them.
     var excludedSourceRanges: [SourceByteRange] = []
+    /// Qwen4 only: the PLE n-gram tables.
+    var ple: PLEFilePlan? = nil
+
+    /// Every payload file the install writes, besides the manifest and
+    /// metadata sidecars: `model_weights.bin`, the populated layer files and
+    /// (Qwen4) `ple.bin`. Paths are relative to the output directory.
+    var payloadFiles: [(relativePath: String, path: String, size: UInt64)] {
+        var files: [(relativePath: String, path: String, size: UInt64)] = [
+            ("model_weights.bin", resident.path, resident.totalSize)
+        ]
+        for layer in layers where layer.expertsPerLayer > 0 {
+            files.append(("packed_experts/" + (layer.path as NSString).lastPathComponent,
+                          layer.path, layer.fileSize))
+        }
+        if let ple {
+            files.append((PLEFilePlan.fileName, ple.path, ple.fileSize))
+        }
+        return files
+    }
+
+    var payloadBytes: UInt64 {
+        payloadFiles.reduce(UInt64(0)) { $0 + $1.size }
+    }
 
     /// Largest per-layer expert stride. The manifest and the top-level
     /// `layout.json -> expertStride` record it; layers with a different
@@ -149,6 +204,8 @@ enum RepackPlanner {
     enum Bucket: Equatable {
         case lmResident
         case routedExpert(role: String, layer: Int)   // role = "gate"|"up"|"down"
+        /// Qwen4 PLE n-gram table `table` of decoder layer `layer`.
+        case pleTable(table: Int, layer: Int)
         case excludedMultimodal
         case unknown
     }
@@ -157,15 +214,25 @@ enum RepackPlanner {
     /// sources already use `language_model.model.*` / `language_model.lm_head.*`;
     /// mlx-lm's Inkling conversion writes `model.language_model.*` and a bare
     /// `lm_head.*`.
+    /// mlx-lm's Qwen4 text pack writes `model.*` and a bare `lm_head.*`.
     static func canonicalName(_ name: String, family: RepackModelFamily) -> String {
-        guard family == .inkling2 else { return name }
-        if name.hasPrefix("model.language_model.") {
-            return "language_model.model." + name.dropFirst("model.language_model.".count)
+        switch family {
+        case .gemma4, .qwen36:
+            return name
+        case .inkling2:
+            if name.hasPrefix("model.language_model.") {
+                return "language_model.model." + name.dropFirst("model.language_model.".count)
+            }
+            if name.hasPrefix("lm_head.") {
+                return "language_model." + name
+            }
+            return name
+        case .qwen4:
+            if name.hasPrefix("model.") || name.hasPrefix("lm_head.") {
+                return "language_model." + name
+            }
+            return name
         }
-        if name.hasPrefix("lm_head.") {
-            return "language_model." + name
-        }
-        return name
     }
 
     /// Companion tensors ride along with their `.weight` base.
@@ -177,14 +244,18 @@ enum RepackPlanner {
     /// Routed-expert roles every populated layer must provide.
     static func routedExpertRoles(family: RepackModelFamily) -> [String] {
         switch family {
-        case .gemma4, .qwen36: ["gate", "up", "down"]
-        case .inkling2:        ["gate_up", "down"]
+        case .gemma4, .qwen36, .qwen4: ["gate", "up", "down"]
+        case .inkling2:                ["gate_up", "down"]
         }
     }
 
     static func classify(_ name: String, numLayers: Int,
                          family: RepackModelFamily) -> Bucket {
         if name.hasPrefix("language_model.") {
+            if family == .qwen4, let table = pleTableIndex(in: name),
+               let layer = layerIndex(in: name), layer >= 0 && layer < numLayers {
+                return .pleTable(table: table, layer: layer)
+            }
             // Routed expert?
             if let role = routedExpertRole(in: name, family: family),
                let layer = layerIndex(in: name),
@@ -199,13 +270,23 @@ enum RepackPlanner {
         return .unknown
     }
 
+    /// `...ple.ple_embedding.ngram_embedding.<k>.weight` -> k.
+    static let pleTableContainer = ".ple.ple_embedding.ngram_embedding."
+
+    private static func pleTableIndex(in name: String) -> Int? {
+        guard let r = name.range(of: pleTableContainer) else { return nil }
+        let tail = name[r.upperBound...]
+        guard let dot = tail.firstIndex(of: ".") else { return nil }
+        return Int(tail[tail.startIndex..<dot])
+    }
+
     private static func routedExpertRole(in name: String,
                                          family: RepackModelFamily) -> String? {
         let routedContainer: String
         switch family {
         case .gemma4:   routedContainer = ".experts.switch_glu."
-        case .qwen36:   routedContainer = ".mlp.switch_mlp."
-        case .inkling2: routedContainer = ".mlp.experts."
+        case .qwen36, .qwen4: routedContainer = ".mlp.switch_mlp."
+        case .inkling2:       routedContainer = ".mlp.experts."
         }
         guard name.contains(routedContainer) else { return nil }
         if family == .inkling2 {
@@ -265,6 +346,7 @@ enum RepackPlanner {
 
         var lmResidentBases: [String] = []
         var routedByLayerAndRole: [Int: [String: String]] = [:]
+        var pleTables: [Int: (layer: Int, name: String)] = [:]
         for (name, _) in registry {
             if isCompanionTensorName(name) { continue }
             let b = classify(name, numLayers: arch.numLayers, family: arch.family)
@@ -278,6 +360,12 @@ enum RepackPlanner {
                 }
                 byRole[role] = name
                 routedByLayerAndRole[layer] = byRole
+            case .pleTable(let table, let layer):
+                if pleTables[table] != nil {
+                    throw RepackError.configurationInvalid(detail:
+                        "two PLE tables with index \(table)")
+                }
+                pleTables[table] = (layer, name)
             case .excludedMultimodal:           continue
             case .unknown:                      throw RepackError.unknownTensorPrefix(name: name)
             }
@@ -316,7 +404,7 @@ enum RepackPlanner {
             }
             let lp: LayerFilePlan
             switch arch.family {
-            case .gemma4, .qwen36:
+            case .gemma4, .qwen36, .qwen4:
                 lp = try planLayerFile(path: path, layer: layer,
                                        gateName: names[0], upName: names[1], downName: names[2],
                                        registry: registry, meta: meta, arch: arch)
@@ -330,6 +418,16 @@ enum RepackPlanner {
 
         let matched = SourceFingerprint.modelID(forIndexSha256: meta.indexSha256Hex)
 
+        var ple: PLEFilePlan?
+        if arch.family == .qwen4 {
+            ple = try planPLEFile(path: (outputDir as NSString)
+                                      .appendingPathComponent(PLEFilePlan.fileName),
+                                  tables: pleTables, registry: registry, meta: meta, arch: arch)
+        } else if !pleTables.isEmpty {
+            throw RepackError.configurationInvalid(detail:
+                "PLE tables in a \(arch.family.rawValue) checkpoint")
+        }
+
         return RepackPlan(arch: arch,
                           baseMode: meta.baseMode,
                           baseGroupSize: meta.baseGroupSize,
@@ -338,7 +436,8 @@ enum RepackPlanner {
                           layers: layerPlans,
                           matchedModelID: matched,
                           excludedMultimodalTensorNames: excludedMultimodalNames,
-                          excludedSourceRanges: excludedRanges)
+                          excludedSourceRanges: excludedRanges,
+                          ple: ple)
     }
 
     private static func isMultimodalTensorName(_ name: String) -> Bool {
@@ -630,6 +729,65 @@ enum RepackPlanner {
                              quant: layerFormat!)
     }
 
+    // MARK: - PLE tables (Qwen4)
+
+    /// Plans `ple.bin`. Every table must be present, belong to the PLE layer,
+    /// have the row count of its prime and MLX affine 4-bit rows of
+    /// `ngramTableDim` columns.
+    private static func planPLEFile(path: String,
+                                    tables: [Int: (layer: Int, name: String)],
+                                    registry: [String: SourceTensor],
+                                    meta: IndexLoader.SourceMetadata,
+                                    arch: ArchInfo) throws -> PLEFilePlan {
+        guard let q = arch.qwen4 else {
+            throw RepackError.configurationInvalid(detail: "qwen4 family without qwen4 arch facts")
+        }
+        guard Set(tables.keys) == Set(0..<q.ngramTableCount) else {
+            throw RepackError.configurationInvalid(detail:
+                "expected PLE tables 0..<\(q.ngramTableCount), found \(tables.keys.sorted())")
+        }
+        var cursor: UInt64 = 0
+        var plans: [PLETablePlan] = []
+        for k in 0..<q.ngramTableCount {
+            let (layer, name) = tables[k]!
+            guard layer == q.pleLayer else {
+                throw RepackError.configurationInvalid(detail:
+                    "PLE table \(k) is on layer \(layer), config says \(q.pleLayer)")
+            }
+            guard let w = registry[name] else { throw RepackError.missingTensor(name: name) }
+            let base = String(name.dropLast(".weight".count))
+            guard let s = registry[base + ".scales"] else { throw RepackError.missingScalesCompanion(name: name) }
+            guard let b = registry[base + ".biases"] else { throw RepackError.missingBiasesCompanion(name: name) }
+            let spec = IndexLoader.quantSpec(forTensor: w.name, meta: meta)
+            let rows = q.ngramTableSizes[k]
+            let words = q.ngramTableDim * spec.bits / 32
+            let groups = q.ngramTableDim / meta.baseGroupSize
+            guard meta.baseMode == "affine", w.dtype == .u32,
+                  w.shape == [UInt64(rows), UInt64(words)] else {
+                throw RepackError.shapeMismatch(name: name,
+                    detail: "expected U32 [\(rows), \(words)] (\(spec.bits)-bit affine), got \(w.dtype) \(w.shape)")
+            }
+            for (companion, t) in [("scales", s), ("biases", b)] {
+                guard t.dtype == .bf16, t.shape == [UInt64(rows), UInt64(groups)] else {
+                    throw RepackError.dtypeMismatch(name: base + "." + companion,
+                        detail: "expected BF16 [\(rows), \(groups)], got \(t.dtype) \(t.shape)")
+                }
+            }
+            let wOff = cursor
+            let sOff = roundUpToPage(wOff + w.sizeBytes)
+            let bOff = roundUpToPage(sOff + s.sizeBytes)
+            cursor = roundUpToPage(bOff + b.sizeBytes)
+            plans.append(PLETablePlan(
+                table: k, rows: rows, columns: q.ngramTableDim,
+                bits: spec.bits, groupSize: meta.baseGroupSize,
+                weightsOffset: wOff, weightsSize: w.sizeBytes,
+                scalesOffset: sOff, scalesSize: s.sizeBytes,
+                biasesOffset: bOff, biasesSize: b.sizeBytes,
+                sourceWeights: w, sourceScales: s, sourceBiases: b))
+        }
+        return PLEFilePlan(path: path, layer: q.pleLayer, tables: plans, fileSize: cursor)
+    }
+
     // MARK: - Helpers
 
     private static func ietnyDtype(_ d: SourceTensor.Dtype) -> UInt8 {
@@ -678,6 +836,7 @@ enum RepackPlanner {
                 case .gemma4:   slot = slotRank(in: n)
                 case .qwen36:   slot = qwenSlotRank(in: n)
                 case .inkling2: slot = inklingSlotRank(in: n)
+                case .qwen4:    slot = qwen4SlotRank(in: n)
                 }
                 return (1, li, slot, n)
             }
@@ -719,6 +878,52 @@ enum RepackPlanner {
         if n.hasSuffix(".input_layernorm.weight")        { return 20 }
         if n.hasSuffix(".post_attention_layernorm.weight") { return 21 }
         return 100
+    }
+
+    /// Within-layer slot order for Qwen4, following the decoder layer's
+    /// dataflow: PLE, the attention hyper-connection, attention with its
+    /// indexer or the gated-DeltaNet bundle, then the MLP hyper-connection,
+    /// router and shared expert. The first matching suffix wins.
+    private static let qwen4SlotSuffixes: [String] = [
+        ".ple.key_proj.weight",
+        ".ple.value_proj.weight",
+        ".ple.norm_key.weight",
+        ".ple.norm_query.weight",
+        ".ple.norm_conv.weight",
+        ".ple.conv1d.weight",
+        ".attn_hyper_connection.hc_norm.weight",
+        ".attn_hyper_connection.input_mix_weight_down.weight",
+        ".attn_hyper_connection.input_mix_weight_up.weight",
+        ".self_attn.indexer.index_qk_proj.weight",
+        ".self_attn.indexer.q_layernorm.weight",
+        ".self_attn.indexer.k_layernorm.weight",
+        ".self_attn.q_proj.weight",
+        ".self_attn.k_proj.weight",
+        ".self_attn.v_proj.weight",
+        ".self_attn.o_proj.weight",
+        ".self_attn.q_norm.weight",
+        ".self_attn.k_norm.weight",
+        ".linear_attn.in_proj_qkv.weight",
+        ".linear_attn.in_proj_z.weight",
+        ".linear_attn.in_proj_a.weight",
+        ".linear_attn.in_proj_b.weight",
+        ".linear_attn.conv1d.weight",
+        ".linear_attn.A_log",
+        ".linear_attn.dt_bias",
+        ".linear_attn.norm.weight",
+        ".linear_attn.out_proj.weight",
+        ".mlp_hyper_connection.hc_norm.weight",
+        ".mlp_hyper_connection.input_mix_weight_down.weight",
+        ".mlp_hyper_connection.input_mix_weight_up.weight",
+        ".mlp.gate.weight",
+        ".mlp.shared_expert_gate.weight",
+        ".mlp.shared_expert.gate_proj.weight",
+        ".mlp.shared_expert.up_proj.weight",
+        ".mlp.shared_expert.down_proj.weight",
+    ]
+
+    private static func qwen4SlotRank(in n: String) -> Int {
+        qwen4SlotSuffixes.firstIndex { n.hasSuffix($0) } ?? 100
     }
 
     /// Within-layer slot order for Inkling 2, following the decoder layer's
