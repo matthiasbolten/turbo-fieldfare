@@ -422,10 +422,69 @@ Ursprünglicher Plan:
 - Denktiefe als Option in App, CLI und Server; `reasoning_effort` aus der
   OpenAI-API auf die vier Stufen abbilden.
 
-### Phase 3 – Kernels (groß)
+### Phase 3 – Kernels (groß) – erledigt
 
-Für Decode (eine Zeile) und Prefill (Chunk), jeweils gegen CPU-Referenzen
-getestet:
+Ergebnis (2026-12-08):
+
+- Neues Shader-Modul `Metal/Qwen4/qwen4.metal` (in `MetalContext`
+  registriert) mit `Kernels/Qwen4/Qwen4Kernels.swift`. Alle Kernels nehmen
+  `rows` Zeilen, Decode und Prefill teilen sie. Die Aufrufe kodieren auf den
+  Encoder des Aufrufers; auf einem konkurrierenden Encoder setzt der Runner
+  die Barrieren.
+- Gruppierte RMSNorm (`qwen4_group_rms_norm_f32`/`_half`, Gewicht `1 + w`
+  direkt, Zeilen-Stride für den Residual). Die gruppierten Norms in PLE
+  (`norm_key`, `norm_query`, `norm_conv`) nutzen sie ebenfalls.
+- Hyper-Connections als vier kleine Kernels: `expand` (H = [e, e, e, e]),
+  `activate` (silu bzw. `2·sigmoid` aus dem Down-GEMV; ohne Inject für den
+  finalen Mixer), `mix` (Mittel über die Streams) und `inject` (FP32).
+  Die Low-Rank-GEMVs laufen über die vorhandene INT4-GEMV. Die Fusion pro
+  Hyper-Connection bleibt eine Optimierung für Phase 6.
+- GDN: `gdn_gated_norm_sigmoid` als Variante von `gdn_gated_norm`
+  (`GDN.encodeGatedNorm(sigmoidGate:)`), der bisherige Kernel ist unverändert.
+- Router: Der Kernel liest BF16 direkt (`qwen4_router_bf16`, FP32-Logits),
+  der Loader wandelt nichts um. Ein eigener Top-k für mehrere Zeilen
+  (`qwen4_router_topk`, k ≤ 8) normiert per Softmax über die gewählten
+  Logits; das ist gleich Softmax, Top-k und Renormierung.
+- PLE: `Qwen4NGramHasher` (CPU, merkt sich die letzten zwei Tokens) ist
+  bitgenau gegen `ngram-hash-golden.json`, auch beim Wechsel von Chunk auf
+  Einzeltoken. `qwen4_ple_dequant` liest 72-B-Datensätze (64 B Nibbles,
+  dann 2 Scales und 2 Biases BF16) aus dem Staging-Puffer; der Streamer in
+  Phase 4 setzt die drei Reads pro Zeile dort zusammen. `qwen4_ple_gate`
+  rechnet das Gate je Stream, `qwen4_ple_conv` die dilatierte
+  Depthwise-Conv (Kernel 4, Dilatation 3, FP32-Zustand aus 9 Zeilen) samt
+  `H += G + silu(conv)`.
+- Indexer: `qwen4_indexer_query` (Norm und RoPE der Query-Köpfe, roher Key
+  in den Cache), `qwen4_indexer_block_keys` (Mittel als FP16, Norm, RoPE an
+  der Startposition des Blocks; nur neu vollständige Blöcke),
+  `qwen4_indexer_scores`, `qwen4_indexer_select` (Top-512 per Bisektion auf
+  den Bitmustern der Scores, gleiche Scores zugunsten des kleineren Blocks,
+  aufsteigende Tokenliste plus unvollständiger Rest) und `qwen4_gather_kv`.
+  Die Anzahl ist auf der CPU bekannt
+  (`Qwen4Kernels.selectedTokenCount`), so dass die vorhandene dichte
+  Attention über die kompakten K/V-Zeilen läuft. Ein eigener
+  Indexlisten-Attention-Kernel ist nicht nötig.
+- Tests: `Tests/TurboFieldfare/Core/Kernels/Qwen4/Qwen4KernelTests.swift`
+  (15 Tests in 2 Suites, CPU-Referenzen mit Zufallsdaten, Mehrzeilen- und
+  Einzelzeilen-Pfade, Conv-Zustand über Chunks von 5, 1, 1 und 4 Zeilen,
+  Gleichstände in Router und Auswahl).
+
+Abweichungen und Offenes:
+
+- Gleichstände: Transformers' `topk` legt die Reihenfolge bei gleichen Werten
+  nicht fest; die Kernels nehmen den kleineren Index (−0 und +0 gelten als
+  gleich). Bei echten Daten ist das praktisch ohne Wirkung.
+- Prefill über 2051 Token: Die Referenz wählt die Blöcke je Query-Zeile.
+  Die Kernels können das (Scores und Auswahl pro Zeile), aber der Runner
+  bräuchte dann pro Zeile eine eigene Gather- und Attention-Runde. Für M1
+  (≤ 2048 Token, dicht) ist das nicht nötig; ein Batch-Kernel dafür wird in
+  Phase 4 (M2) entschieden.
+- Das Pooling der Block-Keys rundet das Mittel auf FP16 wie die Referenz
+  (Cast zurück auf den Aktivierungstyp); in der Referenz ist das BF16. Die
+  Abweichung liegt im Rauschen der FP16-Aktivierungen und wird in Phase 6
+  gegen die Toy-Logits geprüft.
+
+Ursprünglicher Plan, für Decode (eine Zeile) und Prefill (Chunk), jeweils
+gegen CPU-Referenzen getestet:
 
 1. Gruppierte RMSNorm über 4 × 2048 mit `1 + w`.
 2. Hyper-Connection-Mix: Low-Rank-GEMV (int4 vorhanden), silu und sigmoid,
@@ -461,6 +520,13 @@ getestet:
 ### Phase 5 – Produktintegration (mittel)
 
 - App: `qwen4` im Picker, Installationsstatus, Denktiefe als Einstellung.
+- **Denktiefe je Modell (für später vorgemerkt, 2026-12-08):** Die Auswahl
+  wird abhängig vom geladenen Modell dynamisch benannt und bietet nur dessen
+  Stufen an: Qwen4 `off`, `low`, `high`, `xhigh`; Inkling seine Stufen bzw.
+  Werte. Heute zeigen App, CLI-Hilfe und Server-Validierung für alle Modelle
+  die Inkling-Namen (`none` … `max`), und Qwen4 bildet sie auf seine vier
+  Stufen ab (Phase 2). Betrifft den Picker in der App, `--reasoning-effort`
+  und `reasoning_effort` im Server.
 - CLI und Server: Familienerkennung über das Manifest, `reasoning_effort`,
   `reasoning_content` in der Ausgabe; Prompt-Cache mit `preserve_thinking`.
 - Dokumentation: README, `RUNTIME_CONTROLS.md`, `OPENAI_SERVER.md`.

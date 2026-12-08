@@ -78,6 +78,7 @@ public final class MetalContext: @unchecked Sendable {
         "prefill",
         "gdn",
         "inkling",
+        "qwen4",
     ]
 
     /// Bundle locations for runtime shader modules.
@@ -91,6 +92,7 @@ public final class MetalContext: @unchecked Sendable {
         "logit": "Metal/Sampling",
         "moe": "Metal/MoE",
         "prefill": "Metal/Prefill",
+        "qwen4": "Metal/Qwen4",
         "rmsnorm": "Metal/Primitives",
         "rope": "Metal/Primitives",
         "tensorops": "Metal/TensorCore",

@@ -18,6 +18,7 @@ final class GDN {
     private let deltaDecodePSO: MTLComputePipelineState
     private let deltaPrefillPSO: MTLComputePipelineState
     private let gatedNormPSO: MTLComputePipelineState
+    private let gatedNormSigmoidPSO: MTLComputePipelineState
     private let inProjPSO: MTLComputePipelineState
     private let inProjSpecializedPSO: MTLComputePipelineState?
 
@@ -45,6 +46,7 @@ final class GDN {
         self.deltaDecodePSO = try context.pipeline("gdn_delta_step_decode")
         self.deltaPrefillPSO = try context.pipeline("gdn_delta_step_prefill")
         self.gatedNormPSO = try context.pipeline("gdn_gated_norm")
+        self.gatedNormSigmoidPSO = try context.pipeline("gdn_gated_norm_sigmoid")
         self.inProjPSO = try context.pipeline("gdn_in_proj_gemv_simd",
                                               constants: [],
                                               maxTotalThreadsPerThreadgroup: 512)
@@ -256,15 +258,17 @@ final class GDN {
         encoder.endEncoding()
     }
 
-    /// out = rmsnorm(y; weight) * silu(z), per value head, `rows` rows.
+    /// out = rmsnorm(y; weight) * silu(z), per value head, `rows` rows;
+    /// `sigmoidGate` uses sigmoid(z) instead (Qwen4's `output_gate_type`).
     func encodeGatedNorm(commandBuffer: MTLCommandBuffer,
                          y: MTLBuffer, yOffset: Int = 0,
                          z: MTLBuffer, zOffset: Int = 0,
                          weight: MTLBuffer, weightOffset: Int,
                          out: MTLBuffer, outOffset: Int = 0,
-                         rows: Int = 1) {
+                         rows: Int = 1,
+                         sigmoidGate: Bool = false) {
         guard let encoder = commandBuffer.makeComputeCommandEncoder() else { return }
-        encoder.setComputePipelineState(gatedNormPSO)
+        encoder.setComputePipelineState(sigmoidGate ? gatedNormSigmoidPSO : gatedNormPSO)
         encoder.setBuffer(y, offset: yOffset, index: 0)
         encoder.setBuffer(z, offset: zOffset, index: 1)
         encoder.setBuffer(weight, offset: weightOffset, index: 2)

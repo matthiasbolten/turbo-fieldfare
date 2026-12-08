@@ -460,27 +460,18 @@ kernel void gdn_delta_step_prefill(
 }
 
 // ----------------------------------------------------------------------------
-// Gated output norm: out = rmsnorm(y; weight, eps) * silu(z), per value head.
-// One threadgroup per (head, row), 128 threads. Norm statistics span one
-// head's Dv elements; silu/product in FP32 (matches the reference's
+// Gated output norm: out = rmsnorm(y; weight, eps) * act(z), per value head,
+// act = silu (Qwen 3.6) or sigmoid (Qwen4, `output_gate_type`). One
+// threadgroup per (head, row), 128 threads. Norm statistics span one head's
+// Dv elements; activation/product in FP32 (matches the reference's
 // _precise_swiglu).
 // ----------------------------------------------------------------------------
-kernel void gdn_gated_norm(
-    device const half*   y        [[buffer(0)]],   // [T, Hv * Dv]
-    device const half*   z        [[buffer(1)]],   // [T, Hv * Dv]
-    device const bfloat* weight   [[buffer(2)]],   // [Dv]
-    device half*         out      [[buffer(3)]],   // [T, Hv * Dv]
-    constant uint&       vHeads   [[buffer(4)]],
-    constant uint&       valueDim [[buffer(5)]],
-    uint2 tg  [[threadgroup_position_in_grid]],
-    uint2 tpos [[thread_position_in_threadgroup]],
-    uint  simd_lane [[thread_index_in_simdgroup]],
-    uint  simd_idx  [[simdgroup_index_in_threadgroup]]
+template <bool kSigmoidGate>
+static inline void gdn_gated_norm_body(
+    device const half* y, device const half* z, device const bfloat* weight,
+    device half* out, uint Hv, uint Dv, uint2 tg, uint tid,
+    uint simd_lane, uint simd_idx, threadgroup float* partial
 ) {
-    threadgroup float partial[32];
-    const uint tid = tpos.x;
-    const uint Hv = vHeads;
-    const uint Dv = valueDim;
     const uint head = tg.x;
     const uint row = tg.y;
     if (head >= Hv) return;
@@ -506,7 +497,29 @@ kernel void gdn_gated_norm(
 
     for (uint i = tid; i < Dv; i += 128u) {
         const float normed = float(y[base + i]) * invRms * float(weight[i]);
-        const float gate = gdn_silu(float(z[base + i]));
+        const float zi = float(z[base + i]);
+        const float gate = kSigmoidGate ? 1.0f / (1.0f + exp(-zi)) : gdn_silu(zi);
         out[base + i] = half(normed * gate);
     }
 }
+
+#define GDN_GATED_NORM_KERNEL(NAME, SIGMOID)                                   \
+kernel void NAME(                                                              \
+    device const half*   y        [[buffer(0)]],   /* [T, Hv * Dv] */          \
+    device const half*   z        [[buffer(1)]],   /* [T, Hv * Dv] */          \
+    device const bfloat* weight   [[buffer(2)]],   /* [Dv] */                  \
+    device half*         out      [[buffer(3)]],   /* [T, Hv * Dv] */          \
+    constant uint&       vHeads   [[buffer(4)]],                               \
+    constant uint&       valueDim [[buffer(5)]],                               \
+    uint2 tg  [[threadgroup_position_in_grid]],                                \
+    uint2 tpos [[thread_position_in_threadgroup]],                             \
+    uint  simd_lane [[thread_index_in_simdgroup]],                             \
+    uint  simd_idx  [[simdgroup_index_in_threadgroup]]                         \
+) {                                                                            \
+    threadgroup float partial[32];                                             \
+    gdn_gated_norm_body<SIGMOID>(y, z, weight, out, vHeads, valueDim, tg,      \
+                                 tpos.x, simd_lane, simd_idx, partial);        \
+}
+
+GDN_GATED_NORM_KERNEL(gdn_gated_norm, false)
+GDN_GATED_NORM_KERNEL(gdn_gated_norm_sigmoid, true)
