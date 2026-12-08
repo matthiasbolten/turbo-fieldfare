@@ -110,8 +110,11 @@ struct ServerPromptCache: Sendable {
         // Inkling's KV history can hold sections the client never sends back
         // (thinking) or an unclosed section after a length cutoff, so a
         // re-rendered conversation is not a continuation of it. Only the
-        // token-exact prefix above is safe to reuse.
-        guard tokenizer.dialect != .inkling else { return .miss }
+        // token-exact prefix above is safe to reuse. Qwen4 keeps each turn's
+        // generated thinking in the KV history, which the client may not
+        // echo back (`reasoning_content`) and the template trims; it gets
+        // the same rule.
+        guard tokenizer.dialect != .inkling, tokenizer.dialect != .qwen4 else { return .miss }
 
         let inputCount = entry.inputMessages.count
         guard request.messages.count > inputCount + 1,

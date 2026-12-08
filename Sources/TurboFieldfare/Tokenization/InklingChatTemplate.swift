@@ -225,9 +225,11 @@ enum InklingChatTemplate {
 /// declaration sorts them, and for nested call arguments (unsorted in the
 /// template) a Swift dictionary has no insertion order to preserve.
 enum InklingJSON {
-    static func string(_ value: JSONValue) throws -> String {
+    /// `spaced` uses Python's default separators `", "` and `": "` (plain
+    /// `tojson`, as in the Qwen4 template) instead of the compact ones.
+    static func string(_ value: JSONValue, spaced: Bool = false) throws -> String {
         var out = ""
-        try write(value, into: &out)
+        try write(value, spaced: spaced, into: &out)
         return out
     }
 
@@ -236,22 +238,22 @@ enum InklingJSON {
         object.keys.sorted { $0.unicodeScalars.lexicographicallyPrecedes($1.unicodeScalars) }
     }
 
-    private static func write(_ value: JSONValue, into out: inout String) throws {
+    private static func write(_ value: JSONValue, spaced: Bool, into out: inout String) throws {
         switch value {
         case .object(let object):
             out += "{"
             for (index, key) in sortedKeys(object).enumerated() {
-                if index > 0 { out += "," }
+                if index > 0 { out += spaced ? ", " : "," }
                 writeString(key, into: &out)
-                out += ":"
-                try write(object[key]!, into: &out)
+                out += spaced ? ": " : ":"
+                try write(object[key]!, spaced: spaced, into: &out)
             }
             out += "}"
         case .array(let values):
             out += "["
             for (index, element) in values.enumerated() {
-                if index > 0 { out += "," }
-                try write(element, into: &out)
+                if index > 0 { out += spaced ? ", " : "," }
+                try write(element, spaced: spaced, into: &out)
             }
             out += "]"
         case .string(let text):
@@ -320,15 +322,17 @@ indirect enum InklingOrderedJSON: Equatable {
         }
     }
 
-    func serialized() throws -> String {
+    func serialized(spaced: Bool = false) throws -> String {
+        let item = spaced ? ", " : ",", key = spaced ? ": " : ":"
         switch self {
         case .object(let members):
-            return "{" + (try members.map { try InklingJSON.string(.string($0.0)) + ":" + $0.1.serialized() }
-                .joined(separator: ",")) + "}"
+            return "{" + (try members.map {
+                try InklingJSON.string(.string($0.0)) + key + $0.1.serialized(spaced: spaced)
+            }.joined(separator: item)) + "}"
         case .array(let values):
-            return "[" + (try values.map { try $0.serialized() }.joined(separator: ",")) + "]"
+            return "[" + (try values.map { try $0.serialized(spaced: spaced) }.joined(separator: item)) + "]"
         case .scalar(let value):
-            return try InklingJSON.string(value)
+            return try InklingJSON.string(value, spaced: spaced)
         case .number(let python, _):
             return python
         }

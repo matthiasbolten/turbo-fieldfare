@@ -126,9 +126,9 @@ public func runRawCompletion(producer: any LogitProducer,
     }
     let computedPrefillTokens = promptIds.count - cachedPromptTokens
 
-    // Inkling turns interleave thinking, answer text and tool-call JSON;
-    // only answer text reaches the detokenizer and the stop-string matcher.
-    var detok = AssistantTextStream(tokenizer: tokenizer)
+    // Inkling and Qwen4 turns interleave thinking with answer text (Inkling
+    // also tool-call JSON); only answer text reaches the detokenizer and the stop-string matcher.
+    var detok = AssistantTextStream(tokenizer: tokenizer, promptIDs: promptIds)
     func emitReasoning(_ stream: inout AssistantTextStream) {
         let text = stream.takeReasoning()
         if !text.isEmpty { onProgress(.reasoning(text)) }

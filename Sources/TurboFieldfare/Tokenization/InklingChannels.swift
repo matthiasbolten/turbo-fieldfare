@@ -2,22 +2,44 @@ import Foundation
 
 /// Streaming answer text of an assistant turn: the detokenizer, fed only
 /// with the tokens a reader should see. For Inkling that excludes thinking,
-/// section headers and tool-call JSON; other dialects pass every token.
+/// section headers and tool-call JSON; for Qwen4 the text between `<think>`
+/// and `</think>`; other dialects pass every token.
 struct AssistantTextStream {
     private var detok: GFDetokenizer
     private var reasoningDetok: GFDetokenizer
     private var channels: InklingChannelTracker?
     private var pendingReasoning = ""
+    /// Qwen4 think markers, nil for other dialects.
+    private let thinkMarks: (start: Int32, end: Int32)?
+    private var inThought = false
 
-    init(tokenizer: GFTokenizer) {
+    /// `promptIDs` tells whether the turn starts inside `<think>`: the
+    /// Qwen4 generation prompt ends with it unless thinking is off.
+    init(tokenizer: GFTokenizer, promptIDs: [Int32] = []) {
         self.detok = GFDetokenizer(tokenizer: tokenizer)
         self.reasoningDetok = GFDetokenizer(tokenizer: tokenizer)
         self.channels = tokenizer.makeChannelTracker()
+        if tokenizer.dialect == .qwen4, let start = tokenizer.thinkStartID,
+           let end = tokenizer.thinkEndID {
+            self.thinkMarks = (start, end)
+            self.inThought = promptIDs.last == start
+        } else {
+            self.thinkMarks = nil
+        }
     }
 
-    /// Visible text delta for `tokenID` (empty for hidden tokens). Inkling
-    /// thinking text goes to its own detokenizer; `takeReasoning()` returns it.
+    /// Visible text delta for `tokenID` (empty for hidden tokens). Thinking
+    /// text goes to its own detokenizer; `takeReasoning()` returns it.
     mutating func push(_ tokenID: Int32) -> String {
+        if let marks = thinkMarks {
+            if tokenID == marks.start { inThought = true; return "" }
+            if tokenID == marks.end { inThought = false; return "" }
+            if inThought {
+                pendingReasoning += reasoningDetok.push(tokenID)
+                return ""
+            }
+            return detok.push(tokenID)
+        }
         guard let channel = channels?.classify(tokenID) else { return detok.push(tokenID) }
         if channel == .reasoning {
             pendingReasoning += reasoningDetok.push(tokenID)
@@ -26,7 +48,7 @@ struct AssistantTextStream {
         return channel.isVisibleText ? detok.push(tokenID) : ""
     }
 
-    /// Thinking text decoded since the last call (Inkling only).
+    /// Thinking text decoded since the last call (Inkling and Qwen4).
     mutating func takeReasoning() -> String {
         defer { pendingReasoning = "" }
         return pendingReasoning

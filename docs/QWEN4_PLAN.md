@@ -346,7 +346,60 @@ Ursprünglicher Plan:
 - Tests: Planner und Installer gegen einen synthetischen Qwen4-Snapshot, analog
   zu `QwenRepackPlannerTests` und `RemoteQwenInstallTests`.
 
-### Phase 2 – Tokenizer und Chat-Dialekt (mittel)
+### Phase 2 – Tokenizer und Chat-Dialekt (mittel) – erledigt
+
+Umgesetzt am 2026-12-08 auf Basis von `cc4d0bd` (M3 Max, 48 GB, macOS 26.7.3,
+Swift 6.4.2):
+
+- **`ChatDialect.qwen4` wird nicht erkannt, sondern von der Modellfamilie
+  übernommen.** Der Qwen4-Tokenizer hat dieselben Spezial-Tokens wie der von
+  Qwen 3.6, also erkennt `GFTokenizer` ihn als `chatml`.
+  `load(forModelDirectory:)` macht daraus für ein `qwen4`-Manifest den Dialekt
+  `qwen4` (`adapted(to:)`). Stop-Tokens (`<|im_end|>`, `<|endoftext|>`) und
+  die übrigen Ids bleiben die von ChatML; ein BOS wird nicht vorangestellt.
+- **Template in Swift** (`Qwen4ChatTemplate`): Denktiefe als erste
+  System-Zeile, Tools im selben Turn, `developer` als `system`, Rolle `tool`,
+  Tool-Ergebnisse nach `tool_call_id` sortiert (nur wenn alle Ids einer Folge
+  aufgelöst sind), früheres Reasoning bleibt erhalten (`preserve_thinking`),
+  Generation-Prompt `<|im_start|>assistant\n<think>`, bei `off` mit
+  `</think>`. JSON wie Pythons `tojson` (`", "`, `": "`, Nicht-ASCII
+  wörtlich). Einzige Abweichung, weil `JSONValue` keine Schlüsselreihenfolge
+  kennt: Die Tool-Deklaration ist `type`, `function` mit `name`,
+  `description`, `parameters`, darin sortierte Schlüssel. Argumente früherer
+  Tool-Calls behalten die Reihenfolge ihres JSON-Texts.
+- **Denktiefe:** `ReasoningEffort` wird nach seinem Wert auf die vier Stufen
+  abgebildet: 0 → `off`, unter 0,5 → `low` (`minimal`, `low`), unter 0,95 →
+  `high` (`medium`, `high`, Standard), darüber `xhigh` (`xhigh`, `max`). CLI
+  (`--reasoning-effort`), Server (`reasoning_effort`) und die App (Picker,
+  jetzt auch für Qwen4) nutzen die vorhandene Option.
+- **Ausgabe:** Weil der Prompt mit `<think>` endet, beginnt der Turn im
+  Reasoning. `AssistantTextStream` leitet den Text bis `</think>` in den
+  Reasoning-Strom, den CLI, App und Server schon für Inkling anzeigen bzw. als
+  `reasoning_content` senden. Tool-Calls dekodiert derselbe Parser wie bei
+  Qwen 3.6. Der Server übernimmt `reasoning_content` früherer
+  Assistant-Nachrichten in den Prompt.
+- **Prompt-Cache des Servers:** Für Qwen4 wie für Inkling nur der
+  token-genaue Präfix, keine semantische Fortsetzung. Der KV-Verlauf enthält
+  das generierte Reasoning, das der Client vielleicht nicht zurückschickt und
+  das Template trimmt. Bessere Wiederverwendung gehört zu Phase 6.
+
+Tests:
+
+- `Qwen4TemplateTests`: acht Golden-Prompts, die Transformers aus dem
+  `chat_template.jinja` des Packs rendert
+  (`Scripts/qwen4/chat_template_golden.py`, Fixture
+  `chat-template-golden.json`), stimmen Byte für Byte. Dazu Stufen-Abbildung,
+  Dialekt-Übernahme, Fortsetzung, Reasoning-Strom und Tool-Call nach dem Denken
+  auf dem ChatML-Fixture-Tokenizer.
+- `Qwen4RealTokenizerTests` (Opt-in über
+  `TURBO_FIELDFARE_QWEN4_TOKENIZER_DIR`): Mit dem echten Tokenizer ergibt
+  `encode` für die drei Texte der Hash-Goldens aus Phase 0 (darunter der
+  gerenderte Chat mit 69 Tokens) genau die Ids von Transformers. `<think>` und
+  die Tool-Tags sind Spezial-Tokens.
+- Volle Suite mit `Scripts/test.sh`: alle Tests grün (der Speicher-Test aus
+  Phase 1 auch, da jetzt 73 GiB frei sind).
+
+Ursprünglicher Plan:
 
 - `ChatDialect.qwen4` (oder eine Variante von `chatml`):
   - Die erste System-Nachricht ist immer `Reasoning effort is set to <x>.`

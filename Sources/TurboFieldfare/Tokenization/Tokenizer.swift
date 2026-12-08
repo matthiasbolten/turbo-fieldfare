@@ -32,11 +32,16 @@ public enum GFTokenizerError: Error, CustomStringConvertible {
 ///
 /// `.inkling` is detected by `<|content_model_end_sampling|>` (Inkling 2),
 /// `.chatml` by `<|im_end|>` (Qwen-style ChatML); everything else uses the
-/// Gemma 4 contract.
+/// Gemma 4 contract. `.qwen4` shares ChatML's special tokens and is never
+/// detected: a Qwen4 model directory adopts it (`adapted(to:)`), because
+/// the Qwen4 tokenizer differs from Qwen 3.6's only in details.
 public enum ChatDialect: String, Sendable {
     case gemma
     case chatml
     case inkling
+    /// Qwen4: ChatML framing with a reasoning-effort system line, thinking
+    /// open in the generation prompt and a `tool` role.
+    case qwen4
 }
 
 /// Tokenizer wrapper for the supported model families (Gemma 4 and ChatML/Qwen).
@@ -128,8 +133,17 @@ public struct GFTokenizer: @unchecked Sendable {
         } else {
             throw GFTokenizerError.missingTokenizer(family: family.rawValue)
         }
-        try tokenizer.requireDialect(of: family)
-        return tokenizer
+        let adapted = tokenizer.adapted(to: family)
+        try adapted.requireDialect(of: family)
+        return adapted
+    }
+
+    /// This tokenizer with the dialect a model family refines it to: a
+    /// ChatML tokenizer frames Qwen4 prompts with the Qwen4 template.
+    /// Other combinations are returned unchanged (and fail `requireDialect`).
+    public func adapted(to family: ModelFamily) -> GFTokenizer {
+        guard family == .qwen4, dialect == .chatml else { return self }
+        return GFTokenizer(self, dialect: .qwen4)
     }
 
     /// The chat dialect each model family is trained on.
@@ -138,8 +152,7 @@ public struct GFTokenizer: @unchecked Sendable {
         case .gemma4: .gemma
         case .qwen36: .chatml
         case .inkling2: .inkling
-        // ChatML framing; the Qwen4 template details follow in phase 2.
-        case .qwen4: .chatml
+        case .qwen4: .qwen4
         }
     }
 
@@ -196,7 +209,7 @@ public struct GFTokenizer: @unchecked Sendable {
         let resolved: ResolvedSpecialTokens
         switch dialect {
         case .gemma: resolved = try Self.resolveGemmaTokens(tokenizer)
-        case .chatml: resolved = try Self.resolveChatMLTokens(tokenizer)
+        case .chatml, .qwen4: resolved = try Self.resolveChatMLTokens(tokenizer)
         case .inkling: resolved = try Self.resolveInklingTokens(tokenizer)
         }
 
@@ -217,6 +230,27 @@ public struct GFTokenizer: @unchecked Sendable {
         self.stopTokenIDs = resolved.stopTokenIDs
         self.vocabSize = resolved.vocabSize
         self.inklingTokens = resolved.inkling
+    }
+
+    private init(_ other: GFTokenizer, dialect: ChatDialect) {
+        self.tokenizer = other.tokenizer
+        self.dialect = dialect
+        self.bosID = other.bosID
+        self.bosPrefixID = other.bosPrefixID
+        self.eosID = other.eosID
+        self.padID = other.padID
+        self.endOfTurnID = other.endOfTurnID
+        self.toolCallStartID = other.toolCallStartID
+        self.toolCallEndID = other.toolCallEndID
+        self.toolResponseID = other.toolResponseID
+        self.toolResponseEndID = other.toolResponseEndID
+        self.channelStartID = other.channelStartID
+        self.channelEndID = other.channelEndID
+        self.thinkStartID = other.thinkStartID
+        self.thinkEndID = other.thinkEndID
+        self.stopTokenIDs = other.stopTokenIDs
+        self.vocabSize = other.vocabSize
+        self.inklingTokens = other.inklingTokens
     }
 
     private struct ResolvedSpecialTokens {
@@ -449,6 +483,9 @@ public struct GFTokenizer: @unchecked Sendable {
         /// the request had them; `content` holds them joined. Inkling renders
         /// each part as its own section, other dialects use `content`.
         public let textParts: [String]?
+        /// Thinking text of an earlier assistant turn. Only the Qwen4
+        /// template renders it (`<think>reasoning</think>`).
+        public let reasoning: String?
 
         public init(role: Role, content: String) {
             self.role = role
@@ -457,6 +494,7 @@ public struct GFTokenizer: @unchecked Sendable {
             self.toolCallID = nil
             self.name = nil
             self.textParts = nil
+            self.reasoning = nil
         }
 
         public init(role: Role,
@@ -464,13 +502,15 @@ public struct GFTokenizer: @unchecked Sendable {
                     toolCalls: [HistoricalToolCall] = [],
                     toolCallID: String? = nil,
                     name: String? = nil,
-                    textParts: [String]? = nil) {
+                    textParts: [String]? = nil,
+                    reasoning: String? = nil) {
             self.role = role
             self.content = content
             self.toolCalls = toolCalls
             self.toolCallID = toolCallID
             self.name = name
             self.textParts = textParts
+            self.reasoning = reasoning
         }
     }
 
@@ -487,8 +527,8 @@ public struct GFTokenizer: @unchecked Sendable {
     private static let chatMLGenerationSuffix =
         "<|im_start|>assistant\n<think>\n\n</think>\n\n"
 
-    /// `reasoningEffort` applies to Inkling only; Gemma and ChatML prompts
-    /// always disable thinking.
+    /// `reasoningEffort` applies to Inkling and Qwen4; Gemma and ChatML
+    /// (Qwen 3.6) prompts always disable thinking.
     public func applyChatTemplate(_ messages: [Message],
                                   reasoningEffort: ReasoningEffort = .default) throws -> String {
         switch dialect {
@@ -497,6 +537,9 @@ public struct GFTokenizer: @unchecked Sendable {
         case .inkling:
             return try InklingChatTemplate.render(messages: messages, tools: [],
                                                   reasoningEffort: reasoningEffort)
+        case .qwen4:
+            return try Qwen4ChatTemplate.render(messages: messages, tools: [],
+                                                reasoningEffort: reasoningEffort)
         }
     }
 
@@ -540,6 +583,12 @@ public struct GFTokenizer: @unchecked Sendable {
             // Rendered in Swift: the Jinja template relies on `{% generation %}`
             // and Python `tojson` options the bundled Jinja does not mirror.
             let rendered = try InklingChatTemplate.render(
+                messages: messages, tools: tools, reasoningEffort: reasoningEffort)
+            return encode(rendered, addBOS: false)
+        }
+        if dialect == .qwen4 {
+            // Rendered in Swift for the same reasons (`{% generation %}`).
+            let rendered = try Qwen4ChatTemplate.render(
                 messages: messages, tools: tools, reasoningEffort: reasoningEffort)
             return encode(rendered, addBOS: false)
         }
@@ -588,7 +637,10 @@ public struct GFTokenizer: @unchecked Sendable {
         ).map(Int32.init)
     }
 
-    public func encodeTextContinuation(userContent: String) -> [Int32] {
+    /// `reasoningEffort` applies to Inkling and Qwen4; for Inkling the
+    /// effort entry was already emitted with the first prompt.
+    public func encodeTextContinuation(userContent: String,
+                                       reasoningEffort: ReasoningEffort = .default) -> [Int32] {
         let content = userContent.trimmingCharacters(in: .whitespacesAndNewlines)
         switch dialect {
         case .gemma:
@@ -600,6 +652,12 @@ public struct GFTokenizer: @unchecked Sendable {
             return [endOfTurnID] + encode(
                 "\n\(Self.imStartMark)user\n\(content)\(Self.imEndMark)\n"
                     + Self.chatMLGenerationSuffix,
+                addBOS: false)
+        case .qwen4:
+            // The Qwen4 template keeps user content as is.
+            return [endOfTurnID] + encode(
+                "\n\(Self.imStartMark)user\n\(userContent)\(Self.imEndMark)\n"
+                    + Qwen4ChatTemplate.generationPrompt(Qwen4ReasoningEffort(reasoningEffort)),
                 addBOS: false)
         case .inkling:
             // The template does not trim content; the effort entry was

@@ -1,0 +1,298 @@
+{
+ "template": "mlx-community/Qwen4-35B-A3B-4bit-text@a273992c chat_template.jinja",
+ "cases": [
+  {
+   "name": "single-user-default-effort",
+   "effort": "high",
+   "messages": [
+    {
+     "role": "user",
+     "content": "The capital of France is"
+    }
+   ],
+   "tools": [],
+   "qwen4Effort": "high",
+   "rendered": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nThe capital of France is<|im_end|>\n<|im_start|>assistant\n<think>"
+  },
+  {
+   "name": "system-and-effort-off",
+   "effort": "none",
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are terse."
+    },
+    {
+     "role": "user",
+     "content": "  Hi there!\n"
+    }
+   ],
+   "tools": [],
+   "qwen4Effort": "off",
+   "rendered": "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>system\nYou are terse.<|im_end|>\n<|im_start|>user\n  Hi there!\n<|im_end|>\n<|im_start|>assistant\n<think></think>"
+  },
+  {
+   "name": "developer-role-low-effort",
+   "effort": "minimal",
+   "messages": [
+    {
+     "role": "developer",
+     "content": "Answer in German."
+    },
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    }
+   ],
+   "tools": [],
+   "qwen4Effort": "low",
+   "rendered": "<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n<|im_start|>system\nAnswer in German.<|im_end|>\n<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n<think>"
+  },
+  {
+   "name": "multi-turn-preserves-reasoning",
+   "effort": "max",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Name a prime."
+    },
+    {
+     "role": "assistant",
+     "content": "\n\n7 is prime.\n",
+     "reasoning": "\nThe user wants a prime. 7 works.\n"
+    },
+    {
+     "role": "user",
+     "content": "Another one?"
+    },
+    {
+     "role": "assistant",
+     "content": "11."
+    },
+    {
+     "role": "user",
+     "content": "And one more."
+    }
+   ],
+   "tools": [],
+   "qwen4Effort": "xhigh",
+   "rendered": "<|im_start|>system\nReasoning effort is set to xhigh.<|im_end|>\n<|im_start|>user\nName a prime.<|im_end|>\n<|im_start|>assistant\n<think>The user wants a prime. 7 works.</think>7 is prime.<|im_end|>\n<|im_start|>user\nAnother one?<|im_end|>\n<|im_start|>assistant\n<think></think>11.<|im_end|>\n<|im_start|>user\nAnd one more.<|im_end|>\n<|im_start|>assistant\n<think>"
+  },
+  {
+   "name": "history-reasoning-with-effort-off",
+   "effort": "none",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    },
+    {
+     "role": "assistant",
+     "content": "Hello!",
+     "reasoning": "Greet back."
+    },
+    {
+     "role": "user",
+     "content": "Bye"
+    }
+   ],
+   "tools": [],
+   "qwen4Effort": "off",
+   "rendered": "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>Greet back.</think>Hello!<|im_end|>\n<|im_start|>user\nBye<|im_end|>\n<|im_start|>assistant\n<think></think>"
+  },
+  {
+   "name": "tools-declared",
+   "effort": "medium",
+   "tools": [
+    {
+     "description": "Current weather for a city.\nUse metric units.",
+     "name": "get_weather",
+     "parameters": {
+      "properties": {
+       "city": {
+        "description": "City name, e.g. \"Zürich\"",
+        "type": "string"
+       },
+       "days": {
+        "minimum": 1,
+        "type": "integer"
+       },
+       "units": {
+        "enum": [
+         "metric",
+         "imperial"
+        ],
+        "type": "string"
+       }
+      },
+      "required": [
+       "city"
+      ],
+      "type": "object"
+     }
+    },
+    {
+     "description": "Web search.",
+     "name": "search",
+     "parameters": {
+      "properties": {
+       "query": {
+        "type": "string"
+       }
+      },
+      "type": "object"
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "user",
+     "content": "Weather in Zürich?"
+    }
+   ],
+   "qwen4Effort": "high",
+   "rendered": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Current weather for a city.\\nUse metric units.\", \"parameters\": {\"properties\": {\"city\": {\"description\": \"City name, e.g. \\\"Zürich\\\"\", \"type\": \"string\"}, \"days\": {\"minimum\": 1, \"type\": \"integer\"}, \"units\": {\"enum\": [\"metric\", \"imperial\"], \"type\": \"string\"}}, \"required\": [\"city\"], \"type\": \"object\"}}}\n{\"type\": \"function\", \"function\": {\"name\": \"search\", \"description\": \"Web search.\", \"parameters\": {\"properties\": {\"query\": {\"type\": \"string\"}}, \"type\": \"object\"}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nWeather in Zürich?<|im_end|>\n<|im_start|>assistant\n<think>"
+  },
+  {
+   "name": "tool-calls-and-sorted-results",
+   "effort": "high",
+   "tools": [
+    {
+     "description": "Current weather for a city.\nUse metric units.",
+     "name": "get_weather",
+     "parameters": {
+      "properties": {
+       "city": {
+        "description": "City name, e.g. \"Zürich\"",
+        "type": "string"
+       },
+       "days": {
+        "minimum": 1,
+        "type": "integer"
+       },
+       "units": {
+        "enum": [
+         "metric",
+         "imperial"
+        ],
+        "type": "string"
+       }
+      },
+      "required": [
+       "city"
+      ],
+      "type": "object"
+     }
+    },
+    {
+     "description": "Web search.",
+     "name": "search",
+     "parameters": {
+      "properties": {
+       "query": {
+        "type": "string"
+       }
+      },
+      "type": "object"
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "user",
+     "content": "Weather in Bern and news?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "reasoning": "Two calls.",
+     "tool_calls": [
+      {
+       "id": "call_a",
+       "name": "get_weather",
+       "arguments_json": "{\"units\": \"metric\", \"city\": \"Bern\", \"days\": 2, \"extra\": {\"z\": 1, \"a\": [true, null, 1.5]}}"
+      },
+      {
+       "id": "call_b",
+       "name": "search",
+       "arguments_json": "{\"query\": \"Bern news \\u00e9\\n\"}"
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_b",
+     "content": "No news."
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_a",
+     "content": "{\"temp\": 3}"
+    },
+    {
+     "role": "user",
+     "content": "Thanks."
+    }
+   ],
+   "qwen4Effort": "high",
+   "rendered": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Current weather for a city.\\nUse metric units.\", \"parameters\": {\"properties\": {\"city\": {\"description\": \"City name, e.g. \\\"Zürich\\\"\", \"type\": \"string\"}, \"days\": {\"minimum\": 1, \"type\": \"integer\"}, \"units\": {\"enum\": [\"metric\", \"imperial\"], \"type\": \"string\"}}, \"required\": [\"city\"], \"type\": \"object\"}}}\n{\"type\": \"function\", \"function\": {\"name\": \"search\", \"description\": \"Web search.\", \"parameters\": {\"properties\": {\"query\": {\"type\": \"string\"}}, \"type\": \"object\"}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nWeather in Bern and news?<|im_end|>\n<|im_start|>assistant\n<think>Two calls.</think><tool_call>\n<function=get_weather>\n<parameter=units>\nmetric\n</parameter>\n<parameter=city>\nBern\n</parameter>\n<parameter=days>\n2\n</parameter>\n<parameter=extra>\n{\"z\": 1, \"a\": [true, null, 1.5]}\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=search>\n<parameter=query>\nBern news é\n\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\n{\"temp\": 3}\n<|im_end|>\n<|im_start|>tool\nNo news.\n<|im_end|>\n<|im_start|>user\nThanks.<|im_end|>\n<|im_start|>assistant\n<think>"
+  },
+  {
+   "name": "unresolved-tool-result-keeps-order",
+   "effort": "low",
+   "tools": [
+    {
+     "description": "Web search.",
+     "name": "search",
+     "parameters": {
+      "properties": {
+       "query": {
+        "type": "string"
+       }
+      },
+      "type": "object"
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "user",
+     "content": "Search twice."
+    },
+    {
+     "role": "assistant",
+     "content": "Searching.",
+     "tool_calls": [
+      {
+       "id": "c1",
+       "name": "search",
+       "arguments_json": "{\"query\": \"a\"}"
+      },
+      {
+       "id": "c2",
+       "name": "search",
+       "arguments_json": "{\"query\": \"b\"}"
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c2",
+     "content": "B"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "zz",
+     "content": "?"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c1",
+     "content": "A"
+    }
+   ],
+   "qwen4Effort": "low",
+   "rendered": "<|im_start|>system\nReasoning effort is set to low.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"search\", \"description\": \"Web search.\", \"parameters\": {\"properties\": {\"query\": {\"type\": \"string\"}}, \"type\": \"object\"}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nSearch twice.<|im_end|>\n<|im_start|>assistant\n<think></think>Searching.<tool_call>\n<function=search>\n<parameter=query>\na\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=search>\n<parameter=query>\nb\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nB\n<|im_end|>\n<|im_start|>tool\n?\n<|im_end|>\n<|im_start|>tool\nA\n<|im_end|>\n<|im_start|>assistant\n<think>"
+  }
+ ]
+}

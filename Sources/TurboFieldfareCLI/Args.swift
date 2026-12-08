@@ -111,10 +111,11 @@ extension Args {
       --expert-cache-slots <n>  Routed-expert cache slots per layer: 8, 16,
                                 24, or 32 (default 16). More slots raise the
                                 hit rate but use more memory.
-      --reasoning-effort <lvl>  Inkling thinking effort for chat messages:
-                                none, minimal, low, medium, high, xhigh, max,
-                                or 0...0.99 (default high). Thinking text goes
-                                to stderr unless quiet.
+      --reasoning-effort <lvl>  Thinking effort for chat messages (Inkling,
+                                Qwen4): none, minimal, low, medium, high,
+                                xhigh, max, or 0...0.99 (default high). Qwen4
+                                maps it to off, low, high or xhigh. Thinking
+                                text goes to stderr unless quiet.
       --quiet                   Suppress the timing footer.
 
     scoring (diagnostics):

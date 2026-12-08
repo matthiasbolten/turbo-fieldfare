@@ -43,7 +43,7 @@ public final class AppModel {
 
     /// Inkling thinks before answering: its effort control and the
     /// reasoning section apply.
-    public var supportsReasoning: Bool { installedFamily == .inkling2 }
+    public var supportsReasoning: Bool { installedFamily == .inkling2 || installedFamily == .qwen4 }
 
     public var loadState: AppModelLoadState = .notLoaded
     public private(set) var loadedRuntimeKey: AppLoadedRuntimeKey?

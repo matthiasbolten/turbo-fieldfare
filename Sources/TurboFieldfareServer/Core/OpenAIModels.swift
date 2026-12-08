@@ -85,11 +85,16 @@ public struct OpenAIChatMessage: Codable, Equatable, Sendable {
     public let toolCalls: [OpenAIToolCall]?
     public let toolCallID: String?
     public let name: String?
+    /// Thinking text of an earlier assistant turn, as this server returns
+    /// it. Rendered by Qwen4 (which keeps earlier reasoning in the prompt),
+    /// ignored by the other dialects.
+    public var reasoningContent: String? = nil
 
     enum CodingKeys: String, CodingKey {
         case role, content, name
         case toolCalls = "tool_calls"
         case toolCallID = "tool_call_id"
+        case reasoningContent = "reasoning_content"
     }
 }
 
@@ -161,8 +166,9 @@ public struct OpenAIChatRequest: Codable, Equatable, Sendable {
     public let logprobs: Bool?
     public let presencePenalty: Float?
     public let frequencyPenalty: Float?
-    /// Inkling thinking effort: a template level name or a number in
-    /// `0...0.99`. Accepted and ignored for Gemma and Qwen.
+    /// Thinking effort: a level name or a number in `0...0.99`. Inkling
+    /// renders the number, Qwen4 one of its four levels
+    /// (`Qwen4ReasoningEffort`); Gemma and Qwen 3.6 accept and ignore it.
     public let reasoningEffort: JSONValue?
 
     enum CodingKeys: String, CodingKey {
@@ -260,7 +266,7 @@ public struct ValidatedChatRequest: Sendable {
     public let includeUsage: Bool
     public let generationConfig: GenerationConfig
     public let maximumCompletionTokens: Int
-    /// Inkling only; other dialects render no effort entry.
+    /// Inkling and Qwen4; other dialects render no effort entry.
     public var reasoningEffort: ReasoningEffort = .default
 }
 
@@ -497,7 +503,9 @@ public enum OpenAIRequestValidator {
                                               toolCalls: calls,
                                               toolCallID: message.toolCallID,
                                               name: message.name,
-                                              textParts: try message.content?.textParts()))
+                                              textParts: try message.content?.textParts(),
+                                              reasoning: role == .assistant && dialect == .qwen4
+                                                ? message.reasoningContent : nil))
         }
         return result
     }

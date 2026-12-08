@@ -37,7 +37,9 @@ public final class StructuredAssistantDecoder: @unchecked Sendable {
 
     public func consume(tokenID: Int32, delta: String) throws -> [StructuredAssistantEvent] {
         guard !failed else { throw ToolCallParserError.malformed }
-        if tokenizer.dialect == .chatml {
+        // Qwen4 shares ChatML's markers; its thinking text arrives already
+        // routed away from `delta` by the generation loop.
+        if tokenizer.dialect == .chatml || tokenizer.dialect == .qwen4 {
             return try consumeChatML(tokenID: tokenID, delta: delta)
         }
         if tokenizer.dialect == .inkling {

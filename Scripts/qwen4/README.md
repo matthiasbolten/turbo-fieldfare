@@ -14,6 +14,7 @@ model or starts a model process.
 | `toy_reference.py` | reference env | Toy model with every mechanism, its logits and checks |
 | `hash_golden.py` | reference env | Hash goldens for the real config |
 | `tokenizer_compare.py` | reference env | Effect of `ignore_merges` and the missing NFC normalizer |
+| `chat_template_golden.py` | reference env | Prompts rendered from the pack's `chat_template.jinja` for the Swift renderer (phase 2) |
 
 Each script prints one `ok` or `BAD` line per check; the reference-env scripts
 exit non-zero when a check fails.
@@ -67,6 +68,10 @@ python3 -I Scripts/qwen4/check_pack_conventions.py <pack-index.json> <original-i
 
 ```bash
 /tmp/qwen4-ref/bin/python -I Scripts/qwen4/tokenizer_compare.py <qwen4-tokenizer.json> <qwen36-tokenizer.json> .
+```
+
+```bash
+/tmp/qwen4-ref/bin/python -I Scripts/qwen4/chat_template_golden.py <pack-chat_template.jinja> Tests/TurboFieldfare/Core/Tokenization/Fixtures/Qwen4/chat-template-golden.json
 ```
 
 `toy_reference.py` writes the weights as `model.safetensors`, which the
