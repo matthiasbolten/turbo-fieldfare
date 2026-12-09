@@ -3,7 +3,7 @@ qwen4_exp on the same toy snapshot (4-bit affine, MLX pack naming).
 
     QWEN4_TOY_DUMP=scratch/qwen4-runner-toy Scripts/test.sh --filter Qwen4RunnerTests
     scratch/mlx-lm-venv/bin/python -I Scripts/qwen4/compare_toy_mlx.py \
-        scratch/mlx-lm-src scratch/qwen4-runner-toy/<seed>
+        scratch/mlx-lm-src scratch/qwen4-runner-toy/<seed or "indexer">
 """
 
 import json

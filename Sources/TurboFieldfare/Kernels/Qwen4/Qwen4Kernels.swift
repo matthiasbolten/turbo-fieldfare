@@ -302,12 +302,13 @@ final class Qwen4Kernels {
 
     /// Ascending-block token list (UInt32) of the `topK` best complete blocks
     /// plus the incomplete tail; `selectedTokenCount` entries.
-    func encodeIndexerSelect(encoder: MTLComputeCommandEncoder, scores: MTLBuffer, tokens: MTLBuffer,
+    func encodeIndexerSelect(encoder: MTLComputeCommandEncoder, scores: MTLBuffer,
+                             tokens: MTLBuffer, tokensOffset: Int = 0,
                              visible: Int, ratio: Int, topK: Int) {
         guard visible > 0 else { return }
         encoder.setComputePipelineState(indexerSelect)
         encoder.setBuffer(scores, offset: 0, index: 0)
-        encoder.setBuffer(tokens, offset: 0, index: 1)
+        encoder.setBuffer(tokens, offset: tokensOffset, index: 1)
         Self.u32(encoder, visible / ratio, 2)
         Self.u32(encoder, topK, 3)
         Self.u32(encoder, ratio, 4)
@@ -321,12 +322,12 @@ final class Qwen4Kernels {
     func encodeGatherKV(encoder: MTLComputeCommandEncoder,
                         kCache: MTLBuffer, kCacheOffset: Int = 0,
                         vCache: MTLBuffer, vCacheOffset: Int = 0,
-                        tokens: MTLBuffer, kOut: MTLBuffer, vOut: MTLBuffer,
+                        tokens: MTLBuffer, tokensOffset: Int = 0, kOut: MTLBuffer, vOut: MTLBuffer,
                         width: Int, count: Int) {
         encoder.setComputePipelineState(gatherKV)
         encoder.setBuffer(kCache, offset: kCacheOffset, index: 0)
         encoder.setBuffer(vCache, offset: vCacheOffset, index: 1)
-        encoder.setBuffer(tokens, offset: 0, index: 2)
+        encoder.setBuffer(tokens, offset: tokensOffset, index: 2)
         encoder.setBuffer(kOut, offset: 0, index: 3)
         encoder.setBuffer(vOut, offset: 0, index: 4)
         Self.u32(encoder, width, 5)

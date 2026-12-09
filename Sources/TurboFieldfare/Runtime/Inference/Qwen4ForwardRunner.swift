@@ -9,10 +9,13 @@ import Metal
 ///                x, inj = HC_mlp(H);  H += inj * MoE(x)
 ///     logits = lm_head(mixer(H))             no final norm
 ///
-/// Milestone M1 (docs/QWEN4_PLAN.md, phase 4): dense attention. While at
-/// most `indexerBudget` tokens are visible the QSA indexer keeps every
-/// token, so dense attention is exact; the runner therefore reports at most
-/// that many positions as its context. A step runs one decode row or a
+/// Attention layers run the QSA indexer (docs/QWEN4_PLAN.md, phase 4, M2):
+/// every step stores the raw index keys and pools each completed block of
+/// `indexerCompressRatio` keys into a block key. A query row that sees at
+/// most `indexerBudget / ratio` complete blocks attends densely (the
+/// indexer would keep every token); any later row attends over the tokens
+/// of its best `budget / ratio` blocks plus its own partial block, gathered
+/// from the KV cache. A step runs one decode row or a
 /// prefill chunk of up to `chunkCapacity` rows; the Qwen4 kernels take rows,
 /// the projections switch from GEMV to QMM, and GDN, attention and the
 /// experts use the prefill kernels of the Qwen 3.6 path.
@@ -31,8 +34,16 @@ public final class Qwen4ForwardRunner: ForwardRunner, ChunkedPrefillRunner, Cont
         let inject: Bool
     }
 
+    private struct Indexer {
+        let qk: TensorView          // 4-bit [(heads + 1) * headDim, d]
+        let qNorm, kNorm: TensorView
+        let rawKeys: MTLBuffer      // FP16 [maxContext, headDim]
+        let blockKeys: MTLBuffer    // FP16 [maxContext / ratio, headDim]
+    }
+
     private struct LayerWeights {
         let linear: Bool
+        let indexer: Indexer?
         let attnHC: HyperConnection
         let mlpHC: HyperConnection
         let router: TensorView      // BF16 [experts, d]
@@ -86,9 +97,17 @@ public final class Qwen4ForwardRunner: ForwardRunner, ChunkedPrefillRunner, Cont
     private let routerLogits, routerIndices, routerWeights: MTLBuffer
     private let sharedOut, routedOut, sharedGateOut, sharedScratchGate, sharedScratchUp, sharedScratchAct: MTLBuffer
     private let moeActs, routePartials, routedGateUpAct, routedDown: MTLBuffer
+    private let idxQK, idxQ, idxScores, idxTokens, gatherK, gatherV: MTLBuffer
     private static let pairMicrobatchRows = 32
 
     private var position = 0
+    /// Attention rows that used the sparse selection (diagnostics, tests).
+    public private(set) var sparseAttentionRows = 0
+    /// Per layer, the positions the last row of the last step attended to
+    /// when it used the sparse selection (empty for dense rows and GDN layers).
+    private(set) var lastSelectedPositions: [[Int]] = []
+    private var lastSelectedCounts: [Int] = []
+    private let maxSelected: Int
     /// Set while a step runs; a failed step leaves it set until `reset()`.
     private var inconsistent = false
     private let eps: Float
@@ -108,11 +127,15 @@ public final class Qwen4ForwardRunner: ForwardRunner, ChunkedPrefillRunner, Cont
         self.cfg = cfg
         self.q4cfg = q4cfg
         self.eps = Float(q4cfg.rmsNormEps)
-        // Dense attention is exact only while the indexer keeps every token.
-        self.maxContext = min(maxContext, q4cfg.indexerBudget)
+        self.maxContext = maxContext
         self.chunkCapacity = max(1, min(chunkTokens, PrefillRuntimeConfig.maxChunkTokens))
         guard cfg.topKExperts == MoE.maxStreamedExperts else {
             throw ModelError.indexCorrupt(detail: "the routed MoE kernels need top-\(MoE.maxStreamedExperts)")
+        }
+        guard q4cfg.indexerKVHeads == 1, q4cfg.indexerHeadDim <= Qwen4Kernels.maxIndexerDim,
+              q4cfg.indexerNumHeads <= Qwen4Kernels.maxIndexerHeads,
+              q4cfg.indexerBudget % q4cfg.indexerCompressRatio == 0 else {
+            throw ModelError.indexCorrupt(detail: "unsupported QSA indexer shape")
         }
         guard q4cfg.gdnOutputGateActivation == "sigmoid" else {
             throw ModelError.indexCorrupt(detail: "unsupported GDN output gate \(q4cfg.gdnOutputGateActivation)")
@@ -180,6 +203,21 @@ public final class Qwen4ForwardRunner: ForwardRunner, ChunkedPrefillRunner, Cont
                                    biasesOffset: Int(v.biasOffset), rows: UInt32(rows), cols: UInt32(cols))
         }
         let F = cfg.intermediateSize
+        let ihd = q4cfg.indexerHeadDim
+        func indexer(_ p: String) throws -> Indexer {
+            let a = p + ".self_attn.indexer"
+            guard let raw = context.device.makeBuffer(length: max(maxContext, 1) * ihd * 2,
+                                                      options: .storageModeShared),
+                  let blocks = context.device.makeBuffer(
+                    length: max(maxContext / q4cfg.indexerCompressRatio, 1) * ihd * 2,
+                    options: .storageModeShared) else {
+                throw ModelError.residentBufferWrapFailed
+            }
+            return Indexer(qk: try q4(a + ".index_qk_proj.weight", out: (q4cfg.indexerNumHeads + 1) * ihd, in: D),
+                           qNorm: try bf16(a + ".q_layernorm.weight", ihd),
+                           kNorm: try bf16(a + ".k_layernorm.weight", ihd),
+                           rawKeys: raw, blockKeys: blocks)
+        }
         var layers: [LayerWeights] = []
         for L in 0..<cfg.numLayers {
             let p = "language_model.model.layers.\(L)"
@@ -189,6 +227,7 @@ public final class Qwen4ForwardRunner: ForwardRunner, ChunkedPrefillRunner, Cont
             let downW = try q4(m + ".shared_expert.down_proj.weight", out: D, in: F)
             layers.append(LayerWeights(
                 linear: cfg.layerIsLinear(L),
+                indexer: cfg.layerIsLinear(L) ? nil : try indexer(p),
                 attnHC: try hyper(p + ".attn_hyper_connection", inject: true),
                 mlpHC: try hyper(p + ".mlp_hyper_connection", inject: true),
                 router: try bf16(m + ".gate.weight", cfg.numExperts * D),
@@ -261,6 +300,15 @@ public final class Qwen4ForwardRunner: ForwardRunner, ChunkedPrefillRunner, Cont
         routePartials = try buffer(C * K * D * 2)
         routedGateUpAct = try buffer(3 * Self.pairMicrobatchRows * Fm * 2)
         routedDown = try buffer(Self.pairMicrobatchRows * D * 2)
+        let ratio = q4cfg.indexerCompressRatio, blockTopK = q4cfg.indexerBudget / ratio
+        let maxSelected = blockTopK * ratio + ratio - 1
+        self.maxSelected = maxSelected
+        idxQK = try buffer(C * (q4cfg.indexerNumHeads + 1) * ihd * 2)
+        idxQ = try buffer(C * q4cfg.indexerNumHeads * ihd * 4)
+        idxScores = try buffer(max(maxContext / ratio, 1) * 4)
+        // One selection list per layer, so the last row's lists survive the step.
+        idxTokens = try buffer(cfg.numLayers * maxSelected * 4)
+        gatherK = try buffer(maxSelected * kvDim * 2); gatherV = try buffer(maxSelected * kvDim * 2)
 
         reset()
     }
@@ -271,6 +319,7 @@ public final class Qwen4ForwardRunner: ForwardRunner, ChunkedPrefillRunner, Cont
 
     public func reset() {
         position = 0
+        sparseAttentionRows = 0
         hasher.reset()
         kv.reset()
         gdnState.reset()
@@ -304,7 +353,7 @@ public final class Qwen4ForwardRunner: ForwardRunner, ChunkedPrefillRunner, Cont
         let all = Array(tokens)
         guard startPosition + all.count <= maxContext else {
             throw PrefillError.chunkedUnsupported(
-                "prefill to position \(startPosition + all.count) exceeds the dense-attention context \(maxContext)")
+                "prefill to position \(startPosition + all.count) exceeds maxContext \(maxContext)")
         }
         let limit = max(1, min(config.chunkTokens, chunkCapacity))
         var done = 0
@@ -324,7 +373,7 @@ public final class Qwen4ForwardRunner: ForwardRunner, ChunkedPrefillRunner, Cont
         precondition(!tokens.isEmpty && tokens.count <= chunkCapacity)
         guard startPosition + tokens.count <= maxContext else {
             throw PrefillError.prefillCursorMismatch(
-                "position \(startPosition + tokens.count - 1) exceeds the dense-attention context \(maxContext) (indexer not implemented)")
+                "position \(startPosition + tokens.count - 1) exceeds maxContext \(maxContext)")
         }
         if let bad = tokens.first(where: { $0 < 0 || Int($0) >= cfg.vocabSize }) {
             throw PrefillError.prefillCursorMismatch("token \(bad) is outside the vocabulary")
@@ -345,6 +394,7 @@ public final class Qwen4ForwardRunner: ForwardRunner, ChunkedPrefillRunner, Cont
         let D = d, S = streams, t = tokens.count, K = cfg.topKExperts
         try stagePLERows(tokens: tokens)
         var routed: [[Int]] = []
+        lastSelectedCounts = Array(repeating: 0, count: cfg.numLayers)
 
         var cb = try commandBuffer()
         let emb = try model.resident(name: "language_model.model.embed_tokens.weight")
@@ -414,6 +464,10 @@ public final class Qwen4ForwardRunner: ForwardRunner, ChunkedPrefillRunner, Cont
         try submitAndWait(cb)
         kv.advance(by: t)
         lastRoutedExperts = routed
+        let selected = idxTokens.contents().bindMemory(to: UInt32.self, capacity: cfg.numLayers * maxSelected)
+        lastSelectedPositions = lastSelectedCounts.enumerated().map { L, count in
+            (0..<count).map { Int(selected[L * maxSelected + $0]) }
+        }
     }
 
     /// One decode row: gated shared expert plus the routed persistent
@@ -699,8 +753,71 @@ public final class Qwen4ForwardRunner: ForwardRunner, ChunkedPrefillRunner, Cont
                                           v: kv.valueBuffer(layer: L, validTokenCount: valid),
                                           out: attnOut, params: params)
         }
+        if let indexer = layers[L].indexer {
+            try encodeSparseAttention(cb, layer: L, indexer: indexer, rows: t)
+        }
         elementwise.encodeSigmoidGateMul(commandBuffer: cb, out: attnOut, gate: gate, count: t * qDim)
         try project(cb, try model.oProj(layer: L), x: attnOut, y: blockOut, rows: t, outFeatures: d, inFeatures: qDim)
+    }
+
+    /// QSA indexer for the `t` rows at `position...`: stores their raw keys,
+    /// pools the blocks they complete, and recomputes `attnOut` for every row
+    /// that sees more complete blocks than the budget keeps (the dense
+    /// attention above is exact for the others). Needs the rows' K/V in the
+    /// cache and their normed, rotated queries in `q`.
+    private func encodeSparseAttention(_ cb: MTLCommandBuffer, layer L: Int, indexer: Indexer, rows t: Int) throws {
+        let heads = q4cfg.indexerNumHeads, ihd = q4cfg.indexerHeadDim, ratio = q4cfg.indexerCompressRatio
+        let blockTopK = q4cfg.indexerBudget / ratio
+        // The indexer's RoPE spans the attention head's rotary part.
+        let rotaryDim = Int(Double(cfg.fullHeadDim) * cfg.partialRotaryFactor)
+        let theta = Float(cfg.fullRopeTheta)
+        let headDim = cfg.fullHeadDim, qDim = cfg.numHeads * headDim
+        let kvDim = cfg.numFullKVHeads * headDim
+        try project(cb, indexer.qk, x: x, y: idxQK, rows: t, outFeatures: (heads + 1) * ihd, inFeatures: d)
+        let firstBlock = position / ratio, lastBlock = (position + t) / ratio
+        try encode(cb) { enc in
+            kernels.encodeIndexerQuery(encoder: enc, qk: idxQK, qNorm: indexer.qNorm.buffer,
+                                       qNormOffset: Int(indexer.qNorm.offset), q: idxQ, rawKeys: indexer.rawKeys,
+                                       heads: heads, headDim: ihd, rotaryDim: rotaryDim, p0: position,
+                                       theta: theta, eps: eps, rows: t)
+            enc.memoryBarrier(scope: .buffers)
+            kernels.encodeIndexerBlockKeys(encoder: enc, rawKeys: indexer.rawKeys, kNorm: indexer.kNorm.buffer,
+                                           kNormOffset: Int(indexer.kNorm.offset), blockKeys: indexer.blockKeys,
+                                           headDim: ihd, ratio: ratio, firstBlock: firstBlock,
+                                           count: lastBlock - firstBlock, rotaryDim: rotaryDim,
+                                           theta: theta, eps: eps)
+        }
+        let kCache = kv.keyBuffer(layer: L, validTokenCount: position + t)
+        let vCache = kv.valueBuffer(layer: L, validTokenCount: position + t)
+        for row in 0..<t {
+            let visible = position + row + 1
+            let blocks = visible / ratio
+            guard blocks > blockTopK else {
+                if row == t - 1 { lastSelectedCounts[L] = 0 }
+                continue
+            }
+            let count = Qwen4Kernels.selectedTokenCount(visible: visible, ratio: ratio, topK: blockTopK)
+            let tokensOffset = L * maxSelected * 4
+            try encode(cb) { enc in
+                kernels.encodeIndexerScores(encoder: enc, q: idxQ, qOffset: row * heads * ihd * 4,
+                                            blockKeys: indexer.blockKeys, scores: idxScores,
+                                            heads: heads, headDim: ihd, blocks: blocks)
+                enc.memoryBarrier(scope: .buffers)
+                kernels.encodeIndexerSelect(encoder: enc, scores: idxScores, tokens: idxTokens,
+                                            tokensOffset: tokensOffset, visible: visible, ratio: ratio,
+                                            topK: blockTopK)
+                enc.memoryBarrier(scope: .buffers)
+                kernels.encodeGatherKV(encoder: enc, kCache: kCache, vCache: vCache, tokens: idxTokens,
+                                       tokensOffset: tokensOffset, kOut: gatherK, vOut: gatherV,
+                                       width: kvDim, count: count)
+            }
+            attention.encodeFull(commandBuffer: cb, q: q, qOffset: row * qDim * 2, k: gatherK, v: gatherV,
+                                 out: attnOut, outOffset: row * qDim * 2, headDim: UInt32(headDim),
+                                 numQHeads: UInt32(cfg.numHeads), numKVHeads: UInt32(cfg.numFullKVHeads),
+                                 seqLen: UInt32(count), scale: Float(cfg.attentionScale))
+            sparseAttentionRows += 1
+            if row == t - 1 { lastSelectedCounts[L] = count }
+        }
     }
 
     // MARK: - Helpers

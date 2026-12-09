@@ -2,7 +2,7 @@
 
 Stand: 2026-12-07 · Basis: Branch `inkling2-support` (Commit `9f525db`).
 Status: Phasen 0–3 sind erledigt (2026-12-08); von Phase 4 ist
-Meilenstein M1 und Chunked Prefill erledigt (2026-12-09).
+Phase 4 (M1, Chunked Prefill, M2) erledigt (2026-12-09).
 
 ## 1. Entscheidungen (Vorschlag)
 
@@ -499,7 +499,7 @@ gegen CPU-Referenzen getestet:
    Pending-Ring für unvollständige Blöcke, Scores, Top-k über die Blöcke und
    Attention über eine Indexliste (Variante der vorhandenen Attention).
 
-### Phase 4 – `Qwen4ForwardRunner` (groß) – M1 erledigt
+### Phase 4 – `Qwen4ForwardRunner` (groß) – erledigt
 
 Ergebnis M1 (2026-12-09):
 
@@ -554,7 +554,41 @@ Chunked Prefill (2026-12-09):
   höchstens 8,4·10⁻⁴ relativ von der CPU-Referenz, gleiche Experten und
   gleicher Argmax.
 
-Abweichungen von M1 gegenüber dem Plan:
+Ergebnis M2 (2026-12-09):
+
+- Der Kontext ist nicht mehr auf das Budget begrenzt; `maxContext` gibt der
+  Aufrufer vor (KV-Cache, Index-Keys und Block-Keys werden dafür angelegt).
+- Jeder Schritt rechnet auf den Attention-Layern `index_qk_proj`, speichert
+  die rohen Index-Keys (`qwen4_indexer_query`) und poolt jeden fertig
+  gewordenen Block (`qwen4_indexer_block_keys`, RoPE an Position `n · r`
+  über die Rotary-Breite der Attention-Heads).
+- Eine Zeile mit höchstens `budget / r` vollen Blöcken rechnet dicht; der
+  Indexer würde ohnehin alle Tokens behalten. Jede spätere Zeile bekommt
+  Scores, Top-k-Auswahl plus eigenen Teilblock, Gather aus dem KV-Cache und
+  Decode-Attention über die Auswahl. Im Prefill überschreibt das die
+  betroffenen Zeilen der kausalen Prefill-Attention, eine Zeile nach der
+  anderen (die Entscheidung aus Phase 3 zum Batch-Kernel ist damit gefallen:
+  vorerst keiner).
+- CPU-Referenz mit Indexer nach mlx-lm `QSAIndexer`. Test
+  `indexerPastTheBudgetMatchesCPUReference` über 110 Token (Budget 64,
+  Ratio 4, also ab Position 67 sparse auf beiden Attention-Layern):
+  reiner Decode sowie Prefill von 90 Token in Chunks von 16 und 128, dann
+  Decode. Die GPU-Auswahl stimmt an jeder sparse Position exakt mit der
+  Referenz überein, die Logits liegen höchstens 2,4·10⁻³ relativ daneben.
+- Anker: mlx-lm (FP32) gegen die CPU-Referenz über dieselben 110 Token:
+  gleicher Argmax überall, höchstens 2,5·10⁻³ relativ (ab Position 67
+  höchstens 9·10⁻⁴). Zum Vergleich weicht mlx-lm mit abgeschaltetem Indexer
+  dort bis 2,9·10⁻², die Auswahl ist also wirksam und richtig.
+- Gleichstände: Blöcke, bei denen ReLU alle Heads auf 0 setzt, haben den Score
+  exakt 0. GPU und Referenz nehmen dann den kleineren Block. mlx-lm
+  (`argpartition`) legt das nicht fest; im Test trat dadurch kein
+  Unterschied auf.
+- Testdaten: An einer Position liegen der 8. und der 9. Experte nur
+  10⁻⁴ auseinander, dort kann die Wahl zwischen FP-Pfaden kippen. Der Test
+  vergleicht Experten deshalb nur bei einer Router-Margin über 10⁻³, die
+  Logits dagegen überall.
+
+Abweichungen gegenüber dem Plan:
 
 - Die Expert-Tiles laufen nacheinander: Die Reads des nächsten Tiles
   überlappen nicht mit der Rechnung des vorigen (anders als im
@@ -564,6 +598,8 @@ Abweichungen von M1 gegenüber dem Plan:
   der Streamer), wie im vorhandenen Qwen-Decode.
 - Der mlx-lm-Port legt PLE-Zustand nur auf GDN-Layern an; das Toy hat
   deshalb wie das echte Modell GDN auf Layer 1 und Attention auf 2 und 3.
+- Sparse Zeilen im Prefill laufen einzeln (Scores, Auswahl, Gather,
+  Attention je Zeile).
 - Mit dem echten Modell ist der Runner noch nicht gelaufen.
 
 Plan:

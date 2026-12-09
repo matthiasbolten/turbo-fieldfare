@@ -15,8 +15,7 @@ import Testing
         let model = try Model.load(directoryURL: toy.model, device: ctx.device, expecting: toy.arch)
         let runner = try makeForwardRunner(model: model, context: ctx, maxContext: 4096)
         let gpu = try #require(runner as? Qwen4ForwardRunner)
-        // Dense attention is exact only within the indexer budget.
-        #expect((runner as? any ContextWindowReporting)?.maxContext == Qwen4Toy.budget)
+        #expect((runner as? any ContextWindowReporting)?.maxContext == 4096)
         let logits = try #require(ctx.device.makeBuffer(length: Qwen4Toy.vocab * 2,
                                                         options: .storageModeShared))
         let reference = Qwen4Reference(toy: toy)
@@ -38,7 +37,7 @@ import Testing
             worstRatio = max(worstRatio, worst / scale)
         }
         #expect(runner.continuationPosition == tokens.count)
-        try dumpForMLX(toy: toy, seed: seed, tokens: tokens)
+        try dumpForMLX(toy: toy, name: String(seed), tokens: tokens)
         #expect(reference.smallestRouterMargin > 5e-4,
                 "router margin \(reference.smallestRouterMargin) too small for a stable comparison")
         print("qwen4 seed \(seed): worst |gpu - cpu| / logit scale \(worstRatio), "
@@ -71,24 +70,121 @@ import Testing
                                                      onProgress: { chunks.append($0) })
         #expect(result.newPosition == prompt.count)
         #expect(chunks == Array(stride(from: chunk, to: prompt.count, by: chunk)) + [prompt.count])
-        try check(readHalf(logits, count: Qwen4Toy.vocab), want, "prefill")
+        try check(readHalf(logits, count: Qwen4Toy.vocab), want, "prefill", quiet: false)
         #expect(runner.lastRoutedExperts.map(Set.init) == reference.lastRoutedExperts.map(Set.init),
                 "prefill experts gpu \(runner.lastRoutedExperts) cpu \(reference.lastRoutedExperts)")
 
         for (i, token) in [Int32(64), 3, 250].enumerated() {
             try await runner.produce(token: token, position: prompt.count + i, into: logits)
-            try check(readHalf(logits, count: Qwen4Toy.vocab), reference.step(token: token), "decode \(i)")
+            try check(readHalf(logits, count: Qwen4Toy.vocab), reference.step(token: token), "decode \(i)",
+                      quiet: false)
             #expect(runner.lastRoutedExperts.map(Set.init) == reference.lastRoutedExperts.map(Set.init))
         }
         #expect(reference.smallestRouterMargin > 5e-4)
     }
 
-    private func check(_ got: [Float], _ want: [Float], _ label: String) throws {
+    /// Past the indexer budget (64 tokens, ratio 4, 16 blocks): from
+    /// position 67 on each attention row sees more complete blocks than the
+    /// budget keeps and attends over its selection. Decode token by token,
+    /// or prefill in chunks (16 crosses the budget inside chunks, 128 runs
+    /// the whole prompt as one chunk with dense and sparse rows), then decode.
+    @Test(arguments: [0, 16, 128])
+    func indexerPastTheBudgetMatchesCPUReference(chunk: Int) async throws {
+        let toy = try Qwen4Toy.build(seed: 0x0A4E_0001)
+        defer { try? FileManager.default.removeItem(at: toy.root) }
+        let ctx = try MetalContext()
+        let model = try Model.load(directoryURL: toy.model, device: ctx.device, expecting: toy.arch)
+        let runner = try Qwen4ForwardRunner(model: model, context: ctx, maxContext: 256,
+                                            chunkTokens: max(chunk, 1))
+        let logits = try #require(ctx.device.makeBuffer(length: Qwen4Toy.vocab * 2,
+                                                        options: .storageModeShared))
+        let trace = Self.referenceTrace(toy)
+        let tokens = Self.longSequence
+        let promptCount = chunk == 0 ? 0 : 90
+        if promptCount > 0 {
+            _ = try await runner.prefillChunked(tokens: tokens[..<promptCount], startPosition: 0,
+                                                outputMode: .logits, config: .defaultChunked,
+                                                into: logits, onProgress: { _ in })
+            try check(readHalf(logits, count: Qwen4Toy.vocab), trace.steps[promptCount - 1].logits,
+                      "prefill \(promptCount)", quiet: false)
+        }
+        var worst: Float = 0
+        for position in promptCount..<tokens.count {
+            let want = trace.steps[position]
+            try await runner.produce(token: tokens[position], position: position, into: logits)
+            worst = max(worst, try check(readHalf(logits, count: Qwen4Toy.vocab), want.logits, "position \(position)"))
+            // The selection itself; a near tie may flip between FP paths.
+            if want.indexerMargin > 1e-5 {
+                #expect(runner.lastSelectedPositions == want.selections, "position \(position) selection")
+            }
+            // Near-tied routing may flip between FP paths; compare clear ones.
+            if want.routerMargin > 1e-3 {
+                #expect(runner.lastRoutedExperts.map(Set.init) == want.experts.map(Set.init),
+                        "position \(position) experts")
+            }
+        }
+        // Two attention layers, sparse from position 67 on.
+        #expect(runner.sparseAttentionRows == 2 * (tokens.count - 67))
+        #expect(trace.steps[67...].allSatisfy { !$0.selections.allSatisfy(\.isEmpty) })
+        #expect(trace.steps[..<67].allSatisfy { $0.selections.allSatisfy(\.isEmpty) })
+        if chunk == 0 {
+            try dumpForMLX(toy: toy, name: "indexer", tokens: tokens, logits: trace.steps.map(\.logits))
+        }
+        print("qwen4 indexer chunk \(chunk): worst |gpu - cpu| / scale \(worst), "
+              + "indexer margin \(trace.indexerMargin), router margin \(trace.routerMargin)")
+    }
+
+    struct ReferenceStep {
+        let logits: [Float]
+        let experts: [[Int]]
+        let routerMargin: Float
+        let selections: [[Int]]
+        let indexerMargin: Float
+    }
+
+    struct ReferenceTrace {
+        let steps: [ReferenceStep]
+        let routerMargin: Float
+        let indexerMargin: Float
+    }
+
+    /// The CPU pass over `longSequence`, computed once: the toy is the same
+    /// for every argument (fixed seed).
+    nonisolated(unsafe) private static var cachedTrace: ReferenceTrace?
+
+    private static func referenceTrace(_ toy: Qwen4Toy) -> ReferenceTrace {
+        if let cachedTrace { return cachedTrace }
+        let reference = Qwen4Reference(toy: toy)
+        let steps = longSequence.map { token in
+            let logits = reference.step(token: token)
+            return ReferenceStep(logits: logits, experts: reference.lastRoutedExperts,
+                                 routerMargin: reference.lastStepRouterMargin,
+                                 selections: reference.lastSelections,
+                                 indexerMargin: reference.lastStepIndexerMargin)
+        }
+        let trace = ReferenceTrace(steps: steps, routerMargin: reference.smallestRouterMargin,
+                                   indexerMargin: reference.smallestIndexerMargin)
+        cachedTrace = trace
+        return trace
+    }
+
+    /// 110 tokens with repeats (n-gram hashes) from a fixed LCG.
+    static let longSequence: [Int32] = {
+        var state: UInt32 = 12_345
+        return (0..<110).map { i in
+            state = state &* 1_103_515_245 &+ 12_345
+            return i % 7 == 6 ? 17 : Int32((state >> 16) % 256)
+        }
+    }()
+
+    @discardableResult
+    private func check(_ got: [Float], _ want: [Float], _ label: String, quiet: Bool = true) throws -> Float {
         let scale = want.map(abs).max()!
         let worst = zip(got, want).map { abs($0 - $1) }.max()!
         #expect(worst <= 0.01 * scale + 0.01, "\(label): max |gpu - cpu| \(worst) at logit scale \(scale)")
         #expect(argmax(got) == argmax(want), "\(label)")
-        print("qwen4 \(label): |gpu - cpu| / scale \(worst / scale)")
+        if !quiet { print("qwen4 \(label): |gpu - cpu| / scale \(worst / scale)") }
+        return worst / scale
     }
 
     @Test func resetReplaysTheSameLogits() async throws {
@@ -117,17 +213,17 @@ import Testing
     }
 
     /// With `QWEN4_TOY_DUMP=<dir>`, copies the MLX snapshot and the CPU
-    /// reference logits to `<dir>/<seed>` for a check against mlx-lm's
+    /// reference logits to `<dir>/<name>` for a check against mlx-lm's
     /// `qwen4_exp` (Scripts/qwen4/compare_toy_mlx.py).
-    private func dumpForMLX(toy: Qwen4Toy, seed: UInt64, tokens: [Int32]) throws {
+    private func dumpForMLX(toy: Qwen4Toy, name: String, tokens: [Int32], logits known: [[Float]]? = nil) throws {
         guard let dir = ProcessInfo.processInfo.environment["QWEN4_TOY_DUMP"] else { return }
-        let out = URL(fileURLWithPath: dir).appendingPathComponent(String(seed), isDirectory: true)
+        let out = URL(fileURLWithPath: dir).appendingPathComponent(name, isDirectory: true)
         try? FileManager.default.removeItem(at: out)
         try FileManager.default.createDirectory(at: out.deletingLastPathComponent(),
                                                 withIntermediateDirectories: true)
         try FileManager.default.copyItem(at: toy.root.appendingPathComponent("snapshot"), to: out)
         let reference = Qwen4Reference(toy: toy)
-        let logits = tokens.map { reference.step(token: $0) }
+        let logits = known ?? tokens.map { reference.step(token: $0) }
         try JSONSerialization.data(withJSONObject: ["tokens": tokens.map(Int.init), "logits": logits])
             .write(to: out.appendingPathComponent("cpu_reference.json"))
     }

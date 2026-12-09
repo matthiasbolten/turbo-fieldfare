@@ -21,10 +21,22 @@ final class Qwen4Reference {
     private var convTail: [Int: [[Float]]] = [:]
     private var deltaState: [Int: [Float]] = [:]
     private var pleHistory: [[Float]]
+    private var rawIndexKeys: [Int: [[Float]]] = [:]
+
+    /// Rows that attended over a sparse selection.
+    private(set) var sparseRows = 0
+    /// Smallest gap between the last picked and the first dropped block score.
+    private(set) var smallestIndexerMargin: Float = .infinity
+    /// Per layer, the sparse selection of the last step (empty when dense),
+    /// and the smallest indexer gap of that step.
+    private(set) var lastSelections: [[Int]] = []
+    private(set) var lastStepIndexerMargin: Float = .infinity
 
     private(set) var lastRoutedExperts: [[Int]] = []
     /// Smallest gap between the 8th and 9th router logit seen so far.
     private(set) var smallestRouterMargin: Float = .infinity
+    /// The same gap over the layers of the last step.
+    private(set) var lastStepRouterMargin: Float = .infinity
 
     init(toy: Qwen4Toy) {
         w = toy.weights
@@ -49,6 +61,9 @@ final class Qwen4Reference {
         var H = (0..<S).flatMap { _ in e }
         let rows = hasher.rows(for: token)
         var routed: [[Int]] = []
+        lastStepRouterMargin = .infinity
+        lastStepIndexerMargin = .infinity
+        lastSelections = Array(repeating: [], count: cfg.numLayers)
         for L in 0..<cfg.numLayers {
             let p = "layers.\(L)."
             if L == q.pleLayer { ple(&H, rows: rows) }
@@ -204,7 +219,8 @@ final class Qwen4Reference {
         }
         kCache[L, default: []].append(ks)
         vCache[L, default: []].append(vs)
-        let keys = kCache[L]!, values = vCache[L]!
+        let allowed = indexerSelection(x, layer: L)
+        let keys = allowed.map { kCache[L]![$0] }, values = allowed.map { vCache[L]![$0] }
         var out = [Float](repeating: 0, count: heads * hd)
         for h in 0..<heads {
             let g = h / (heads / kvHeads)
@@ -223,14 +239,65 @@ final class Qwen4Reference {
         return half(matvec(W(p + "o_proj.weight"), gatedOut, out: cfg.hiddenSize))
     }
 
+    /// QSA indexer (mlx-lm `QSAIndexer`): the visible positions this query
+    /// attends to. Every position while the query sees at most
+    /// `budget / ratio` complete blocks; else the tokens of the best blocks
+    /// plus the query's own partial block.
+    private func indexerSelection(_ x: [Float], layer L: Int) -> [Int] {
+        let p = "layers.\(L).self_attn.indexer."
+        let heads = q.indexerNumHeads, ihd = q.indexerHeadDim, r = q.indexerCompressRatio
+        let topK = q.indexerBudget / r
+        let rot = Int(Double(cfg.fullHeadDim) * cfg.partialRotaryFactor)
+        let qk = half(matvec(W(p + "index_qk_proj.weight"), x, out: (heads + 1) * ihd))
+        rawIndexKeys[L, default: []].append(Array(qk[(heads * ihd)...]))
+        let visible = position + 1, blocks = visible / r
+        guard blocks > topK else { return Array(0..<visible) }
+        sparseRows += 1
+
+        func rope(_ v: [Float], at pos: Int) -> [Float] {
+            var out = v
+            for i in 0..<(rot / 2) {
+                let angle = Float(pos) * powf(Float(cfg.fullRopeTheta), -Float(2 * i) / Float(rot))
+                out[i] = v[i] * cosf(angle) - v[i + rot / 2] * sinf(angle)
+                out[i + rot / 2] = v[i] * sinf(angle) + v[i + rot / 2] * cosf(angle)
+            }
+            return out
+        }
+        let raw = rawIndexKeys[L]!
+        let kn = W(p + "k_layernorm.weight"), qn = W(p + "q_layernorm.weight")
+        let blockKeys = (0..<blocks).map { n -> [Float] in
+            let pooled = half((0..<ihd).map { i in (0..<r).reduce(Float(0)) { $0 + raw[n * r + $1][i] } / Float(r) })
+            return half(rope(rmsNorm(pooled, kn), at: n * r))
+        }
+        let queries = (0..<heads).map { h in rope(rmsNorm(Array(qk[(h * ihd)..<((h + 1) * ihd)]), qn), at: position) }
+        let scores = blockKeys.map { key in
+            queries.reduce(Float(0)) { acc, qh in
+                acc + max(0, (0..<ihd).reduce(Float(0)) { $0 + qh[$1] * key[$1] })
+            } / Float(ihd).squareRoot()
+        }
+        let order = (0..<blocks).sorted { scores[$0] != scores[$1] ? scores[$0] > scores[$1] : $0 < $1 }
+        // Exact zeros (every head clipped by the ReLU) tie identically on
+        // both sides (the lower block wins); only real gaps count.
+        let (inside, outside) = (scores[order[topK - 1]], scores[order[topK]])
+        if inside > 0 {
+            smallestIndexerMargin = min(smallestIndexerMargin, inside - outside)
+            lastStepIndexerMargin = min(lastStepIndexerMargin, inside - outside)
+        }
+        let picked = order.prefix(topK).sorted()
+        let selection = picked.flatMap { ($0 * r)..<(($0 + 1) * r) } + Array((blocks * r)..<visible)
+        lastSelections[L] = selection
+        return selection
+    }
+
     private func moe(_ x: [Float], layer L: Int) -> ([Float], [Int]) {
         let D = cfg.hiddenSize, F = cfg.moeIntermediateSize, Fs = cfg.intermediateSize
         let p = "layers.\(L).mlp."
         let logits = matvec(W(p + "gate.weight"), x, out: cfg.numExperts)
         let order = (0..<cfg.numExperts).sorted { logits[$0] != logits[$1] ? logits[$0] > logits[$1] : $0 < $1 }
         let top = Array(order.prefix(cfg.topKExperts))
-        smallestRouterMargin = min(smallestRouterMargin,
-                                   logits[order[cfg.topKExperts - 1]] - logits[order[cfg.topKExperts]])
+        let margin = logits[order[cfg.topKExperts - 1]] - logits[order[cfg.topKExperts]]
+        smallestRouterMargin = min(smallestRouterMargin, margin)
+        lastStepRouterMargin = min(lastStepRouterMargin, margin)
         let mx = logits[top[0]]
         let ex = top.map { expf(logits[$0] - mx) }
         let weights = half(ex.map { $0 / ex.reduce(0, +) })
