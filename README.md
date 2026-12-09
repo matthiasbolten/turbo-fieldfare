@@ -74,6 +74,7 @@ your prompt, and press **Generate**.
 | M5 measured decode | [31-35 tok/s](docs/BENCHMARKS.md#m5-measured-decode) on a 24 GB M5 Pro |
 | M5 measured decode, Qwen 3.6 | [18.8-23.1 tok/s](docs/BENCHMARKS.md#qwen-36-35b-a3b-measured-decode) at ~1.45 GB footprint |
 | M3 Max measured decode, Inkling 2 Mini | [20.0 tok/s](docs/RUNTIME_CONTROLS.md#inkling-2-mini-measurement) at 2.9 GB peak memory (16 expert slots), one Mac, outside the community protocol |
+| M3 Max measured decode, Qwen4 | [18.5-23.8 tok/s](#qwen4-35b-a3b) at ~1.5 GB peak footprint (thinking off), one 48 GB Mac |
 
 The measured result is a reference point, not a performance ceiling. Prompt
 length, generated length, page-cache state, and hardware all affect throughput.
@@ -456,8 +457,26 @@ levels (`none` is `off`, `medium` is `high`, `max` is `xhigh`). The server
 serves Qwen4 as `qwen4-35b-a3b`.
 
 The forward pass, chunked prefill and indexer are validated against a CPU
-reference and mlx-lm on a small synthetic model. Validation and measurements
-on the production checkpoint are still open.
+reference and mlx-lm on a small synthetic model. On the production checkpoint,
+teacher-forced logits on three texts (up to 3,600 tokens) stay closer on
+average to mlx-lm with FP32 activations than mlx-lm in BF16 does, through both
+the decode and the chunked prefill path. Past 2,048 tokens the indexer selects
+99% of the same blocks as the FP32 reference.
+
+Measured on one M3 Max with 48 GB using the
+[community benchmark](docs/COMMUNITY_BENCHMARKS.md) cases, with
+`--reasoning-effort off` as a deviation (with thinking, not every case finishes
+within the protocol's 1,024 tokens):
+
+| Case | Prompt / generated | Decode | Decode, 4-6 GiB available | Peak footprint |
+| --- | --- | ---: | ---: | ---: |
+| short-explanation | 74 / 582 | 23.84 tok/s | 13.91 tok/s | 1,535 MiB |
+| medium-review | 438 / 624 | 23.45 tok/s | 12.68 tok/s | 1,535 MiB |
+| long-synthesis | 2,951 / 533 | 18.46 tok/s | 11.12 tok/s | 1,541 MiB |
+
+The fourth column pins memory in another process, leaving about 4-6 GiB for
+the model and the page cache. A Mac with little memory or a slower SSD will be
+slower than the third column. The implementation plan has the details.
 
 ### Future work
 

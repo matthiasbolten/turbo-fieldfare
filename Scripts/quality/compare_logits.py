@@ -5,7 +5,7 @@ Usage: python -I compare_logits.py <reference.npy> <other> <ids.json> <prompt_le
 `reference.npy` comes from mlx_score.py. `other` is either another
 mlx_score.py output (.npy) or the raw FP16 logits of
 `TurboFieldfareCLI --score-tokens ids.json --logits-out other`, to which the
-final logit softcap (default 30) is applied here. `width` is the runner's
+final logit softcap (default 30, 0 for none) is applied here. `width` is the runner's
 row width in FP16 values (default 201024, the padded Inkling 2 vocabulary);
 the file must hold exactly one such row per id.
 """
@@ -42,7 +42,7 @@ kl, top1, top5, nll_ref, nll_tff, maxabs = [], [], [], [], [], []
 for t in range(T):
     r = np.asarray(ref[t], dtype=np.float64)
     g = np.asarray(tff[t, :V], dtype=np.float64)
-    if not other_is_npy:
+    if not other_is_npy and softcap > 0:
         g = np.tanh(g / softcap) * softcap
     lr, lg = logsoftmax(r), logsoftmax(g)
     p = np.exp(lr)

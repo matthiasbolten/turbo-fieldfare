@@ -368,7 +368,28 @@ public final class Qwen4ForwardRunner: ForwardRunner, ChunkedPrefillRunner, Cont
         return PrefillResult(newPosition: position, seed: .logitsWritten)
     }
 
-    private func run(tokens: [Int32], startPosition: Int, logits: MTLBuffer?) async throws {
+    /// Diagnostics: runs `tokens` through the prefill path in chunks of up
+    /// to `chunkTokens` rows and hands `onChunk` the FP16 logits after every
+    /// token of each chunk (one row of `vocabSize` values per token, as a
+    /// decode step would write them). The bytes are valid only during the call.
+    public func scoreChunked(tokens: [Int32], startPosition: Int, chunkTokens limit: Int,
+                             onChunk: (UnsafeRawBufferPointer) throws -> Void) async throws {
+        precondition(limit >= 1 && limit <= chunkCapacity)
+        let rowBytes = cfg.vocabSize * 2
+        guard let chunkLogits = ctx.device.makeBuffer(length: limit * rowBytes, options: .storageModeShared)
+        else { throw PrefillError.prefillCursorMismatch("could not allocate the scoring buffer") }
+        var done = 0
+        while done < tokens.count {
+            try Task.checkCancellation()
+            let chunk = Array(tokens[done..<min(done + limit, tokens.count)])
+            try await run(tokens: chunk, startPosition: startPosition + done, logits: chunkLogits, everyRow: true)
+            try onChunk(UnsafeRawBufferPointer(start: chunkLogits.contents(), count: chunk.count * rowBytes))
+            done += chunk.count
+        }
+    }
+
+    private func run(tokens: [Int32], startPosition: Int, logits: MTLBuffer?,
+                     everyRow: Bool = false) async throws {
         try prepareForContinuation(expectedPosition: startPosition)
         precondition(!tokens.isEmpty && tokens.count <= chunkCapacity)
         guard startPosition + tokens.count <= maxContext else {
@@ -379,7 +400,7 @@ public final class Qwen4ForwardRunner: ForwardRunner, ChunkedPrefillRunner, Cont
             throw PrefillError.prefillCursorMismatch("token \(bad) is outside the vocabulary")
         }
         inconsistent = true
-        try await step(tokens: tokens, logits: logits)
+        try await step(tokens: tokens, logits: logits, everyRow: everyRow)
         position += tokens.count
         inconsistent = false
     }
@@ -390,7 +411,9 @@ public final class Qwen4ForwardRunner: ForwardRunner, ChunkedPrefillRunner, Cont
     /// (diagnostics, tests).
     private(set) var lastRoutedExperts: [[Int]] = []
 
-    private func step(tokens: [Int32], logits: MTLBuffer?) async throws {
+    /// Writes the FP16 logits of the last row when `logits` is given, or with
+    /// `everyRow` those of every row, row after row.
+    private func step(tokens: [Int32], logits: MTLBuffer?, everyRow: Bool) async throws {
         let D = d, S = streams, t = tokens.count, K = cfg.topKExperts
         try stagePLERows(tokens: tokens)
         var routed: [[Int]] = []
@@ -455,11 +478,14 @@ public final class Qwen4ForwardRunner: ForwardRunner, ChunkedPrefillRunner, Cont
             }
         }
 
-        // Final mixer of the last row straight into the LM head.
+        // Final mixer of the last row (or each row) straight into the LM head.
         if let logits {
-            try encodeHyperConnection(cb, mixer, rows: 1, hRow: t - 1)
             let lm = try model.resident(name: "language_model.lm_head.weight")
-            try project(cb, lm, x: x, y: logits, rows: 1, outFeatures: cfg.vocabSize, inFeatures: D)
+            for (slot, row) in (everyRow ? 0..<t : (t - 1)..<t).enumerated() {
+                try encodeHyperConnection(cb, mixer, rows: 1, hRow: row)
+                try project(cb, lm, x: x, y: logits, yOffset: slot * cfg.vocabSize * 2,
+                            rows: 1, outFeatures: cfg.vocabSize, inFeatures: D)
+            }
         }
         try submitAndWait(cb)
         kv.advance(by: t)

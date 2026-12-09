@@ -1,7 +1,8 @@
 # Plan: Unterstützung für Qwen4-35B-A3B
 
 Stand: 2026-12-07 · Basis: Branch `inkling2-support` (Commit `9f525db`).
-Status: Phasen 0–3 sind erledigt (2026-12-08), Phasen 4 und 5 am 2026-12-09.
+Status: Phasen 0–3 sind erledigt (2026-12-08), Phasen 4 bis 6 am 2026-12-09
+(offene Punkte am Ende von Phase 6).
 
 ## 1. Entscheidungen (Vorschlag)
 
@@ -662,7 +663,9 @@ Ergebnis (2026-12-09):
   M3 Max 48 GB, macOS 26.7.3, Swift 6.4.2, Release-Build, 16 Expert-Slots).
   Installation: Der Download blieb bei 467 von 487 Teilstücken (96 %) etwa
   vier Stunden ohne Fortschritt hängen; Abbruch und `--resume` liefen durch.
-  Der Installer hat für stehende Verbindungen offenbar keinen Timeout.
+  Ursache war der Ruhezustand: Laut `pmset -g log` wurde um 16:14:26 der
+  Deckel geschlossen. Der Installer hat einen Timeout von 300 s je Anfrage;
+  ein Fehler ist nicht belegt.
   - „What is the capital of France? Answer in one sentence.“, `low`,
     Temperatur 0: Denktext auf stderr, Antwort „The capital of France is
     Paris.“, Exit 0, `[stop=endOfTurn prefill=34tok/9.78s new=24tok
@@ -675,7 +678,7 @@ Ergebnis (2026-12-09):
     new=505tok decode=23.72s tok/s=21.291]`.
   - Auffällig für Phase 6: Der Prefill von 35 Token dauert fast 10 s.
 
-### Phase 6 – Validierung und Performance
+### Phase 6 – Validierung und Performance – erledigt bis auf offene Punkte
 
 - Toy-Modell: GPU-Runner gegen die Transformers-Referenz (Logits,
   Router-Auswahl, Index-Auswahl) über mehrere Seeds. Prefill gefolgt von
@@ -687,6 +690,92 @@ Ergebnis (2026-12-09):
   dazu eine Messung bei emulierten 8 GB wie in
   [QWEN36_PERFORMANCE.md](QWEN36_PERFORMANCE.md). Besonders zu beobachten:
   Latenz der PLE-Reads und Page-Cache-Konkurrenz durch die Tabelle.
+
+Ergebnis (2026-12-09). Alle Messungen: Commit `583595e` plus die Änderungen
+dieser Phase, M3 Max 48 GB, macOS 26.7.3, Swift 6.4.2, Release-Build,
+16 Expert-Slots, Netzbetrieb, ein Mac.
+
+**Fehler gefunden und behoben:** `TurboFieldfareServer` startete mit Qwen4
+nicht („tokenizer uses the chatml chat format“), weil er den Tokenizer ohne
+Anpassung an die Familie lud. Er nutzt jetzt wie CLI und App
+`GFTokenizer.load(forModelDirectory:)`. Danach mit dem echten Modell geprüft:
+Antwort, `reasoning_content`, Streaming, Tool-Aufruf samt Ergebnis, Fehler 400
+bei unbekannter Stufe. Der Prompt-Cache greift (58 von 73 Token), wenn der
+Client `reasoning_content` zurückschickt, sonst nicht.
+
+**Logits auf dem echten Modell.** `Scripts/qwen4/score_gturbo_mlx.py` speist
+mlx-lm aus der `.gturbo`-Installation (Spitze 23 GB, kein zweiter Download).
+Risiko 4 entfällt damit auf einem 48-GB-Mac. Mittlere KL-Divergenz zu mlx-lm
+mit FP32-Aktivierungen, Teacher Forcing:
+
+| Text | Decode | Prefill (Chunk 128) | mlx-lm BF16 |
+| --- | ---: | ---: | ---: |
+| medium-review mit Denktext, 1.460 Token | 0,0417 | 0,0382 | 0,0543 |
+| davon generierter Teil | 0,0097 | 0,0095 | 0,0156 |
+| long-synthesis, 3.483 Token | 0,2311 | 0,2252 | 0,2823 |
+| davon generierter Teil (ab Position 2.951) | 0,0161 | 0,0161 | 0,0236 |
+| Text ohne Chat-Rahmen, Position 20–2.050 | 0,0187 | 0,0178 | 0,0221 |
+| derselbe Text, Position 2.051–3.598 | 0,0099 | 0,0095 | 0,0126 |
+
+- Beide Pfade liegen im Mittel überall näher an FP32 als mlx-lm in BF16.
+  Einzelne Positionen in Nutzernachrichten weichen stark ab (bis KL 18), bei
+  BF16 ebenso (bis 10,9). Dort sagt das Modell selbst mit FP32 kaum den
+  wirklichen Text voraus. Qwen 3.6 ist dort auch schwach.
+- Auf 580 Token reinem Text sagt Qwen4 besser voraus als Qwen 3.6 (mittlere
+  NLL 1,33 gegen 1,41).
+- **Installierte Bytes:** Der Vergleich oben liest auf beiden Seiten dieselben
+  umgepackten Bytes und sieht deshalb keine Installer-Fehler. Darum 216
+  Stichproben per Range-Request gegen das gepinnte Pack (alle 16
+  N-Gramm-Tabellen mit erster, letzter und einer zufälligen Zeile, dazu acht
+  Experten): alle gleich.
+
+**Indexer auf dem echten Modell.** Logits eignen sich hier nicht als Nachweis:
+mlx-lm ohne Indexer weicht ab Position 2.051 weniger ab (KL 0,008) als BF16
+(0,013). Deshalb direkt die gewählten Blöcke (13 Zeilen zwischen Position
+2.175 und 3.599, 10 Layer; `Qwen4RealModelSelection`, `compare_selection.py`):
+99,05 % stimmen mit FP32 überein, schlechtester Einzelwert 96,5 %. mlx-lm in
+BF16 erreicht 98,76 % und 96,1 %, Zufall wären 71,6 %.
+
+**Benchmark** nach [COMMUNITY_BENCHMARKS.md](COMMUNITY_BENCHMARKS.md), je ein
+Aufwärm- und ein Messlauf. Abweichungen: `--reasoning-effort off`, Aufruf über
+`/usr/bin/time -l`, nicht committete Änderungen. Mit `high` und `low` endet
+medium-review bei 1.024 Token noch im Denktext, mit `low` auch long-synthesis
+mitten in der Antwort; diese Läufe sind nach dem Protokoll ungültig.
+
+| Fall | Prompt / erzeugt | Decode | Decode, knapper Speicher | Speicher (Spitze) |
+| --- | --- | ---: | ---: | ---: |
+| short-explanation | 74 / 582 | 23,84 tok/s | 13,91 tok/s | 1.535 MiB |
+| medium-review | 438 / 624 | 23,45 tok/s | 12,68 tok/s | 1.535 MiB |
+| long-synthesis | 2.951 / 533 | 18,46 tok/s | 11,12 tok/s | 1.541 MiB |
+
+- Alle Läufe enden mit `endOfTurn`; die Texte sind mit knappem Speicher
+  byte-identisch.
+- **Knapper Speicher** statt der geplanten 8-GB-Emulation: 28,5 GiB waren
+  fest belegt, sodass für Modell und Page-Cache rund 4–6 GiB blieben. 40 GB
+  zu belegen hätte die übrigen Programme in den Swap gedrängt. Der Swap wuchs
+  um 0,56 GB. Es ist kein Ersatz für eine Messung auf einem 8-GB-Mac.
+- Decode fällt dann um 40–46 %. Mit 48 GB kommt also ein großer Teil der
+  Experten aus dem Page-Cache, anders als bei Qwen 3.6 auf dem 24-GB-M5.
+- Der Aufwärmlauf von long-synthesis lag mit 20,02 tok/s höher als der
+  Messlauf; die Werte streuen um etwa 8 %.
+
+**Prefill.** Die fast 10 s für 35 Token sind überwiegend die SHA-256-Prüfung
+der Layer-Dateien beim ersten Zugriff (`Model.ensureLayerOpened`, 18,1 GB). Das
+betrifft alle Familien und ist Absicht. Aus den Differenzen der
+Benchmark-Fälle ergeben sich etwa 65–70 tok/s Prefill, mit knappem Speicher
+etwa 30 tok/s.
+
+**PLE-Reads** (Mikrobenchmark mit zufälligen Zeilen, 48 `pread` nacheinander je
+Token): etwa 5 ms je Token beim ersten Lesen, 0,02 ms aus dem Page-Cache. Bei
+rund 42 ms je Token kostet ein völlig ungecachter Token also etwa 12 %. Die
+Reads laufen heute vor Layer 0 und nicht parallel dazu, wie in 2.4 vorgesehen.
+Wie oft Zeilen im echten Betrieb fehlen, ist nicht gemessen.
+
+**Offen:** Mac-App mit dem echten Modell, echter 8-GB-Mac, PLE-Reads parallel
+zu Layer 0. `changingModelPathInvalidatesLoadedStateAndDiagnostics` hängt von der
+gespeicherten Modellwahl der App und vom freien Plattenplatz ab und schlägt bei
+weniger Platz fehl, als das gewählte Modell braucht. Das Toy-Modell
+wurde gegen CPU-Referenz und mlx-lm geprüft, nicht direkt gegen Transformers.
 
 ## 4. Reihenfolge
 

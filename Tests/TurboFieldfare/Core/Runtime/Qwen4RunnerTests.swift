@@ -134,6 +134,28 @@ import Testing
               + "indexer margin \(trace.indexerMargin), router margin \(trace.routerMargin)")
     }
 
+    /// `scoreChunked` gives the logits of every prefill row, dense and sparse.
+    @Test(arguments: [16, 128])
+    func everyPrefillRowMatchesCPUReference(chunk: Int) async throws {
+        let toy = try Qwen4Toy.build(seed: 0x0A4E_0001)
+        defer { try? FileManager.default.removeItem(at: toy.root) }
+        let ctx = try MetalContext()
+        let model = try Model.load(directoryURL: toy.model, device: ctx.device, expecting: toy.arch)
+        let runner = try Qwen4ForwardRunner(model: model, context: ctx, maxContext: 256, chunkTokens: chunk)
+        let trace = Self.referenceTrace(toy)
+        var rows: [[Float]] = []
+        try await runner.scoreChunked(tokens: Self.longSequence, startPosition: 0, chunkTokens: chunk) { bytes in
+            let values = bytes.bindMemory(to: Float16.self)
+            for start in stride(from: 0, to: values.count, by: Qwen4Toy.vocab) {
+                rows.append(values[start..<(start + Qwen4Toy.vocab)].map(Float.init))
+            }
+        }
+        try #require(rows.count == trace.steps.count)
+        for (position, row) in rows.enumerated() {
+            try check(row, trace.steps[position].logits, "prefill row \(position)")
+        }
+    }
+
     struct ReferenceStep {
         let logits: [Float]
         let experts: [[Int]]

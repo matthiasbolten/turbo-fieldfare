@@ -145,8 +145,8 @@ public actor ServerModelSession: ServerInferenceBackend {
         guard FileManager.default.fileExists(atPath: templateURL.path) else {
             throw GFTokenizerError.missingToolTemplate
         }
-        let tokenizer = try await GFTokenizer.load(from: tokenizerFolder)
-        try tokenizer.requireDialect(of: ManifestReader.peekFamily(directoryURL: modelDirectory))
+        // Adapts the dialect to the model's family (Qwen4 shares ChatML's tokens).
+        let tokenizer = try await GFTokenizer.load(forModelDirectory: modelDirectory)
         let context = try MetalContext()
         let runtime = RuntimeConfiguration(forceLogitsHead: true)
         let model = try Model.load(

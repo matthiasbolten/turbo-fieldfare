@@ -189,8 +189,9 @@ private func score(args: Args, tokensFile: String, logitsOut: String,
                                            maxContext: args.maxContext,
                                            runtimeConfiguration: runtime)
         let inkling = runner as? InklingForwardRunner
-        if args.scorePrefill && inkling == nil {
-            return errored(stderr, "--score-prefill supports Inkling 2 Mini only", 2)
+        let qwen4 = runner as? Qwen4ForwardRunner
+        if args.scorePrefill && inkling == nil && qwen4 == nil {
+            return errored(stderr, "--score-prefill supports Inkling 2 Mini and Qwen4 only", 2)
         }
         guard let logits = context.device.makeBuffer(length: vocab * 2, options: .storageModeShared) else {
             return errored(stderr, "could not allocate the logits buffer", 1)
@@ -207,6 +208,12 @@ private func score(args: Args, tokensFile: String, logitsOut: String,
                 let chunk = min(runtime.prefillChunkTokens, inkling.chunkTokens)
                 path = "prefill chunk=\(chunk)"
                 try await inkling.scoreChunked(tokens: ids, startPosition: 0, chunkTokens: chunk) { bytes in
+                    try out.write(contentsOf: Data(bytes))
+                }
+            } else if args.scorePrefill, let qwen4 {
+                let chunk = min(runtime.prefillChunkTokens, qwen4.chunkCapacity)
+                path = "prefill chunk=\(chunk)"
+                try await qwen4.scoreChunked(tokens: ids, startPosition: 0, chunkTokens: chunk) { bytes in
                     try out.write(contentsOf: Data(bytes))
                 }
             } else {

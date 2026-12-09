@@ -127,7 +127,7 @@ extension Args {
                                 the model's vocab size per token. The final
                                 logit softcap is not applied.
       --score-prefill           Feed the ids through the chunked prefill
-                                path instead (Inkling 2 Mini only).
+                                path instead (Inkling 2 Mini, Qwen4).
       --help                    Show this message.
     """
 
