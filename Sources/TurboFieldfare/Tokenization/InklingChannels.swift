@@ -11,7 +11,11 @@ struct AssistantTextStream {
     private var pendingReasoning = ""
     /// Qwen4 think markers, nil for other dialects.
     private let thinkMarks: (start: Int32, end: Int32)?
+    /// Qwen4 tool-call markers: think markers inside a call are argument
+    /// text, as `StructuredAssistantDecoder` treats them.
+    private let toolMarks: (start: Int32, end: Int32)?
     private var inThought = false
+    private var inToolCall = false
 
     /// `promptIDs` tells whether the turn starts inside `<think>`: the
     /// Qwen4 generation prompt ends with it unless thinking is off.
@@ -23,8 +27,10 @@ struct AssistantTextStream {
            let end = tokenizer.thinkEndID {
             self.thinkMarks = (start, end)
             self.inThought = promptIDs.last == start
+            self.toolMarks = (tokenizer.toolCallStartID, tokenizer.toolCallEndID)
         } else {
             self.thinkMarks = nil
+            self.toolMarks = nil
         }
     }
 
@@ -32,12 +38,17 @@ struct AssistantTextStream {
     /// text goes to its own detokenizer; `takeReasoning()` returns it.
     mutating func push(_ tokenID: Int32) -> String {
         if let marks = thinkMarks {
+            if inToolCall {
+                if tokenID == toolMarks?.end { inToolCall = false }
+                return detok.push(tokenID)
+            }
             if tokenID == marks.start { inThought = true; return "" }
             if tokenID == marks.end { inThought = false; return "" }
             if inThought {
                 pendingReasoning += reasoningDetok.push(tokenID)
                 return ""
             }
+            if tokenID == toolMarks?.start { inToolCall = true }
             return detok.push(tokenID)
         }
         guard let channel = channels?.classify(tokenID) else { return detok.push(tokenID) }

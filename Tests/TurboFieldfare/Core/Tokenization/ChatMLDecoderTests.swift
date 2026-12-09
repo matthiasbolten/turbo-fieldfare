@@ -68,6 +68,17 @@ struct ChatMLDecoderTests {
         try d.finish()
     }
 
+    @Test("Tool call markup inside a think span is not a call")
+    func toolCallInsideThinkIsInert() throws {
+        let d = decoder()
+        let events = try feed(
+            "<think><tool_call>\n<function=get_weather>\n<parameter=city>\nRome\n</parameter>\n"
+                + "</function>\n</tool_call></think>Done.", into: d)
+        try d.finish()
+        #expect(!d.hasToolCalls)
+        #expect(visibleText(events) == "Done.")
+    }
+
     @Test("Tool call spans buffer and emit a parsed call")
     func toolCallBuffering() throws {
         let d = decoder()

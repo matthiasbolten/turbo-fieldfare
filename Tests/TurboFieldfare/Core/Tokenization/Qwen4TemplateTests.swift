@@ -195,4 +195,59 @@ struct Qwen4TemplateTests {
         }
         #expect(call.name == "get_weather")
     }
+
+    /// The generation prompt opens `<think>`; a well-formed tool call the
+    /// model writes while reasoning is part of the thought and must not
+    /// run. Only the call after `</think>` becomes an event, and a
+    /// `<think>` inside the answer hides a later call too.
+    @Test func toolCallsInsideReasoningStayInert() async throws {
+        let tok = try await qwen4Tokenizer()
+        let call = { (city: String) in
+            "<tool_call>\n<function=get_weather>\n<parameter=city>\n\(city)\n"
+                + "</parameter>\n</function>\n</tool_call>"
+        }
+        let promptIDs = tok.encode("<|im_start|>assistant\n<think>", addBOS: false)
+        let decoder = StructuredAssistantDecoder(tokenizer: tok, allowedTools: ["get_weather"],
+                                                 promptIDs: promptIDs, idGenerator: { "call_fixed" })
+        var stream = AssistantTextStream(tokenizer: tok, promptIDs: promptIDs)
+        var events: [StructuredAssistantEvent] = []
+        let output = "I could call " + call("Rome") + " but</think>Sure." + call("Paris")
+            + "<think>" + call("Oslo") + "</think>"
+        for id in tok.encode(output, addBOS: false) {
+            events += try decoder.consume(tokenID: id, delta: stream.push(id))
+        }
+        try decoder.finish()
+        let calls = events.compactMap { if case .toolCall(let c) = $0 { c } else { nil } }
+        #expect(calls.map(\.name) == ["get_weather"])
+        #expect(calls.first?.argumentsJSON.contains("Paris") == true)
+        #expect(!events.contains { if case .content(let t) = $0 { t.contains("Rome") } else { false } })
+    }
+
+    /// A literal `<think>` in a tool argument is argument text for both the
+    /// text stream and the decoder: the answer after the call stays visible
+    /// and nothing leaks into reasoning, with thinking on or off.
+    @Test(arguments: ["<|im_start|>assistant\n<think>plan</think>", "<|im_start|>assistant\n<think>"])
+    func thinkMarkersInsideToolArgumentsStayArgumentText(_ prompt: String) async throws {
+        let tok = try await qwen4Tokenizer()
+        let promptIDs = tok.encode(prompt, addBOS: false)
+        let decoder = StructuredAssistantDecoder(tokenizer: tok, allowedTools: ["search"],
+                                                 promptIDs: promptIDs, idGenerator: { "call_fixed" })
+        var stream = AssistantTextStream(tokenizer: tok, promptIDs: promptIDs)
+        let lead = promptIDs.last == tok.thinkStartID ? "ok</think>" : ""
+        let output = lead + "<tool_call>\n<function=search>\n<parameter=query>\n<think>\n"
+            + "</parameter>\n</function>\n</tool_call>Answer text."
+        var events: [StructuredAssistantEvent] = []
+        var reasoning = ""
+        for id in tok.encode(output, addBOS: false) {
+            events += try decoder.consume(tokenID: id, delta: stream.push(id))
+            reasoning += stream.takeReasoning()
+        }
+        try decoder.finish()
+        let calls = events.compactMap { if case .toolCall(let c) = $0 { c } else { nil } }
+        let content = events.reduce(into: "") { if case .content(let t) = $1 { $0 += t } }
+        #expect(calls.count == 1)
+        #expect(calls.first?.argumentsJSON.contains("<think>") == true)
+        #expect(content.contains("Answer text."))
+        #expect(!reasoning.contains("Answer"))
+    }
 }

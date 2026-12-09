@@ -285,7 +285,8 @@ public actor ServerModelSession: ServerInferenceBackend {
         let decoder = needsToolTemplate
             ? StructuredAssistantDecoder(
                 tokenizer: tokenizer,
-                allowedTools: Set(request.tools.map(\.name)))
+                allowedTools: Set(request.tools.map(\.name)),
+                promptIDs: effectivePromptIDs)
             : nil
         var stopMatcher = StreamingStopMatcher(stops: request.generationConfig.stopStrings)
         var content = ""

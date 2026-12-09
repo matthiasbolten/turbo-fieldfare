@@ -24,8 +24,12 @@ public final class StructuredAssistantDecoder: @unchecked Sendable {
     private var headerTokens: [Int32] = []
     private var toolHeader: String?
 
+    /// `promptIDs` tells whether a ChatML or Qwen4 turn starts inside
+    /// `<think>`: the Qwen4 generation prompt ends with it unless thinking
+    /// is off.
     public init(tokenizer: GFTokenizer,
                 allowedTools: Set<String>,
+                promptIDs: [Int32] = [],
                 idGenerator: @escaping @Sendable () -> String = {
                     "call_" + (0..<24).map { _ in String(format: "%x", UInt8.random(in: 0...15)) }.joined()
                 }) {
@@ -33,12 +37,17 @@ public final class StructuredAssistantDecoder: @unchecked Sendable {
         self.allowedTools = allowedTools
         self.idGenerator = idGenerator
         self.inklingChannels = tokenizer.makeChannelTracker()
+        if tokenizer.dialect == .chatml || tokenizer.dialect == .qwen4,
+           let start = tokenizer.thinkStartID, promptIDs.last == start {
+            channel = .thought
+        }
     }
 
     public func consume(tokenID: Int32, delta: String) throws -> [StructuredAssistantEvent] {
         guard !failed else { throw ToolCallParserError.malformed }
         // Qwen4 shares ChatML's markers; its thinking text arrives already
-        // routed away from `delta` by the generation loop.
+        // routed away from `delta` by the generation loop, and the decoder
+        // tracks the think span itself so tool markers there stay inert.
         if tokenizer.dialect == .chatml || tokenizer.dialect == .qwen4 {
             return try consumeChatML(tokenID: tokenID, delta: delta)
         }
@@ -117,8 +126,20 @@ public final class StructuredAssistantDecoder: @unchecked Sendable {
 
     /// ChatML transitions: `<think>`…`</think>` suppress thought text, and
     /// `<tool_call>`…`</tool_call>` buffer tokens for the Qwen parser. Everything
-    /// else streams as visible content.
+    /// else streams as visible content. Tool markers inside a think span are
+    /// part of the reasoning and never become calls.
     private func consumeChatML(tokenID: Int32, delta: String) throws -> [StructuredAssistantEvent] {
+        if toolTokens == nil {
+            if tokenID == tokenizer.thinkStartID {
+                channel = .thought
+                return []
+            }
+            if tokenID == tokenizer.thinkEndID {
+                channel = .visible
+                return []
+            }
+            if channel == .thought { return [] }
+        }
         if tokenID == tokenizer.toolCallStartID {
             guard toolTokens == nil else {
                 failed = true
@@ -153,15 +174,6 @@ public final class StructuredAssistantDecoder: @unchecked Sendable {
             toolTokens = tokens
             return []
         }
-        if tokenID == tokenizer.thinkStartID {
-            channel = .thought
-            return []
-        }
-        if tokenID == tokenizer.thinkEndID {
-            channel = .visible
-            return []
-        }
-        guard channel != .thought else { return [] }
         return delta.isEmpty ? [] : [.content(delta)]
     }
 
