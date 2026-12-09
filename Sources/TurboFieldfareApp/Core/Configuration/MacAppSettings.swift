@@ -14,7 +14,8 @@ struct MacAppSettings: Codable, Equatable, Sendable {
     var topPEnabled: Bool = true
     var topP: Double = 0.95
     var prefillEnabled: Bool = true
-    /// Inkling thinking effort; optional so files written before it decode.
+    /// Thinking effort, a level name of Inkling or Qwen4 (or an Inkling
+    /// number); optional so files written before it decode.
     var reasoningEffort: String?
 
     func isValid() -> Bool {
@@ -24,7 +25,9 @@ struct MacAppSettings: Codable, Equatable, Sendable {
             && temperature.isFinite && (0...2).contains(temperature)
             && (1...256).contains(topK)
             && topP.isFinite && (0.01...1).contains(topP)
-            && (reasoningEffort.map { ReasoningEffort(parsing: $0) != nil } ?? true)
+            && (reasoningEffort.map { effort in
+                [ChatDialect.inkling, .qwen4].contains { ReasoningEffort(parsing: effort, dialect: $0) != nil }
+            } ?? true)
     }
 }
 

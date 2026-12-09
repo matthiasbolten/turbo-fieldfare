@@ -15,7 +15,7 @@ The Mac app and CLI expose these generation controls:
 | Temperature | 0...2 in 0.05 steps | `--temperature` | 0.2 | `0` is greedy; positive values sample. |
 | Top-K | Off or 1...256 | `--top-k` | 64 | Keeps at most K candidates. CLI `0` turns it off. |
 | Top-P | Off or 0.01...1 | `--top-p` | 0.95 | Applies nucleus truncation before Top-K and is effective only while Top-K is enabled. |
-| Thinking effort | Inkling only: `none` ... `max` | `--reasoning-effort` | `high` | How long Inkling 2 Mini thinks before answering, as in its chat template. The CLI also accepts 0...0.99. The thinking appears in a collapsible section above the answer (CLI: on stderr). |
+| Thinking effort | The loaded model's levels. Inkling: `none` ... `max`; Qwen4: `off`, `low`, `high`, `xhigh` | `--reasoning-effort` | `high` | How long Inkling 2 Mini or Qwen4 thinks before answering, as in its chat template. The CLI takes only the model's own levels, for Inkling also 0...0.99. The thinking appears in a collapsible section above the answer (CLI: on stderr). |
 
 With positive temperature, a CLI Top-P below `1` requires Top-K between `1`
 and `256`. To disable both truncation controls, pass `--top-k 0 --top-p 1`.

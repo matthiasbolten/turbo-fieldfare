@@ -13,6 +13,22 @@ struct OpenAIValidationTests {
         #expect(validated.messages[0].textParts == ["one", "two"])
     }
 
+    /// Qwen4 takes its own `off` as well as the names OpenAI clients send;
+    /// other models reject `off`.
+    @Test func reasoningEffortTakesTheModelsLevels() throws {
+        func effort(_ value: String, _ dialect: ChatDialect) throws -> ReasoningEffort {
+            let json = #"{"model":"m","messages":[{"role":"user","content":"hi"}],"reasoning_effort":"\#(value)"}"#
+            let request = try JSONDecoder().decode(OpenAIChatRequest.self, from: Data(json.utf8))
+            return try OpenAIRequestValidator.validate(request, modelID: "m", dialect: dialect).reasoningEffort
+        }
+        #expect(try effort("off", .qwen4) == ReasoningEffort.none)
+        #expect(try effort("xhigh", .qwen4) == .xhigh)
+        #expect(try Qwen4ReasoningEffort(effort("medium", .qwen4)) == .high)
+        #expect(try Qwen4ReasoningEffort(effort("0.3", .qwen4)) == .low)
+        #expect(throws: (any Error).self) { try effort("off", .inkling) }
+        #expect(throws: (any Error).self) { try effort("huge", .qwen4) }
+    }
+
     @Test func capturedOpenCodeInitialRequestValidates() throws {
         let request = try fixture("opencode-1.15.11-initial.json")
         let validated = try OpenAIRequestValidator.validate(

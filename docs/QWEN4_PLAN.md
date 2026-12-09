@@ -1,8 +1,7 @@
 # Plan: Unterstützung für Qwen4-35B-A3B
 
 Stand: 2026-12-07 · Basis: Branch `inkling2-support` (Commit `9f525db`).
-Status: Phasen 0–3 sind erledigt (2026-12-08); von Phase 4 ist
-Phase 4 (M1, Chunked Prefill, M2) erledigt (2026-12-09).
+Status: Phasen 0–3 sind erledigt (2026-12-08), Phasen 4 und 5 am 2026-12-09.
 
 ## 1. Entscheidungen (Vorschlag)
 
@@ -621,7 +620,7 @@ Plan:
 - Chunked Prefill wie bei Inkling. Die PLE-Zeilen eines Chunks werden
   gesammelt gelesen.
 
-### Phase 5 – Produktintegration (mittel)
+### Phase 5 – Produktintegration (mittel) – erledigt
 
 - App: `qwen4` im Picker, Installationsstatus, Denktiefe als Einstellung.
 - **Denktiefe je Modell (für später vorgemerkt, 2026-12-08):** Die Auswahl
@@ -634,6 +633,47 @@ Plan:
 - CLI und Server: Familienerkennung über das Manifest, `reasoning_effort`,
   `reasoning_content` in der Ausgabe; Prompt-Cache mit `preserve_thinking`.
 - Dokumentation: README, `RUNTIME_CONTROLS.md`, `OPENAI_SERVER.md`.
+
+Ergebnis (2026-12-09):
+
+- Vieles stand schon aus Phase 2: Familienerkennung über das Manifest,
+  Dialekt `qwen4`, `reasoning_content` in Antwort und Stream, Modell-ID
+  `qwen4-35b-a3b`, Rendern von zurückgeschicktem `reasoning_content`
+  (`preserve_thinking`). Der Prompt-Cache nutzt bei Qwen4 wie bei Inkling nur
+  einen token-genauen Präfix.
+- `makeForwardRunner` gibt die Prefill-Chunk-Größe an den Qwen4-Runner
+  weiter; die Expert-Slots kamen schon über `Model.load`.
+- App: `qwen4` steht im Picker (nach Inkling).
+- Denktiefe je Modell (`ReasoningEffortLevels.swift`): Jeder Dialekt nennt
+  seine eigenen Stufen, Inkling `none` … `max` (dazu Zahlen), Qwen4 `off`,
+  `low`, `high`, `xhigh`; Gemma und Qwen 3.6 keine.
+  - App: Der Picker zeigt die Stufen des installierten Modells. Die Wahl ist
+    für alle Modelle ein Wert; fehlt einem Modell die Stufe, gilt dessen
+    Default (`high`), ohne die gespeicherte Wahl zu überschreiben.
+  - CLI: `--reasoning-effort` nimmt nur Stufen des geladenen Modells an
+    (Fehler mit Exit 2 und der Liste der Stufen); Gemma und Qwen 3.6
+    ignorieren den Wert wie bisher.
+  - Server (Entscheidung 2026-12-09): nimmt die eigenen Stufen und zusätzlich
+    die von OpenAI-Clients gesendeten Namen und Zahlen an; Qwen4 bildet sie
+    wie bisher über den Wert ab.
+- Doku: README (Abschnitt Qwen4 35B-A3B), `RUNTIME_CONTROLS.md`,
+  `OPENAI_SERVER.md`.
+- Erster Lauf mit dem echten Modell (Commit `89ba8a3` plus Phase-5-Änderungen,
+  M3 Max 48 GB, macOS 26.7.3, Swift 6.4.2, Release-Build, 16 Expert-Slots).
+  Installation: Der Download blieb bei 467 von 487 Teilstücken (96 %) etwa
+  vier Stunden ohne Fortschritt hängen; Abbruch und `--resume` liefen durch.
+  Der Installer hat für stehende Verbindungen offenbar keinen Timeout.
+  - „What is the capital of France? Answer in one sentence.“, `low`,
+    Temperatur 0: Denktext auf stderr, Antwort „The capital of France is
+    Paris.“, Exit 0, `[stop=endOfTurn prefill=34tok/9.78s new=24tok
+    decode=1.39s tok/s=17.260]`.
+  - Dieselbe Frage mit `off`: dieselbe Antwort ohne Denktext,
+    `prefill=35tok/9.47s new=8tok tok/s=17.893`. `medium` lehnt die CLI mit
+    Exit 2 ab.
+  - Hash-Tabellen-Erklärung (~150 Wörter), `high`, Seed 7: zusammenhängende,
+    sachlich richtige Antwort, `[stop=endOfTurn prefill=38tok/9.87s
+    new=505tok decode=23.72s tok/s=21.291]`.
+  - Auffällig für Phase 6: Der Prefill von 35 Token dauert fast 10 s.
 
 ### Phase 6 – Validierung und Performance
 

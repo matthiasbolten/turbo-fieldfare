@@ -7,6 +7,19 @@ import Foundation
 public enum Qwen4ReasoningEffort: String, Sendable, Equatable {
     case xhigh, high, low, off
 
+    /// The levels lowest first, as the app and CLI list them.
+    public static let ordered: [Qwen4ReasoningEffort] = [.off, .low, .high, .xhigh]
+
+    /// The shared effort this level stands for; maps back to the same level.
+    public var effort: ReasoningEffort {
+        switch self {
+        case .off: .none
+        case .low: .low
+        case .high: .high
+        case .xhigh: .xhigh
+        }
+    }
+
     public init(_ effort: ReasoningEffort) {
         let value = effort.value
         switch value {

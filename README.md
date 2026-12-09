@@ -64,10 +64,10 @@ your prompt, and press **Generate**.
 
 | Metric          | Value                                                                                                                    |
 | --------------- | ------------------------------------------------------------------------------------------------------------------------ |
-| Models          | Gemma 4 26B-A4B IT (26B total, ~3.88B active per token), Qwen 3.6 35B-A3B (35B total, ~3B active per token) and Inkling 2 Mini (text only) |
+| Models          | Gemma 4 26B-A4B IT (26B total, ~3.88B active per token), Qwen 3.6 35B-A3B (35B total, ~3B active per token), Inkling 2 Mini and Qwen4 35B-A3B (both text only) |
 | Weights         | MLX affine 4-bit, group 64; 8-bit router; 4-bit shared and routed experts                                                |
 | Memory          | ~2 GB of weights and 4K KV cache for Gemma 4; ~1.45 GB for Qwen 3.6                                                      |
-| Storage         | About 14.3 GB installed for Gemma 4; about 19.6 GB for Qwen 3.6; about 16.7 GB for Inkling 2 Mini                        |
+| Storage         | About 14.3 GB installed for Gemma 4; about 19.6 GB for Qwen 3.6; about 16.7 GB for Inkling 2 Mini; about 31.3 GB for Qwen4 |
 | Hardware        | Apple Silicon Mac; 8 GB of RAM                                                                                            |
 | Platform        | macOS 26, Metal 4, Swift 6.2                                                                                             |
 | M2 measured decode | [5.1-6.3 tok/s](docs/BENCHMARKS.md#m2-measured-decode) on an 8 GB M2 MacBook Air |
@@ -103,7 +103,7 @@ The Swift package exposes six products:
 - macOS 26 with Metal 4
 - Xcode 26 and Swift 6.2 or newer
 - Enough free storage for the model installation: ~14.3 GB for Gemma 4,
-  ~19.6 GB for Qwen 3.6, ~16.7 GB for Inkling 2 Mini
+  ~19.6 GB for Qwen 3.6, ~16.7 GB for Inkling 2 Mini, ~31.3 GB for Qwen4
 - An internet connection for the first model install
 
 The package is arm64-only. Older macOS and Metal versions are not supported.
@@ -425,6 +425,39 @@ resident. These are single-Mac
 measurements outside the [community benchmark protocol](docs/COMMUNITY_BENCHMARKS.md);
 a Mac that cannot cache the model may behave differently. See
 [Runtime controls](docs/RUNTIME_CONTROLS.md#inkling-2-mini-measurement).
+
+### Qwen4 35B-A3B
+
+TurboFieldfare also runs Qwen4-35B-A3B from the pinned
+`mlx-community/Qwen4-35B-A3B-4bit-text` checkpoint, text only. Its layer
+layout matches Qwen 3.6 (30 gated-DeltaNet and 10 gated full-attention
+layers, 256 routed experts top-8 plus a shared expert). On top of that it has
+four residual streams mixed by hyper-connections, hashed n-gram embeddings on
+layer 1 (16 tables, 11.5 GB of the install), and a QSA indexer that limits
+each attention row to 2,048 selected tokens once the context grows past
+that. The install downloads about 31.3 GB and needs about 31.3 GB of disk.
+See the [implementation plan](docs/QWEN4_PLAN.md).
+
+```bash
+swift run -c release TurboFieldfareRepack \
+  --model qwen4 \
+  --output scratch/qwen4.gturbo
+swift run -c release TurboFieldfareCLI \
+  --model scratch/qwen4.gturbo \
+  --messages-file messages.json \
+  --reasoning-effort low
+```
+
+Qwen4 thinks before it answers, at one of four levels from its chat template:
+`off`, `low`, `high` (the default), `xhigh`. The app's **Thinking effort**
+menu and the CLI offer exactly these. The server also accepts the shared
+names and numbers that OpenAI clients send and maps them onto the four
+levels (`none` is `off`, `medium` is `high`, `max` is `xhigh`). The server
+serves Qwen4 as `qwen4-35b-a3b`.
+
+The forward pass, chunked prefill and indexer are validated against a CPU
+reference and mlx-lm on a small synthetic model. Validation and measurements
+on the production checkpoint are still open.
 
 ### Future work
 

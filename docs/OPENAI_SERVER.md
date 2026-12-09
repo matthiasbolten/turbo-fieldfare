@@ -136,16 +136,23 @@ Supported options include `temperature`, `top_p`, `top_k`,
 `repetition_penalty`, `seed`, `stop`, `max_tokens`,
 `max_completion_tokens`, `reasoning_effort`, and function-tool fields.
 
-## Reasoning (Inkling 2 Mini)
+## Reasoning (Inkling 2 Mini, Qwen4)
 
-Inkling thinks before it answers. `reasoning_effort` sets how long: one of
-the pinned template's levels (`none`, `minimal`, `low`, `medium`, `high`,
-`xhigh`, `max`) or a number from 0 to 0.99. The default is `high`, the
-template's. Gemma and Qwen accept the field and ignore it.
+Inkling and Qwen4 think before they answer. `reasoning_effort` sets how long.
+Inkling takes one of its template's levels (`none`, `minimal`, `low`,
+`medium`, `high`, `xhigh`, `max`) or a number from 0 to 0.99. Qwen4 has four
+levels, `off`, `low`, `high` and `xhigh`; it also accepts Inkling's names and
+numbers, as OpenAI clients send them, and maps them by value (`none` is
+`off`, `minimal` and `low` are `low`, `medium` and `high` are `high`, `xhigh`
+and `max` are `xhigh`). The default is `high` for both. Gemma and Qwen 3.6
+accept the field and ignore it.
 
 The thinking is returned apart from the answer, as `reasoning_content` in the
 assistant message and in streamed deltas; `content` holds only the answer.
-Clients send the history back without it, as with other reasoning models.
+Inkling clients send the history back without it, as with other reasoning
+models. Qwen4 keeps the reasoning of earlier turns in its prompt: send each
+assistant message back with its `reasoning_content`. For both, prompt reuse
+applies only when the new prompt starts with exactly the retained tokens.
 Thinking tokens count toward `max_completion_tokens`, so allow room for them
 at higher efforts.
 

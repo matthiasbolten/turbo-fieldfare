@@ -93,6 +93,32 @@ struct Qwen4TemplateTests {
         #expect(Qwen4ReasoningEffort(.level(0.95)) == .xhigh)
     }
 
+    /// Each dialect lists its own levels; a Qwen4 level maps back to itself.
+    @Test func levelsAreTheDialectsOwn() {
+        #expect(ReasoningEffort.levelNames(for: .qwen4) == ["off", "low", "high", "xhigh"])
+        #expect(ReasoningEffort.levelNames(for: .inkling)
+                == ["none", "minimal", "low", "medium", "high", "xhigh", "max"])
+        #expect(ReasoningEffort.levelNames(for: .gemma).isEmpty)
+        #expect(ReasoningEffort.levelNames(for: .chatml).isEmpty)
+        #expect(ReasoningEffort.defaultLevelName(for: .qwen4) == "high")
+        #expect(ReasoningEffort.defaultLevelName(for: .inkling) == "high")
+        for level in Qwen4ReasoningEffort.ordered {
+            let effort = ReasoningEffort(parsing: level.rawValue, dialect: .qwen4)
+            #expect(effort.map(Qwen4ReasoningEffort.init) == level)
+        }
+        // Qwen4 accepts only its own names; Inkling's names and numbers.
+        #expect(ReasoningEffort(parsing: "medium", dialect: .qwen4) == nil)
+        #expect(ReasoningEffort(parsing: "0.5", dialect: .qwen4) == nil)
+        #expect(ReasoningEffort(parsing: "off", dialect: .inkling) == nil)
+        #expect(ReasoningEffort(parsing: "0.5", dialect: .inkling) == .level(0.5))
+        #expect(ReasoningEffort(parsing: "high", dialect: .gemma) == nil)
+        // A request may also use the shared names, mapped onto the levels.
+        #expect(ReasoningEffort(parsingRequest: "off", dialect: .qwen4) == ReasoningEffort.none)
+        #expect(ReasoningEffort(parsingRequest: "medium", dialect: .qwen4)
+                .map(Qwen4ReasoningEffort.init) == .high)
+        #expect(ReasoningEffort(parsingRequest: "off", dialect: .inkling) == nil)
+    }
+
     @Test func argumentsWithoutJSONTextUseSortedKeys() throws {
         let call = GFTokenizer.HistoricalToolCall(
             id: "c", name: "f",

@@ -6,7 +6,8 @@ import Testing
 @Suite struct AppModelDescriptorRegistryTests {
     @Test func shippedDescriptorsHaveUniqueStableIDs() {
         let ids = AppModelInstallDescriptor.all.map(\.id)
-        #expect(ids == ["gemma4", "qwen36", "inkling2"])
+        #expect(ids == ["gemma4", "qwen36", "inkling2", "qwen4"])
+        #expect(AppModelInstallDescriptor.descriptor(id: "qwen4") == .qwen4)
         #expect(AppModelInstallDescriptor.descriptor(id: "inkling2") == .inkling2)
         #expect(Set(ids).count == ids.count)
         #expect(AppModelInstallDescriptor.descriptor(id: "qwen36") == .qwen36)

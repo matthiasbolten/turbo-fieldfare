@@ -38,7 +38,8 @@ public func makeForwardRunner(model: Model,
         return try InklingForwardRunner(model: model, context: context, maxContext: maxContext,
                                         chunkTokens: runtimeConfiguration.prefillChunkTokens)
     case .qwen4:
-        return try Qwen4ForwardRunner(model: model, context: context, maxContext: maxContext)
+        return try Qwen4ForwardRunner(model: model, context: context, maxContext: maxContext,
+                                      chunkTokens: runtimeConfiguration.prefillChunkTokens)
     case .gemma4, .qwen36:
         return try RealForwardRunner(model: model, context: context, maxContext: maxContext,
                                      runtimeConfiguration: runtimeConfiguration)

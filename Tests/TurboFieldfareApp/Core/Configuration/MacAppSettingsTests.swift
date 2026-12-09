@@ -113,6 +113,10 @@ import Testing
         var bad = settings
         bad.reasoningEffort = "huge"
         #expect(!bad.isValid())
+        // A Qwen4 level is a valid setting too.
+        var qwen4 = settings
+        qwen4.reasoningEffort = "off"
+        #expect(qwen4.isValid())
     }
 
     private func makeTemporaryRoot() throws -> URL {

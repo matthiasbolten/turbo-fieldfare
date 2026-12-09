@@ -76,8 +76,7 @@ public struct AppModelInstallDescriptor: Equatable, Sendable, Identifiable {
         rangeStagingBytes: UInt64(RemoteChunkPolicy.defaultBytes),
         reserveBytes: 1_073_741_824)
 
-    /// Text-only Qwen4-35B-A3B. Installable, but not offered in the picker
-    /// until the runtime can run it (docs/QWEN4_PLAN.md, phase 5).
+    /// Text-only Qwen4-35B-A3B.
     public static let qwen4 = AppModelInstallDescriptor(
         id: "qwen4",
         displayName: "Qwen4 35B-A3B 4-bit",
@@ -100,7 +99,7 @@ public struct AppModelInstallDescriptor: Equatable, Sendable, Identifiable {
     }
 
     /// Every model the app can install and select, in picker order.
-    public static let all: [AppModelInstallDescriptor] = [.default, .qwen36, .inkling2]
+    public static let all: [AppModelInstallDescriptor] = [.default, .qwen36, .inkling2, .qwen4]
 
     /// The shipped descriptor with the given selector, if any.
     public static func descriptor(id: String) -> AppModelInstallDescriptor? {

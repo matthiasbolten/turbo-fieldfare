@@ -15,7 +15,8 @@ public struct Args: Equatable, Sendable {
     public var quiet: Bool
     public var expertCacheSlots: Int
     public var rdadvise: String
-    /// Inkling thinking effort for `--messages-file`; nil = template default.
+    /// Thinking effort for `--messages-file`, in the model's own levels;
+    /// nil = template default.
     public var reasoningEffort: String?
     /// Scoring mode: JSON array of token ids fed one at a time (teacher
     /// forcing); the FP16 logits after each token go to `logitsOut`.
@@ -111,11 +112,12 @@ extension Args {
       --expert-cache-slots <n>  Routed-expert cache slots per layer: 8, 16,
                                 24, or 32 (default 16). More slots raise the
                                 hit rate but use more memory.
-      --reasoning-effort <lvl>  Thinking effort for chat messages (Inkling,
-                                Qwen4): none, minimal, low, medium, high,
-                                xhigh, max, or 0...0.99 (default high). Qwen4
-                                maps it to off, low, high or xhigh. Thinking
-                                text goes to stderr unless quiet.
+      --reasoning-effort <lvl>  Thinking effort for chat messages, in the
+                                loaded model's own levels (default high).
+                                Inkling: none, minimal, low, medium, high,
+                                xhigh, max, or 0...0.99. Qwen4: off, low,
+                                high, xhigh. Other models ignore it.
+                                Thinking text goes to stderr unless quiet.
       --quiet                   Suppress the timing footer.
 
     scoring (diagnostics):
@@ -223,7 +225,10 @@ extension Args {
                 stops.append(try takeValue(argv, &index, flag: flag))
             case "--reasoning-effort":
                 let value = try takeValue(argv, &index, flag: flag)
-                guard ReasoningEffort(parsing: value) != nil else {
+                // Checked against the loaded model's own levels in `run`.
+                guard [ChatDialect.inkling, .qwen4].contains(where: {
+                    ReasoningEffort(parsing: value, dialect: $0) != nil
+                }) else {
                     throw ArgsError.invalidValue(flag: flag, value: value)
                 }
                 reasoningEffort = value

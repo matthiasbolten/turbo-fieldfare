@@ -291,7 +291,9 @@ actor RealInferenceSession {
 
             let renderedPrompt = try tokenizer.applyChatTemplate(
                 [GFTokenizer.Message(role: .user, content: request.prompt)],
-                reasoningEffort: request.reasoningEffort.flatMap(ReasoningEffort.init(parsing:)) ?? .default)
+                reasoningEffort: request.reasoningEffort.flatMap {
+                    ReasoningEffort(parsingRequest: $0, dialect: tokenizer.dialect)
+                } ?? .default)
             let promptIds = tokenizer.encode(renderedPrompt, addBOS: false)
             progress.promptTokenCount = promptIds.count
             guard promptIds.count < runner.maxContext else {

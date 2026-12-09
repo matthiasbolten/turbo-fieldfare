@@ -35,9 +35,17 @@ public func run(args: Args,
                 }
                 return GFTokenizer.Message(role: role, content: row.content)
             }
-            let rendered = try tokenizer.applyChatTemplate(
-                messages,
-                reasoningEffort: args.reasoningEffort.flatMap(ReasoningEffort.init(parsing:)) ?? .default)
+            var effort = ReasoningEffort.default
+            let levels = ReasoningEffort.levelNames(for: tokenizer.dialect)
+            if let value = args.reasoningEffort, !levels.isEmpty {
+                guard let parsed = ReasoningEffort(parsing: value, dialect: tokenizer.dialect) else {
+                    let numbers = tokenizer.dialect == .inkling ? ", or 0...0.99" : ""
+                    return errored(stderr, "--reasoning-effort \(value) is not a level of this model; "
+                                   + "use " + levels.joined(separator: ", ") + numbers, 2)
+                }
+                effort = parsed
+            }
+            let rendered = try tokenizer.applyChatTemplate(messages, reasoningEffort: effort)
             promptIds = tokenizer.encode(rendered, addBOS: false)
         } else {
             return errored(stderr, "one of --prompt or --messages-file is required", 2)

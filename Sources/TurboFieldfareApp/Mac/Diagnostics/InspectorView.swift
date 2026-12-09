@@ -114,8 +114,8 @@ struct InspectorView: View {
                 .foregroundStyle(.secondary)
             if model.supportsReasoning {
                 LabeledContent("Thinking effort") {
-                    Picker("Thinking effort", selection: $model.reasoningEffort) {
-                        ForEach(AppModel.reasoningEffortLevels, id: \.self) { level in
+                    Picker("Thinking effort", selection: $model.effectiveReasoningEffort) {
+                        ForEach(model.reasoningEffortLevels, id: \.self) { level in
                             Text(level).tag(level)
                         }
                     }
@@ -123,7 +123,7 @@ struct InspectorView: View {
                     .labelsHidden()
                     .fixedSize()
                 }
-                Text("How long Inkling thinks before it answers. \"none\" answers at once; the template default is \"high\".")
+                Text("How long the model thinks before it answers. \"\(model.reasoningEffortLevels.first ?? "")\" answers at once; the template default is \"high\".")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

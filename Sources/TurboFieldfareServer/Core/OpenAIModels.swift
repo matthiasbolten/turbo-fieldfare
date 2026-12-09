@@ -336,7 +336,7 @@ public enum OpenAIRequestValidator {
             try validateTool($0, dialect: dialect)
         }
         let messages = try validateMessages(request.messages, dialect: dialect)
-        let reasoningEffort = try validateReasoningEffort(request.reasoningEffort)
+        let reasoningEffort = try validateReasoningEffort(request.reasoningEffort, dialect: dialect)
         let config = GenerationConfig(maxNewTokens: maximum,
                                       temperature: temperature,
                                       topK: topK,
@@ -353,22 +353,27 @@ public enum OpenAIRequestValidator {
                                     reasoningEffort: reasoningEffort)
     }
 
-    /// `reasoning_effort`: one of the template's level names (`none`,
+    /// `reasoning_effort`: one of the model's own levels (Qwen4: `off`,
+    /// `low`, `high`, `xhigh`), or one of the shared names (`none`,
     /// `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) or a number in
-    /// `0...0.99`; absent means the template default (`high`).
-    static func validateReasoningEffort(_ value: JSONValue?) throws -> ReasoningEffort {
-        let parsed: ReasoningEffort?
+    /// `0...0.99`, which OpenAI clients send and Qwen4 maps onto its levels.
+    /// Absent means the template default (`high`).
+    static func validateReasoningEffort(_ value: JSONValue?, dialect: ChatDialect) throws -> ReasoningEffort {
+        let text: String?
         switch value {
         case nil, .some(.null): return .default
-        case .some(.string(let text)): parsed = ReasoningEffort(parsing: text)
-        case .some(.number(let number)): parsed = ReasoningEffort(parsing: String(number))
-        case .some(.decimal(let number)): parsed = ReasoningEffort(parsing: "\(number)")
-        case .some(.integer(let number)): parsed = ReasoningEffort(parsing: String(number))
-        default: parsed = nil
+        case .some(.string(let string)): text = string
+        case .some(.number(let number)): text = String(number)
+        case .some(.decimal(let number)): text = "\(number)"
+        case .some(.integer(let number)): text = String(number)
+        default: text = nil
         }
-        guard let parsed else {
-            throw invalid("reasoning_effort must be none, minimal, low, medium, high, xhigh, max "
-                          + "or a number from 0 to 0.99", "reasoning_effort", "invalid_value")
+        guard let text, let parsed = ReasoningEffort(parsingRequest: text, dialect: dialect) else {
+            let own = ReasoningEffort.levelNames(for: dialect)
+            let prefix = dialect == .qwen4 ? own.joined(separator: ", ") + ", or " : ""
+            throw invalid("reasoning_effort must be " + prefix
+                          + "none, minimal, low, medium, high, xhigh, max or a number from 0 to 0.99",
+                          "reasoning_effort", "invalid_value")
         }
         return parsed
     }

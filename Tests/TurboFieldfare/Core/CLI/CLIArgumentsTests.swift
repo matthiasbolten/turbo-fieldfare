@@ -8,6 +8,8 @@ import Testing
         #expect(low.reasoningEffort == "low")
         let level = try Args.parse(["--model", "m", "--prompt", "hi", "--reasoning-effort", "0.4"])
         #expect(level.reasoningEffort == "0.4")
+        let off = try Args.parse(["--model", "m", "--prompt", "hi", "--reasoning-effort", "off"])
+        #expect(off.reasoningEffort == "off")
         #expect(throws: ArgsError.invalidValue(flag: "--reasoning-effort", value: "huge")) {
             try Args.parse(["--model", "m", "--prompt", "hi", "--reasoning-effort", "huge"])
         }

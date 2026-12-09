@@ -26,10 +26,11 @@ public final class AppModel {
     public var topK: Int = 64
     public var topPEnabled: Bool = true
     public var topP: Double = 0.95
-    /// Inkling thinking effort (template level name), shown for Inkling only.
+    /// Thinking effort as picked and persisted: a level name of the model
+    /// it was picked for. Models share it; `effectiveReasoningEffort` falls
+    /// back to the installed model's default when it lacks that level.
     public var reasoningEffort: String = AppModel.defaultReasoningEffort
     public static let defaultReasoningEffort = "high"
-    public static let reasoningEffortLevels = ReasoningEffort.namedLevels.map(\.name)
     public var diagnostics: AppDiagnostics?
     public var error: AppInferenceError?
     public var installState: AppModelInstallState = .idle
@@ -41,9 +42,29 @@ public final class AppModel {
     /// manifest), nil when none is readable.
     public private(set) var installedFamily: ModelFamily?
 
-    /// Inkling thinks before answering: its effort control and the
+    /// The installed model's own thinking levels, lowest first (Inkling
+    /// `none` … `max`, Qwen4 `off`, `low`, `high`, `xhigh`); empty when it
+    /// does not think.
+    public var reasoningEffortLevels: [String] {
+        installedFamily.map { ReasoningEffort.levelNames(for: GFTokenizer.dialect(of: $0)) } ?? []
+    }
+
+    /// The model thinks before answering: its effort control and the
     /// reasoning section apply.
-    public var supportsReasoning: Bool { installedFamily == .inkling2 || installedFamily == .qwen4 }
+    public var supportsReasoning: Bool { !reasoningEffortLevels.isEmpty }
+
+    /// The effort the picker shows and the request carries: the picked
+    /// level when the installed model has it, otherwise that model's
+    /// default. Without a thinking model it is the picked value unchanged.
+    public var effectiveReasoningEffort: String {
+        get {
+            guard let family = installedFamily else { return reasoningEffort }
+            let dialect = GFTokenizer.dialect(of: family)
+            guard let fallback = ReasoningEffort.defaultLevelName(for: dialect) else { return reasoningEffort }
+            return ReasoningEffort(parsing: reasoningEffort, dialect: dialect) != nil ? reasoningEffort : fallback
+        }
+        set { reasoningEffort = newValue }
+    }
 
     public var loadState: AppModelLoadState = .notLoaded
     public private(set) var loadedRuntimeKey: AppLoadedRuntimeKey?
@@ -855,7 +876,7 @@ public final class AppModel {
             topP: topKEnabled && topPEnabled ? Float(topP) : nil,
             repetitionPenalty: 1.0,
             runtimeOptions: runtimeOptions,
-            reasoningEffort: reasoningEffort)
+            reasoningEffort: effectiveReasoningEffort)
         try request.validate(requireModelDirectory: true)
         return request
     }
