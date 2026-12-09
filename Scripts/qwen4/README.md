@@ -1,6 +1,6 @@
 # Qwen4 reference scripts
 
-Phase 0 tools for [Qwen4 support](../../docs/QWEN4_PLAN.md). They produce the
+Phase 0 and later tools for [Qwen4 support](../../docs/QWEN4_PLAN.md). They produce the
 golden data in
 [`Tests/TurboFieldfare/Core/Tokenization/Fixtures/Qwen4`](../../Tests/TurboFieldfare/Core/Tokenization/Fixtures/Qwen4/README.md)
 and record how the pinned checkpoint is laid out. None of them loads the real
@@ -15,8 +15,9 @@ model or starts a model process.
 | `hash_golden.py` | reference env | Hash goldens for the real config |
 | `tokenizer_compare.py` | reference env | Effect of `ignore_merges` and the missing NFC normalizer |
 | `chat_template_golden.py` | reference env | Prompts rendered from the pack's `chat_template.jinja` for the Swift renderer (phase 2) |
+| `compare_toy_mlx.py` | mlx-lm with `qwen4_exp` | CPU reference of `Qwen4RunnerTests` vs. mlx-lm on the test's toy snapshot (phase 4) |
 
-Each script prints one `ok` or `BAD` line per check; the reference-env scripts
+Each Phase 0 script prints one `ok` or `BAD` line per check; the reference-env scripts
 exit non-zero when a check fails.
 
 ## Reference environment

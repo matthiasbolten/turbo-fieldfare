@@ -26,7 +26,8 @@ public protocol ForwardRunner: ContinuableLogitProducer {
 }
 
 /// The runner for `model`'s family: `InklingForwardRunner` for Inkling 2,
-/// `RealForwardRunner` for Gemma 4 and Qwen 3.6.
+/// `Qwen4ForwardRunner` for Qwen4, `RealForwardRunner` for Gemma 4 and
+/// Qwen 3.6.
 public func makeForwardRunner(model: Model,
                               context: MetalContext,
                               maxContext: Int,
@@ -36,8 +37,9 @@ public func makeForwardRunner(model: Model,
     case .inkling2:
         return try InklingForwardRunner(model: model, context: context, maxContext: maxContext,
                                         chunkTokens: runtimeConfiguration.prefillChunkTokens)
-    case .gemma4, .qwen36, .qwen4:
-        // Qwen4 is rejected by RealForwardRunner until its runner exists.
+    case .qwen4:
+        return try Qwen4ForwardRunner(model: model, context: context, maxContext: maxContext)
+    case .gemma4, .qwen36:
         return try RealForwardRunner(model: model, context: context, maxContext: maxContext,
                                      runtimeConfiguration: runtimeConfiguration)
     }

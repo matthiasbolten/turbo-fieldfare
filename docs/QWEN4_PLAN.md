@@ -1,8 +1,8 @@
 # Plan: Unterstützung für Qwen4-35B-A3B
 
 Stand: 2026-12-07 · Basis: Branch `inkling2-support` (Commit `9f525db`).
-Status: Machbarkeitsanalyse und Phasenplan; Phase 0 ist erledigt
-(2026-12-08). Es gibt noch keinen Runtime-Code.
+Status: Phasen 0–3 sind erledigt (2026-12-08); von Phase 4 ist
+Meilenstein M1 erledigt (2026-12-09).
 
 ## 1. Entscheidungen (Vorschlag)
 
@@ -499,7 +499,51 @@ gegen CPU-Referenzen getestet:
    Pending-Ring für unvollständige Blöcke, Scores, Top-k über die Blöcke und
    Attention über eine Indexliste (Variante der vorhandenen Attention).
 
-### Phase 4 – `Qwen4ForwardRunner` (groß)
+### Phase 4 – `Qwen4ForwardRunner` (groß) – M1 erledigt
+
+Ergebnis M1 (2026-12-09):
+
+- `Runtime/Inference/Qwen4ForwardRunner.swift` ist ein eigener Runner;
+  `makeForwardRunner` wählt ihn für `qwen4`. Er nutzt die vorhandenen
+  Kernels für INT4-GEMV, Embedding, GDN (mit `sigmoidGate`), Attention,
+  RoPE, Shared Expert und gestreamte Routed Experts sowie `KVCacheManager`
+  und `GDNStateManager`, dazu die Qwen4-Kernels aus Phase 3.
+- Ein Schritt rechnet Embedding, `expand`, pro Layer PLE (nur Layer 1),
+  Hyper-Connection, GDN bzw. Gated Attention, Inject, Hyper-Connection,
+  BF16-Router mit Top-8, Shared Expert mit Sigmoid-Gate, Routed Experts,
+  Inject, und am Ende Mixer und `lm_head`. Die Gewichte prüft der Runner
+  beim Start gegen Typ und Form (wie Inkling).
+- PLE: Der Hasher liefert die 4 bzw. 16 Zeilen-Ids; der Runner liest sie
+  mit `pread` aus `ple.bin` in einen Staging-Puffer. Der Conv-Zustand hält
+  9 Zeilen; `reset()` löscht ihn mit KV-Cache, GDN-State und Hash-Historie.
+- Kontext: `maxContext` ist auf `indexerBudget` (2048) begrenzt; darüber
+  wäre dichte Attention nicht mehr exakt. Ein Fehler im Schritt markiert
+  den Runner als inkonsistent, bis `reset()` läuft.
+- Test `Qwen4RunnerTests`: `Qwen4Toy` schreibt einen MLX-Snapshot
+  (4-Bit-affin, Pack-Namen) und packt ihn mit dem echten Planer, also auch
+  `ple.bin`. `Qwen4Reference` ist ein tokenweiser CPU-Durchlauf nach
+  `qwen4_exp`. Über 9 Positionen mit Wiederholungen (Hash und PLE-Conv) und
+  2 Seeds: gleiche Expertenwahl, gleicher Argmax, höchstens 7·10⁻⁴ relative
+  Abweichung der Logits. Ein zweiter Test prüft, dass nach `reset()` die
+  Logits bitgleich wiederkommen.
+- Anker: `Scripts/qwen4/compare_toy_mlx.py` lässt mlx-lm `qwen4_exp` (FP32)
+  auf demselben Snapshot laufen (Dump über `QWEN4_TOY_DUMP`). CPU-Referenz
+  gegen mlx-lm: höchstens 7,8·10⁻⁴ relativ, Argmax an allen Positionen
+  gleich. Damit sind auch die Hash-Konstanten des Installers (Seed 1234)
+  und die Conv-Lage bestätigt.
+
+Abweichungen von M1 gegenüber dem Plan:
+
+- Prefill läuft als Folge von Decode-Schritten; Chunked Prefill folgt.
+- Die PLE-Reads laufen vor Layer 0 synchron, nicht parallel zu Layer 0.
+- Pro Layer wartet die CPU einmal auf den Router (die Expert-Ids braucht
+  der Streamer), wie im vorhandenen Qwen-Decode.
+- Der mlx-lm-Port legt PLE-Zustand nur auf GDN-Layern an; das Toy hat
+  deshalb wie das echte Modell GDN auf Layer 1 und Attention auf 2 und 3.
+- Mit dem echten Modell ist der Runner noch nicht gelaufen.
+
+Plan:
+
 
 - Empfehlung: ein eigener Runner wie bei Inkling, der die Kernels für GDN,
   Attention und MoE, den Expert-Streamer, den KV-Cache und `GDNStateManager`
