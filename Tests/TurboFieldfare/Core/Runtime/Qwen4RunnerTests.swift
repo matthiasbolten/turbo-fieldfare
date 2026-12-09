@@ -45,6 +45,52 @@ import Testing
               + "router margin \(reference.smallestRouterMargin)")
     }
 
+    /// Chunked prefill (QMM projections, GDN and attention prefill kernels,
+    /// grouped routed experts, multi-row PLE conv) then decode, against the
+    /// token-by-token CPU pass. Chunk 3 splits the 9-token prompt into three
+    /// chunks, 4 leaves a one-row chunk (the decode kernels) at the end, 16
+    /// runs it as one chunk. Eight cache slots (the minimum, top-8) split the
+    /// chunk's experts into several tiles.
+    @Test(arguments: [(3, 16), (4, 16), (16, 16), (16, 8)])
+    func chunkedPrefillThenDecodeMatchesCPUReference(chunk: Int, slots: Int) async throws {
+        let toy = try Qwen4Toy.build(seed: 0x0A4E_0001)
+        defer { try? FileManager.default.removeItem(at: toy.root) }
+        let ctx = try MetalContext()
+        let model = try Model.load(directoryURL: toy.model, device: ctx.device, expecting: toy.arch,
+                                   streamingMode: .pread(slotCount: slots))
+        let runner = try Qwen4ForwardRunner(model: model, context: ctx, maxContext: 64, chunkTokens: chunk)
+        let logits = try #require(ctx.device.makeBuffer(length: Qwen4Toy.vocab * 2,
+                                                        options: .storageModeShared))
+        let reference = Qwen4Reference(toy: toy)
+        let prompt: [Int32] = [3, 17, 99, 42, 17, 99, 200, 1, 128]
+        var want: [Float] = []
+        for token in prompt { want = reference.step(token: token) }
+        var chunks: [Int] = []
+        let result = try await runner.prefillChunked(tokens: prompt[...], startPosition: 0, outputMode: .logits,
+                                                     config: .defaultChunked, into: logits,
+                                                     onProgress: { chunks.append($0) })
+        #expect(result.newPosition == prompt.count)
+        #expect(chunks == Array(stride(from: chunk, to: prompt.count, by: chunk)) + [prompt.count])
+        try check(readHalf(logits, count: Qwen4Toy.vocab), want, "prefill")
+        #expect(runner.lastRoutedExperts.map(Set.init) == reference.lastRoutedExperts.map(Set.init),
+                "prefill experts gpu \(runner.lastRoutedExperts) cpu \(reference.lastRoutedExperts)")
+
+        for (i, token) in [Int32(64), 3, 250].enumerated() {
+            try await runner.produce(token: token, position: prompt.count + i, into: logits)
+            try check(readHalf(logits, count: Qwen4Toy.vocab), reference.step(token: token), "decode \(i)")
+            #expect(runner.lastRoutedExperts.map(Set.init) == reference.lastRoutedExperts.map(Set.init))
+        }
+        #expect(reference.smallestRouterMargin > 5e-4)
+    }
+
+    private func check(_ got: [Float], _ want: [Float], _ label: String) throws {
+        let scale = want.map(abs).max()!
+        let worst = zip(got, want).map { abs($0 - $1) }.max()!
+        #expect(worst <= 0.01 * scale + 0.01, "\(label): max |gpu - cpu| \(worst) at logit scale \(scale)")
+        #expect(argmax(got) == argmax(want), "\(label)")
+        print("qwen4 \(label): |gpu - cpu| / scale \(worst / scale)")
+    }
+
     @Test func resetReplaysTheSameLogits() async throws {
         let toy = try Qwen4Toy.build(seed: 0x0A4E_0001)
         defer { try? FileManager.default.removeItem(at: toy.root) }

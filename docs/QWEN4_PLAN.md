@@ -2,7 +2,7 @@
 
 Stand: 2026-12-07 · Basis: Branch `inkling2-support` (Commit `9f525db`).
 Status: Phasen 0–3 sind erledigt (2026-12-08); von Phase 4 ist
-Meilenstein M1 erledigt (2026-12-09).
+Meilenstein M1 und Chunked Prefill erledigt (2026-12-09).
 
 ## 1. Entscheidungen (Vorschlag)
 
@@ -532,9 +532,33 @@ Ergebnis M1 (2026-12-09):
   gleich. Damit sind auch die Hash-Konstanten des Installers (Seed 1234)
   und die Conv-Lage bestätigt.
 
+Chunked Prefill (2026-12-09):
+
+- Der Runner ist ein `ChunkedPrefillRunner`; ein Schritt nimmt eine
+  Decode-Zeile oder einen Chunk bis `chunkCapacity` (Standard 128) Zeilen.
+  Die Qwen4-Kernels laufen mit `rows`; die Projektionen nutzen bei mehr als
+  einer Zeile die Prefill-QMM statt der GEMV.
+- GDN, Attention und Experten nutzen die Prefill-Kernels des Qwen-3.6-Pfads:
+  Conv-Prefill mit Tail-Update und Delta-Prefill; QKV-Epilog mit Norm und
+  partiellem RoPE, Kopie in den KV-Cache und kausale Prefill-Attention;
+  Shared Expert als Block, das Sigmoid-Gate je Zeile; die Routed Experts
+  gruppiert in Expert-Tiles (`PrefillGroupedRoutedMoE`) und token-major
+  reduziert.
+- Die PLE-Zeilen eines Chunks werden gesammelt gelesen (pro Zeile und
+  Tabelle drei `pread`); die PLE-Conv läuft mit Zustand über alle Zeilen.
+- Logits rechnet nur der letzte Chunk, und nur für seine letzte Zeile
+  (Mixer und `lm_head` auf einer Zeile).
+- Test `chunkedPrefillThenDecodeMatchesCPUReference`: 9 Prompt-Token in
+  Chunks von 3, 4 (der letzte Chunk hat eine Zeile) und 16, dazu Chunks
+  von 16 mit nur 8 Cache-Slots (mehrere Tiles), danach 3 Decode-Schritte. Logits
+  höchstens 8,4·10⁻⁴ relativ von der CPU-Referenz, gleiche Experten und
+  gleicher Argmax.
+
 Abweichungen von M1 gegenüber dem Plan:
 
-- Prefill läuft als Folge von Decode-Schritten; Chunked Prefill folgt.
+- Die Expert-Tiles laufen nacheinander: Die Reads des nächsten Tiles
+  überlappen nicht mit der Rechnung des vorigen (anders als im
+  Qwen-3.6-Pfad).
 - Die PLE-Reads laufen vor Layer 0 synchron, nicht parallel zu Layer 0.
 - Pro Layer wartet die CPU einmal auf den Router (die Expert-Ids braucht
   der Streamer), wie im vorhandenen Qwen-Decode.

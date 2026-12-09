@@ -9,13 +9,18 @@ import Metal
 ///                x, inj = HC_mlp(H);  H += inj * MoE(x)
 ///     logits = lm_head(mixer(H))             no final norm
 ///
-/// Milestone M1 (docs/QWEN4_PLAN.md, phase 4): decode one token at a time
-/// with dense attention. While at most `indexerBudget` tokens are visible the
-/// QSA indexer keeps every token, so dense attention is exact; the runner
-/// therefore reports at most that many positions as its context. Prefill
-/// runs the decode step per token.
-public final class Qwen4ForwardRunner: ForwardRunner, ContextWindowReporting, @unchecked Sendable {
+/// Milestone M1 (docs/QWEN4_PLAN.md, phase 4): dense attention. While at
+/// most `indexerBudget` tokens are visible the QSA indexer keeps every
+/// token, so dense attention is exact; the runner therefore reports at most
+/// that many positions as its context. A step runs one decode row or a
+/// prefill chunk of up to `chunkCapacity` rows; the Qwen4 kernels take rows,
+/// the projections switch from GEMV to QMM, and GDN, attention and the
+/// experts use the prefill kernels of the Qwen 3.6 path.
+public final class Qwen4ForwardRunner: ForwardRunner, ChunkedPrefillRunner, ContextWindowReporting,
+                                       @unchecked Sendable {
     public let maxContext: Int
+    /// Rows of one prefill chunk.
+    public let chunkCapacity: Int
     public private(set) var counters = ForwardRunnerCounters()
     public var continuationPosition: Int { position }
 
@@ -51,29 +56,37 @@ public final class Qwen4ForwardRunner: ForwardRunner, ContextWindowReporting, @u
     private let q4cfg: Qwen4Config
     private let kernels: Qwen4Kernels
     private let int4: DequantInt4GEMV
+    private let qmm: PrefillInt4QMM
     private let embedLookup: EmbedLookupInt4
+    private let prefillEmbed: PrefillEmbedLookupInt4
     private let rms: RMSNorm
     private let rope: RoPE
     private let elementwise: Elementwise
     private let attention: Attention
+    private let prefillQKVEpilogue: PrefillQKVEpilogue
+    private let prefillAttention: PrefillAttention
     private let gdn: GDN
     private let gdnState: GDNStateManager
     private let kv: KVCacheManager
     private let shared: SharedExpertRuntime
+    private let prefillShared: PrefillSharedExpert
     private let moe: MoE
+    private let prefillGroupedMoE: PrefillGroupedRoutedMoE
+    private let prefillMoE: PrefillMoE
     private let layers: [LayerWeights]
     private let mixer: HyperConnection
     private let ple: PLEWeights
     private var hasher: Qwen4NGramHasher
 
-    // Scratch (one token).
-    private let embHalf, h, hn, down, act, inj, up, x: MTLBuffer
+    // Scratch for `chunkCapacity` rows.
+    private let tokenIDs, embHalf, h, hn, down, act, inj, up, x: MTLBuffer
     private let pleStaged, pleE, pleKey, pleKn, pleV, pleQn, pleG, pleGn, pleConvState: MTLBuffer
-    private let qPacked, q, gate, attnOut, blockOut: MTLBuffer
+    private let qPacked, q, gate, kStage, vStage, attnOut, blockOut: MTLBuffer
     private let gdnQKV, gdnConv, gdnZ, gdnA, gdnB, gdnY, gdnOut: MTLBuffer
     private let routerLogits, routerIndices, routerWeights: MTLBuffer
     private let sharedOut, routedOut, sharedGateOut, sharedScratchGate, sharedScratchUp, sharedScratchAct: MTLBuffer
-    private let moeActs: MTLBuffer
+    private let moeActs, routePartials, routedGateUpAct, routedDown: MTLBuffer
+    private static let pairMicrobatchRows = 32
 
     private var position = 0
     /// Set while a step runs; a failed step leaves it set until `reset()`.
@@ -83,7 +96,8 @@ public final class Qwen4ForwardRunner: ForwardRunner, ContextWindowReporting, @u
     private var d: Int { cfg.hiddenSize }
     private var streams: Int { q4cfg.hcCount }
 
-    public init(model: Model, context: MetalContext, maxContext: Int) throws {
+    public init(model: Model, context: MetalContext, maxContext: Int,
+                chunkTokens: Int = PrefillRuntimeConfig.maxChunkTokens) throws {
         guard model.config.family == .qwen4, let q4cfg = model.config.qwen4 else {
             throw ModelError.unsupportedFamily(family: model.config.family.rawValue,
                                                detail: "Qwen4ForwardRunner needs a qwen4 model")
@@ -96,6 +110,7 @@ public final class Qwen4ForwardRunner: ForwardRunner, ContextWindowReporting, @u
         self.eps = Float(q4cfg.rmsNormEps)
         // Dense attention is exact only while the indexer keeps every token.
         self.maxContext = min(maxContext, q4cfg.indexerBudget)
+        self.chunkCapacity = max(1, min(chunkTokens, PrefillRuntimeConfig.maxChunkTokens))
         guard cfg.topKExperts == MoE.maxStreamedExperts else {
             throw ModelError.indexCorrupt(detail: "the routed MoE kernels need top-\(MoE.maxStreamedExperts)")
         }
@@ -110,11 +125,15 @@ public final class Qwen4ForwardRunner: ForwardRunner, ContextWindowReporting, @u
         let la = cfg.linearAttention
         self.kernels = try Qwen4Kernels(context: context)
         self.int4 = try DequantInt4GEMV(context: context, additionalShapes: cfg.decodeInt4GEMVShapes)
+        self.qmm = try PrefillInt4QMM(context: context)
         self.embedLookup = try EmbedLookupInt4(context: context)
+        self.prefillEmbed = try PrefillEmbedLookupInt4(context: context)
         self.rms = try RMSNorm(context: context)
         self.rope = try RoPE(context: context)
         self.elementwise = try Elementwise(context: context)
         self.attention = try Attention(context: context)
+        self.prefillQKVEpilogue = try PrefillQKVEpilogue(context: context)
+        self.prefillAttention = try PrefillAttention(context: context)
         self.gdn = try GDN(context: context, config: la, specializedHiddenSize: D)
         self.gdnState = try GDNStateManager(device: context.device, config: cfg)
         self.kv = try KVCacheManager(device: context.device, config: cfg, maxContext: self.maxContext,
@@ -122,9 +141,13 @@ public final class Qwen4ForwardRunner: ForwardRunner, ContextWindowReporting, @u
                                      maxPrefillChunkTokens: PrefillRuntimeConfig.maxChunkTokens)
         self.shared = try SharedExpertRuntime(context: context, weightBits: model.sharedExpertWeightBits,
                                               siluActivation: true)
+        self.prefillShared = try PrefillSharedExpert(context: context, weightBits: model.sharedExpertWeightBits,
+                                                     siluActivation: true)
         self.moe = try MoE(context: context, siluActivation: true,
                            specializedD: UInt32(D), specializedF: UInt32(cfg.moeIntermediateSize),
                            specializedNumExperts: UInt32(cfg.numExperts))
+        self.prefillGroupedMoE = try PrefillGroupedRoutedMoE(context: context, siluActivation: true)
+        self.prefillMoE = try PrefillMoE(context: context)
 
         // Weights, checked against what the kernels read.
         func view(_ name: String) throws -> TensorView { try model.resident(name: name) }
@@ -210,27 +233,34 @@ public final class Qwen4ForwardRunner: ForwardRunner, ContextWindowReporting, @u
             }
             return b
         }
+        let C = chunkCapacity, K = cfg.topKExperts, Fm = cfg.moeIntermediateSize
         let hc = S * D
-        let qDim = cfg.numHeads * cfg.fullHeadDim
-        embHalf = try buffer(D * 2); h = try buffer(hc * 4); hn = try buffer(hc * 2)
-        down = try buffer((R + S) * 2); act = try buffer(R * 2); inj = try buffer(S * 4)
-        up = try buffer(hc * 2); x = try buffer(D * 2)
-        pleStaged = try buffer(tables.count * ple.recordBytes)
-        pleE = try buffer(q4cfg.pleEmbedDim * 2); pleKey = try buffer(hc * 2); pleKn = try buffer(hc * 2)
-        pleV = try buffer(D * 2); pleQn = try buffer(hc * 2); pleG = try buffer(hc * 4)
-        pleGn = try buffer(hc * 2)
+        let qDim = cfg.numHeads * cfg.fullHeadDim, kvDim = cfg.numFullKVHeads * cfg.fullHeadDim
+        tokenIDs = try buffer(C * 4)
+        embHalf = try buffer(C * D * 2); h = try buffer(C * hc * 4); hn = try buffer(C * hc * 2)
+        down = try buffer(C * (R + S) * 2); act = try buffer(C * R * 2); inj = try buffer(C * S * 4)
+        up = try buffer(C * hc * 2); x = try buffer(C * D * 2)
+        pleStaged = try buffer(C * tables.count * ple.recordBytes)
+        pleE = try buffer(C * q4cfg.pleEmbedDim * 2); pleKey = try buffer(C * hc * 2)
+        pleKn = try buffer(C * hc * 2); pleV = try buffer(C * D * 2); pleQn = try buffer(C * hc * 2)
+        pleG = try buffer(C * hc * 4); pleGn = try buffer(C * hc * 2)
         pleConvState = try buffer((q4cfg.pleConvKernelSize - 1) * q4cfg.pleConvDilation * hc * 4)
-        qPacked = try buffer(2 * qDim * 2); q = try buffer(qDim * 2); gate = try buffer(qDim * 2)
-        attnOut = try buffer(qDim * 2); blockOut = try buffer(D * 2)
-        gdnQKV = try buffer(la.qkvDim * 2); gdnConv = try buffer(la.qkvDim * 2)
-        gdnZ = try buffer(la.valueDim * 2); gdnA = try buffer(la.numVHeads * 2); gdnB = try buffer(la.numVHeads * 2)
-        gdnY = try buffer(la.valueDim * 2); gdnOut = try buffer(la.valueDim * 2)
-        routerLogits = try buffer(cfg.numExperts * 4)
-        routerIndices = try buffer(cfg.topKExperts * 4); routerWeights = try buffer(cfg.topKExperts * 2)
-        sharedOut = try buffer(D * 2); routedOut = try buffer(D * 2); sharedGateOut = try buffer(16)
+        qPacked = try buffer(C * 2 * qDim * 2); q = try buffer(C * qDim * 2); gate = try buffer(C * qDim * 2)
+        kStage = try buffer(C * kvDim * 2); vStage = try buffer(C * kvDim * 2)
+        attnOut = try buffer(C * qDim * 2); blockOut = try buffer(C * D * 2)
+        gdnQKV = try buffer(C * la.qkvDim * 2); gdnConv = try buffer(C * la.qkvDim * 2)
+        gdnZ = try buffer(C * la.valueDim * 2); gdnA = try buffer(C * la.numVHeads * 2)
+        gdnB = try buffer(C * la.numVHeads * 2)
+        gdnY = try buffer(C * la.valueDim * 2); gdnOut = try buffer(C * la.valueDim * 2)
+        routerLogits = try buffer(C * cfg.numExperts * 4)
+        routerIndices = try buffer(C * K * 4); routerWeights = try buffer(C * K * 2)
+        sharedOut = try buffer(C * D * 2); routedOut = try buffer(C * D * 2); sharedGateOut = try buffer(C * 2)
         sharedScratchGate = try buffer(F * 2); sharedScratchUp = try buffer(F * 2)
         sharedScratchAct = try buffer(F * 2)
-        moeActs = try buffer(cfg.topKExperts * cfg.moeIntermediateSize * 2)
+        moeActs = try buffer(K * Fm * 2)
+        routePartials = try buffer(C * K * D * 2)
+        routedGateUpAct = try buffer(3 * Self.pairMicrobatchRows * Fm * 2)
+        routedDown = try buffer(Self.pairMicrobatchRows * D * 2)
 
         reset()
     }
@@ -259,245 +289,441 @@ public final class Qwen4ForwardRunner: ForwardRunner, ContextWindowReporting, @u
     }
 
     public func produce(token: Int32, position: Int, into logits: MTLBuffer) async throws {
-        try prepareForContinuation(expectedPosition: position)
-        guard position < maxContext else {
-            throw PrefillError.prefillCursorMismatch(
-                "position \(position) exceeds the dense-attention context \(maxContext) (indexer not implemented)")
+        try await run(tokens: [token], startPosition: position, logits: logits)
+    }
+
+    /// Prefill in chunks of up to `config.chunkTokens` rows (capped by
+    /// `chunkCapacity`); only the last chunk computes logits (of its last row).
+    func prefillChunked(tokens: ArraySlice<Int32>,
+                        startPosition: Int,
+                        outputMode: PrefillOutputMode,
+                        config: PrefillRuntimeConfig,
+                        into logits: MTLBuffer,
+                        onProgress: (Int) -> Void) async throws -> PrefillResult {
+        try prepareForContinuation(expectedPosition: startPosition)
+        let all = Array(tokens)
+        guard startPosition + all.count <= maxContext else {
+            throw PrefillError.chunkedUnsupported(
+                "prefill to position \(startPosition + all.count) exceeds the dense-attention context \(maxContext)")
         }
-        guard token >= 0, Int(token) < cfg.vocabSize else {
-            throw PrefillError.prefillCursorMismatch("token \(token) is outside the vocabulary")
+        let limit = max(1, min(config.chunkTokens, chunkCapacity))
+        var done = 0
+        while done < all.count {
+            try Task.checkCancellation()
+            let chunk = Array(all[done..<min(done + limit, all.count)])
+            let last = done + chunk.count == all.count
+            try await run(tokens: chunk, startPosition: startPosition + done, logits: last ? logits : nil)
+            done += chunk.count
+            onProgress(done)
+        }
+        return PrefillResult(newPosition: position, seed: .logitsWritten)
+    }
+
+    private func run(tokens: [Int32], startPosition: Int, logits: MTLBuffer?) async throws {
+        try prepareForContinuation(expectedPosition: startPosition)
+        precondition(!tokens.isEmpty && tokens.count <= chunkCapacity)
+        guard startPosition + tokens.count <= maxContext else {
+            throw PrefillError.prefillCursorMismatch(
+                "position \(startPosition + tokens.count - 1) exceeds the dense-attention context \(maxContext) (indexer not implemented)")
+        }
+        if let bad = tokens.first(where: { $0 < 0 || Int($0) >= cfg.vocabSize }) {
+            throw PrefillError.prefillCursorMismatch("token \(bad) is outside the vocabulary")
         }
         inconsistent = true
-        try await step(token: token, logits: logits)
-        self.position += 1
+        try await step(tokens: tokens, logits: logits)
+        position += tokens.count
         inconsistent = false
     }
 
     // MARK: - Step
 
-    /// Experts routed at each layer for the last token (diagnostics, tests).
+    /// Experts routed at each layer for the last row of the last step
+    /// (diagnostics, tests).
     private(set) var lastRoutedExperts: [[Int]] = []
 
-    private func step(token: Int32, logits: MTLBuffer) async throws {
-        let D = d, S = streams
-        try stagePLERows(token: token)
+    private func step(tokens: [Int32], logits: MTLBuffer?) async throws {
+        let D = d, S = streams, t = tokens.count, K = cfg.topKExperts
+        try stagePLERows(tokens: tokens)
         var routed: [[Int]] = []
 
         var cb = try commandBuffer()
         let emb = try model.resident(name: "language_model.model.embed_tokens.weight")
-        _ = embedLookup.encode(commandBuffer: cb, table: emb.buffer, tableOffset: Int(emb.offset),
-                               scales: emb.buffer, scalesOffset: Int(emb.scaleOffset),
-                               biases: emb.buffer, biasesOffset: Int(emb.biasOffset),
-                               out: embHalf, tokenId: UInt32(bitPattern: token), d: UInt32(D), outScale: 1)
+        if t == 1 {
+            _ = embedLookup.encode(commandBuffer: cb, table: emb.buffer, tableOffset: Int(emb.offset),
+                                   scales: emb.buffer, scalesOffset: Int(emb.scaleOffset),
+                                   biases: emb.buffer, biasesOffset: Int(emb.biasOffset),
+                                   out: embHalf, tokenId: UInt32(bitPattern: tokens[0]), d: UInt32(D), outScale: 1)
+        } else {
+            let ids = tokenIDs.contents().bindMemory(to: UInt32.self, capacity: t)
+            for (i, token) in tokens.enumerated() { ids[i] = UInt32(bitPattern: token) }
+            prefillEmbed.encode(commandBuffer: cb, table: emb.buffer, tableOffset: Int(emb.offset),
+                                scales: emb.buffer, scalesOffset: Int(emb.scaleOffset),
+                                biases: emb.buffer, biasesOffset: Int(emb.biasOffset),
+                                tokens: tokenIDs, out: embHalf, t: UInt32(t), d: UInt32(D), outScale: 1)
+        }
         try encode(cb) { enc in
-            kernels.encodeHCExpand(encoder: enc, embeddings: embHalf, h: h, d: D, streams: S)
+            kernels.encodeHCExpand(encoder: enc, embeddings: embHalf, h: h, d: D, streams: S, rows: t)
         }
 
         for L in 0..<cfg.numLayers {
             let w = layers[L]
-            if L == q4cfg.pleLayer { try encodePLE(cb) }
+            if L == q4cfg.pleLayer { try encodePLE(cb, rows: t) }
 
-            try encodeHyperConnection(cb, w.attnHC)
+            try encodeHyperConnection(cb, w.attnHC, rows: t)
             if w.linear {
-                try encodeLinearAttention(cb, layer: L)
+                try encodeLinearAttention(cb, layer: L, rows: t)
             } else {
-                try encodeAttention(cb, layer: L)
+                try encodeAttention(cb, layer: L, rows: t)
             }
             try encode(cb) { enc in
-                kernels.encodeHCInject(encoder: enc, h: h, inject: inj, y: blockOut, d: D, streams: S)
+                kernels.encodeHCInject(encoder: enc, h: h, inject: inj, y: blockOut, d: D, streams: S, rows: t)
             }
 
             // MLP hyper-connection and router; the routed experts need the
             // indices on the CPU.
-            try encodeHyperConnection(cb, w.mlpHC)
+            try encodeHyperConnection(cb, w.mlpHC, rows: t)
             try encode(cb) { enc in
                 kernels.encodeRouterLogits(encoder: enc, weight: w.router.buffer, weightOffset: Int(w.router.offset),
-                                           x: x, logits: routerLogits, experts: cfg.numExperts, d: D)
+                                           x: x, logits: routerLogits, experts: cfg.numExperts, d: D, rows: t)
                 enc.memoryBarrier(scope: .buffers)
                 kernels.encodeRouterTopK(encoder: enc, logits: routerLogits, indices: routerIndices,
-                                         weights: routerWeights, experts: cfg.numExperts, k: cfg.topKExperts)
+                                         weights: routerWeights, experts: cfg.numExperts, k: K, rows: t)
             }
             try submitAndWait(cb)
 
-            let idx = routerIndices.contents().bindMemory(to: UInt32.self, capacity: cfg.topKExperts)
-            let experts = (0..<cfg.topKExperts).map { min(Int(idx[$0]), cfg.numExperts - 1) }
-            routed.append(experts)
-            let tIO = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
-            let blobs = try await model.fetchRoutedExperts(layer: L, experts: experts)
-            counters.ioNanos &+= clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - tIO
-
-            cb = try commandBuffer()
-            try shared.encode(commandBuffer: cb, x: x, gate: w.shared.gate, up: w.shared.up, down: w.shared.down,
-                              y: sharedOut, scratchGate: sharedScratchGate, scratchUp: sharedScratchUp,
-                              scratchAct: sharedScratchAct)
-            try gemv(cb, w.sharedGate, x: x, y: sharedGateOut, m: 1, n: D)
-            elementwise.encodeSigmoidScalarMul(commandBuffer: cb, y: sharedOut, gate: sharedGateOut, count: D)
-            let buffers = blobs.map(\.buffer)
-            let topK = UInt32(cfg.topKExperts)
-            let offsets = model.routedExpertOffsets(layer: L)
-            let argBuffer = moe.makeReusedRoutedArgumentBuffer(routedBlobs: buffers, topK: topK)
-            moe.encodeRoutedPersistentPhase1U16Load(commandBuffer: cb, routedArgBuffer: argBuffer,
-                                                    routedBlobs: buffers, routedOffsets: offsets, x: x,
-                                                    acts: moeActs, d: UInt32(D),
-                                                    f: UInt32(cfg.moeIntermediateSize), topK: topK)
-            // Phase 2 adds the routed experts onto the gated shared expert.
-            moe.encodeRoutedPersistentPhase2Reduce(commandBuffer: cb, routedArgBuffer: argBuffer,
-                                                   routedBlobs: buffers, routedOffsets: offsets, acts: moeActs,
-                                                   routingWeights: routerWeights, residual: sharedOut,
-                                                   y: routedOut, d: UInt32(D),
-                                                   f: UInt32(cfg.moeIntermediateSize), topK: topK)
+            let idx = routerIndices.contents().bindMemory(to: UInt32.self, capacity: t * K)
+            let choices = (0..<(t * K)).map { min(Int(idx[$0]), cfg.numExperts - 1) }
+            routed.append(Array(choices[((t - 1) * K)...]))
+            if t == 1 {
+                cb = try await encodeDecodeMoE(layer: L, weights: w, experts: choices)
+            } else {
+                try await runPrefillMoE(layer: L, weights: w, rows: t, choices: choices)
+                cb = try commandBuffer()
+            }
             try encode(cb) { enc in
-                kernels.encodeHCInject(encoder: enc, h: h, inject: inj, y: routedOut, d: D, streams: S)
+                kernels.encodeHCInject(encoder: enc, h: h, inject: inj, y: routedOut, d: D, streams: S, rows: t)
             }
         }
 
-        // Final mixer straight into the LM head.
-        try encodeHyperConnection(cb, mixer)
-        let lm = try model.resident(name: "language_model.lm_head.weight")
-        try gemv(cb, lm, x: x, y: logits, m: cfg.vocabSize, n: D)
+        // Final mixer of the last row straight into the LM head.
+        if let logits {
+            try encodeHyperConnection(cb, mixer, rows: 1, hRow: t - 1)
+            let lm = try model.resident(name: "language_model.lm_head.weight")
+            try project(cb, lm, x: x, y: logits, rows: 1, outFeatures: cfg.vocabSize, inFeatures: D)
+        }
         try submitAndWait(cb)
-        kv.advance()
+        kv.advance(by: t)
         lastRoutedExperts = routed
     }
 
-    /// `x` (FP16, block input) and, for an inject connection, `inj` (FP32).
-    private func encodeHyperConnection(_ cb: MTLCommandBuffer, _ c: HyperConnection) throws {
+    /// One decode row: gated shared expert plus the routed persistent
+    /// kernels into `routedOut`. Returns the open command buffer.
+    private func encodeDecodeMoE(layer L: Int, weights w: LayerWeights,
+                                 experts: [Int]) async throws -> MTLCommandBuffer {
+        let D = d, topK = UInt32(cfg.topKExperts)
+        let tIO = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+        let blobs = try await model.fetchRoutedExperts(layer: L, experts: experts)
+        counters.ioNanos &+= clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - tIO
+
+        let cb = try commandBuffer()
+        try shared.encode(commandBuffer: cb, x: x, gate: w.shared.gate, up: w.shared.up, down: w.shared.down,
+                          y: sharedOut, scratchGate: sharedScratchGate, scratchUp: sharedScratchUp,
+                          scratchAct: sharedScratchAct)
+        try project(cb, w.sharedGate, x: x, y: sharedGateOut, rows: 1, outFeatures: 1, inFeatures: D)
+        elementwise.encodeSigmoidScalarMul(commandBuffer: cb, y: sharedOut, gate: sharedGateOut, count: D)
+        let buffers = blobs.map(\.buffer)
+        let offsets = model.routedExpertOffsets(layer: L)
+        let argBuffer = moe.makeReusedRoutedArgumentBuffer(routedBlobs: buffers, topK: topK)
+        moe.encodeRoutedPersistentPhase1U16Load(commandBuffer: cb, routedArgBuffer: argBuffer,
+                                                routedBlobs: buffers, routedOffsets: offsets, x: x,
+                                                acts: moeActs, d: UInt32(D),
+                                                f: UInt32(cfg.moeIntermediateSize), topK: topK)
+        // Phase 2 adds the routed experts onto the gated shared expert.
+        moe.encodeRoutedPersistentPhase2Reduce(commandBuffer: cb, routedArgBuffer: argBuffer,
+                                               routedBlobs: buffers, routedOffsets: offsets, acts: moeActs,
+                                               routingWeights: routerWeights, residual: sharedOut,
+                                               y: routedOut, d: UInt32(D),
+                                               f: UInt32(cfg.moeIntermediateSize), topK: topK)
+        return cb
+    }
+
+    /// A prefill chunk: gated shared expert per row, the routed experts in
+    /// expert tiles (fetched and run one tile after the other), then
+    /// `routedOut = Σ w · experts + shared`.
+    private func runPrefillMoE(layer L: Int, weights w: LayerWeights, rows t: Int, choices: [Int]) async throws {
+        let D = d, K = cfg.topKExperts, half = MemoryLayout<Float16>.stride
+
+        var cb = try commandBuffer()
+        try prefillShared.encodeBlock(commandBuffer: cb, x: x, y: sharedOut,
+                                      gate: w.shared.gate, up: w.shared.up, down: w.shared.down,
+                                      scratchGate: sharedScratchGate, scratchUp: sharedScratchUp,
+                                      scratchAct: sharedScratchAct, queryCount: t, d: D,
+                                      intermediate: cfg.intermediateSize, xStrideElements: D, yStrideElements: D)
+        for row in 0..<t {
+            try project(cb, w.sharedGate, x: x, xOffset: row * D * half, y: sharedGateOut, yOffset: row * half,
+                        rows: 1, outFeatures: 1, inFeatures: D)
+        }
+        for row in 0..<t {
+            elementwise.encodeSigmoidScalarMul(commandBuffer: cb, y: sharedOut, yOffset: row * D * half,
+                                               gate: sharedGateOut, gateOffset: row * half, count: D)
+        }
+        try submitAndWait(cb)
+
+        let weightPtr = routerWeights.contents().bindMemory(to: Float16.self, capacity: t * K)
+        let pairs = PrefillRouter.makeTokenExpertPairs(indices: choices.map(UInt32.init),
+                                                       weights: (0..<(t * K)).map { weightPtr[$0] },
+                                                       queryCount: t, topK: K)
+        let tileExperts = min(16, model.routedExpertCacheSlotCount(layer: L) ?? 16)
+        let routes = try PrefillMoEGrouping.groupTokenExpertPairs(
+            pairs, queryCount: t, topK: K, numExperts: cfg.numExperts, tileExpertCount: tileExperts,
+            expertSortKeys: model.routedExpertPhysicalOffsets(layer: L))
+        let metadata = try prefillGroupedMoE.makeStreamedMetadataBuffers(device: ctx.device, routes: routes)
+        let offsets = model.routedExpertOffsets(layer: L)
+        for (tileIndex, tile) in routes.tiles.enumerated() {
+            let tIO = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+            let fetch = try await PrefillStreamedTileBinding.fetchBindingForTile(
+                model: model, layer: L, tileIndex: tileIndex, routes: routes)
+            counters.ioNanos &+= clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - tIO
+            try fetch.binding.validateCoversPairs(routes.sortedPairs, pairStart: Int(tile.pairStart),
+                                                  pairCount: Int(tile.pairCount))
+            let argumentBuffer = try prefillGroupedMoE.makeStreamedArgumentBuffer(device: ctx.device,
+                                                                                  binding: fetch.binding)
+            let params = PrefillGroupedRoutedMoEStreamedParams(
+                pairStart: tile.pairStart, pairCount: tile.pairCount, d: UInt32(D),
+                routedIntermediate: UInt32(cfg.moeIntermediateSize), topK: UInt32(K),
+                hiddenStrideElements: UInt32(D), binding: fetch.binding, offsets: offsets)
+            let tileCB = try commandBuffer()
+            _ = prefillGroupedMoE.encodeStreamedBatched(
+                commandBuffer: tileCB, hidden: x, sortedPairs: metadata.sortedPairs,
+                routePartials: routePartials, gateUpActScratch: routedGateUpAct, downScratch: routedDown,
+                argumentBuffer: argumentBuffer, binding: fetch.binding, params: params,
+                pairMicrobatchRows: Self.pairMicrobatchRows)
+            try withExtendedLifetime((fetch, argumentBuffer)) { try submitAndWait(tileCB) }
+        }
+        cb = try commandBuffer()
+        prefillMoE.encodeReduceTokenMajor(commandBuffer: cb, routePartials: routePartials,
+                                          routeWeights: routerWeights, h2: routedOut,
+                                          queryCount: UInt32(t), topK: UInt32(K), d: UInt32(D))
+        elementwise.encodeResidualAdd(commandBuffer: cb, hidden: routedOut, delta: sharedOut, count: t * D)
+        try withExtendedLifetime(metadata) { try submitAndWait(cb) }
+    }
+
+    /// `x` (FP16, block input) and, for an inject connection, `inj` (FP32)
+    /// for `rows` rows of `h` starting at row `hRow`.
+    private func encodeHyperConnection(_ cb: MTLCommandBuffer, _ c: HyperConnection,
+                                       rows: Int, hRow: Int = 0) throws {
         let D = d, S = streams, R = q4cfg.hcLowrank
         try encode(cb) { enc in
-            kernels.encodeGroupRMSNorm(encoder: enc, x: h, floatInput: true, weight: c.norm.buffer,
-                                       weightOffset: Int(c.norm.offset), out: hn, d: D, groups: S, eps: eps)
+            kernels.encodeGroupRMSNorm(encoder: enc, x: h, xOffset: hRow * S * D * 4, floatInput: true,
+                                       weight: c.norm.buffer, weightOffset: Int(c.norm.offset), out: hn,
+                                       d: D, groups: S, rows: rows, eps: eps)
         }
-        try gemv(cb, c.down, x: hn, y: down, m: R + (c.inject ? S : 0), n: S * D)
+        try project(cb, c.down, x: hn, y: down, rows: rows, outFeatures: R + (c.inject ? S : 0), inFeatures: S * D)
         try encode(cb) { enc in
             kernels.encodeHCActivate(encoder: enc, down: down, a: act, inject: c.inject ? inj : nil,
-                                     rank: R, streams: S, injectCount: c.inject ? S : 0)
+                                     rank: R, streams: S, injectCount: c.inject ? S : 0, rows: rows)
         }
-        try gemv(cb, c.up, x: act, y: up, m: S * D, n: R)
+        try project(cb, c.up, x: act, y: up, rows: rows, outFeatures: S * D, inFeatures: R)
         try encode(cb) { enc in
-            kernels.encodeHCMix(encoder: enc, up: up, hn: hn, out: x, d: D, streams: S)
+            kernels.encodeHCMix(encoder: enc, up: up, hn: hn, out: x, d: D, streams: S, rows: rows)
         }
     }
 
     /// `H += G + silu(conv(norm(G)))` from the staged n-gram rows.
-    private func encodePLE(_ cb: MTLCommandBuffer) throws {
+    private func encodePLE(_ cb: MTLCommandBuffer, rows t: Int) throws {
         let D = d, S = streams, hc = S * D
         try encode(cb) { enc in
             kernels.encodePLEDequant(encoder: enc, staged: pleStaged, out: pleE, channels: ple.tableDim,
-                                     groupSize: ple.tables[0].groupSize, tables: ple.tables.count)
+                                     groupSize: ple.tables[0].groupSize, tables: ple.tables.count, rows: t)
             kernels.encodeGroupRMSNorm(encoder: enc, x: h, floatInput: true, weight: ple.normQuery.buffer,
-                                       weightOffset: Int(ple.normQuery.offset), out: pleQn, d: D, groups: S, eps: eps)
+                                       weightOffset: Int(ple.normQuery.offset), out: pleQn, d: D, groups: S,
+                                       rows: t, eps: eps)
         }
-        try gemv(cb, ple.keyProj, x: pleE, y: pleKey, m: hc, n: q4cfg.pleEmbedDim)
-        try gemv(cb, ple.valueProj, x: pleE, y: pleV, m: D, n: q4cfg.pleEmbedDim)
+        try project(cb, ple.keyProj, x: pleE, y: pleKey, rows: t, outFeatures: hc, inFeatures: q4cfg.pleEmbedDim)
+        try project(cb, ple.valueProj, x: pleE, y: pleV, rows: t, outFeatures: D, inFeatures: q4cfg.pleEmbedDim)
         try encode(cb) { enc in
             kernels.encodeGroupRMSNorm(encoder: enc, x: pleKey, floatInput: false, weight: ple.normKey.buffer,
-                                       weightOffset: Int(ple.normKey.offset), out: pleKn, d: D, groups: S, eps: eps)
+                                       weightOffset: Int(ple.normKey.offset), out: pleKn, d: D, groups: S,
+                                       rows: t, eps: eps)
             enc.memoryBarrier(scope: .buffers)
-            kernels.encodePLEGate(encoder: enc, kn: pleKn, qn: pleQn, v: pleV, g: pleG, d: D, streams: S)
+            kernels.encodePLEGate(encoder: enc, kn: pleKn, qn: pleQn, v: pleV, g: pleG, d: D, streams: S, rows: t)
             enc.memoryBarrier(scope: .buffers)
             kernels.encodeGroupRMSNorm(encoder: enc, x: pleG, floatInput: true, weight: ple.normConv.buffer,
-                                       weightOffset: Int(ple.normConv.offset), out: pleGn, d: D, groups: S, eps: eps)
+                                       weightOffset: Int(ple.normConv.offset), out: pleGn, d: D, groups: S,
+                                       rows: t, eps: eps)
             enc.memoryBarrier(scope: .buffers)
             kernels.encodePLEConv(encoder: enc, gn: pleGn, g: pleG, weight: ple.conv.buffer,
                                   weightOffset: Int(ple.conv.offset), state: pleConvState, h: h, channels: hc,
-                                  kernel: q4cfg.pleConvKernelSize, dilation: q4cfg.pleConvDilation)
+                                  kernel: q4cfg.pleConvKernelSize, dilation: q4cfg.pleConvDilation, rows: t)
         }
     }
 
-    /// Hashes `token` and reads its row of every table into `pleStaged`
-    /// (weights, then scales, then biases per record).
-    private func stagePLERows(token: Int32) throws {
-        let rows = hasher.rows(for: token)
+    /// Hashes `tokens` and reads each row of every table into `pleStaged`
+    /// (record `row * tables + table`: weights, then scales, then biases).
+    private func stagePLERows(tokens: [Int32]) throws {
+        let ids = hasher.rows(for: tokens)
+        let tables = ple.tables.count
         let base = pleStaged.contents()
         let t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
         let fd = ple.file.fileDescriptor
-        for (k, table) in ple.tables.enumerated() {
-            let row = UInt64(rows[k])
-            guard row < UInt64(table.rows) else {
-                throw ModelError.indexCorrupt(detail: "n-gram row \(row) outside table \(k)")
-            }
-            var cursor = base.advanced(by: k * ple.recordBytes)
-            for (offset, size) in [(table.weightsOffset, table.weightsRowBytes),
-                                   (table.scalesOffset, table.scalesRowBytes),
-                                   (table.biasesOffset, table.scalesRowBytes)] {
-                let n = pread(fd, cursor, Int(size), off_t(offset + row * size))
-                guard n == Int(size) else {
-                    throw ModelError.indexCorrupt(detail: "short read from ple.bin (table \(k), row \(row))")
+        for r in 0..<tokens.count {
+            for (k, table) in ple.tables.enumerated() {
+                let row = UInt64(ids[r * tables + k])
+                guard row < UInt64(table.rows) else {
+                    throw ModelError.indexCorrupt(detail: "n-gram row \(row) outside table \(k)")
                 }
-                cursor = cursor.advanced(by: Int(size))
+                var cursor = base.advanced(by: (r * tables + k) * ple.recordBytes)
+                for (offset, size) in [(table.weightsOffset, table.weightsRowBytes),
+                                       (table.scalesOffset, table.scalesRowBytes),
+                                       (table.biasesOffset, table.scalesRowBytes)] {
+                    let n = pread(fd, cursor, Int(size), off_t(offset + row * size))
+                    guard n == Int(size) else {
+                        throw ModelError.indexCorrupt(detail: "short read from ple.bin (table \(k), row \(row))")
+                    }
+                    cursor = cursor.advanced(by: Int(size))
+                }
             }
         }
         counters.ioNanos &+= clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0
     }
 
     /// Gated DeltaNet with the sigmoid output gate: `x` to `blockOut`.
-    private func encodeLinearAttention(_ cb: MTLCommandBuffer, layer L: Int) throws {
+    private func encodeLinearAttention(_ cb: MTLCommandBuffer, layer L: Int, rows t: Int) throws {
         let la = cfg.linearAttention
         let convW = try model.linearConv1d(layer: L)
         let aLog = try model.linearALog(layer: L)
         let dtBias = try model.linearDtBias(layer: L)
         let normW = try model.linearNorm(layer: L)
-        let outW = try model.linearOutProj(layer: L)
-        gdn.encodeInputProjections(commandBuffer: cb, x: x,
-                                   qkv: try model.linearInProjQKV(layer: L), qkvOut: gdnQKV,
-                                   z: try model.linearInProjZ(layer: L), zOut: gdnZ,
-                                   a: try model.linearInProjA(layer: L), aOut: gdnA,
-                                   b: try model.linearInProjB(layer: L), bOut: gdnB,
-                                   hiddenSize: d)
-        gdn.encodeConvDecode(commandBuffer: cb, tail: gdnState.convTailBuffer(layer: L), qkv: gdnQKV,
-                             convWeight: convW.buffer, convWeightOffset: Int(convW.offset), out: gdnConv)
-        gdn.encodeQKNorm(commandBuffer: cb, convOut: gdnConv)
-        gdn.encodeDeltaStepDecode(commandBuffer: cb, convOut: gdnConv, aProj: gdnA, bProj: gdnB,
-                                  aLog: aLog.buffer, aLogOffset: Int(aLog.offset),
-                                  dtBias: dtBias.buffer, dtBiasOffset: Int(dtBias.offset),
-                                  state: gdnState.stateBuffer(layer: L), y: gdnY)
+        let tail = gdnState.convTailBuffer(layer: L)
+        if t == 1 {
+            gdn.encodeInputProjections(commandBuffer: cb, x: x,
+                                       qkv: try model.linearInProjQKV(layer: L), qkvOut: gdnQKV,
+                                       z: try model.linearInProjZ(layer: L), zOut: gdnZ,
+                                       a: try model.linearInProjA(layer: L), aOut: gdnA,
+                                       b: try model.linearInProjB(layer: L), bOut: gdnB,
+                                       hiddenSize: d)
+            gdn.encodeConvDecode(commandBuffer: cb, tail: tail, qkv: gdnQKV,
+                                 convWeight: convW.buffer, convWeightOffset: Int(convW.offset), out: gdnConv)
+            gdn.encodeQKNorm(commandBuffer: cb, convOut: gdnConv)
+            gdn.encodeDeltaStepDecode(commandBuffer: cb, convOut: gdnConv, aProj: gdnA, bProj: gdnB,
+                                      aLog: aLog.buffer, aLogOffset: Int(aLog.offset),
+                                      dtBias: dtBias.buffer, dtBiasOffset: Int(dtBias.offset),
+                                      state: gdnState.stateBuffer(layer: L), y: gdnY)
+        } else {
+            try project(cb, try model.linearInProjQKV(layer: L), x: x, y: gdnQKV, rows: t,
+                        outFeatures: la.qkvDim, inFeatures: d)
+            try project(cb, try model.linearInProjZ(layer: L), x: x, y: gdnZ, rows: t,
+                        outFeatures: la.valueDim, inFeatures: d)
+            try project(cb, try model.linearInProjA(layer: L), x: x, y: gdnA, rows: t,
+                        outFeatures: la.numVHeads, inFeatures: d)
+            try project(cb, try model.linearInProjB(layer: L), x: x, y: gdnB, rows: t,
+                        outFeatures: la.numVHeads, inFeatures: d)
+            gdn.encodeConvPrefill(commandBuffer: cb, tail: tail, qkvRows: gdnQKV, convWeight: convW.buffer,
+                                  convWeightOffset: Int(convW.offset), out: gdnConv, rows: t)
+            gdn.encodeConvTailUpdate(commandBuffer: cb, tail: tail, qkvRows: gdnQKV, rows: t)
+            gdn.encodeQKNorm(commandBuffer: cb, convOut: gdnConv, rows: t)
+            gdn.encodeDeltaStepPrefill(commandBuffer: cb, convOut: gdnConv, aProj: gdnA, bProj: gdnB,
+                                       aLog: aLog.buffer, aLogOffset: Int(aLog.offset),
+                                       dtBias: dtBias.buffer, dtBiasOffset: Int(dtBias.offset),
+                                       state: gdnState.stateBuffer(layer: L), y: gdnY, rows: t)
+        }
         gdn.encodeGatedNorm(commandBuffer: cb, y: gdnY, z: gdnZ, weight: normW.buffer,
-                            weightOffset: Int(normW.offset), out: gdnOut, sigmoidGate: true)
-        try gemv(cb, outW, x: gdnOut, y: blockOut, m: d, n: la.valueDim)
+                            weightOffset: Int(normW.offset), out: gdnOut, rows: t, sigmoidGate: true)
+        try project(cb, try model.linearOutProj(layer: L), x: gdnOut, y: blockOut, rows: t,
+                    outFeatures: d, inFeatures: la.valueDim)
     }
 
     /// Gated full attention over every cached position: `x` to `blockOut`.
-    private func encodeAttention(_ cb: MTLCommandBuffer, layer L: Int) throws {
+    private func encodeAttention(_ cb: MTLCommandBuffer, layer L: Int, rows t: Int) throws {
         let headDim = cfg.fullHeadDim, heads = cfg.numHeads, kvHeads = cfg.numFullKVHeads
         let qDim = heads * headDim, kvDim = kvHeads * headDim
-        let kSlot = kv.kSlot(layer: L, position: position)
-        let vSlot = kv.vSlot(layer: L, position: position)
         let qNorm = try model.qNorm(layer: L), kNorm = try model.kNorm(layer: L)
         let rotaryDim = UInt32(Double(headDim) * cfg.partialRotaryFactor)
-        try gemv(cb, try model.qProj(layer: L), x: x, y: qPacked, m: 2 * qDim, n: d)
-        try gemv(cb, try model.kProj(layer: L), x: x, y: kSlot.buffer, yOffset: kSlot.offset, m: kvDim, n: d)
-        try gemv(cb, try model.vProj(layer: L), x: x, y: vSlot.buffer, yOffset: vSlot.offset, m: kvDim, n: d)
+        let theta = Float(cfg.fullRopeTheta)
+        try project(cb, try model.qProj(layer: L), x: x, y: qPacked, rows: t, outFeatures: 2 * qDim, inFeatures: d)
         elementwise.encodeSplitQGate(commandBuffer: cb, packed: qPacked, q: q, gate: gate,
-                                     heads: heads, dim: headDim)
-        rms.encodeBF16WPerHead(commandBuffer: cb, x: q, weight: qNorm.buffer, weightOffset: Int(qNorm.offset),
-                               out: q, headDim: UInt32(headDim), numHeads: heads, eps: eps)
-        rms.encodeBF16WPerHead(commandBuffer: cb, x: kSlot.buffer, xOffset: kSlot.offset,
-                               weight: kNorm.buffer, weightOffset: Int(kNorm.offset),
-                               out: kSlot.buffer, outOffset: kSlot.offset,
-                               headDim: UInt32(headDim), numHeads: kvHeads, eps: eps)
-        rope.encodeNeoxSubdim(commandBuffer: cb, data: q, position: UInt32(position), headDim: UInt32(headDim),
-                              numHeads: UInt32(heads), rotaryDim: rotaryDim, theta: Float(cfg.fullRopeTheta))
-        rope.encodeNeoxSubdim(commandBuffer: cb, data: kSlot.buffer, dataOffset: kSlot.offset,
-                              position: UInt32(position), headDim: UInt32(headDim), numHeads: UInt32(kvHeads),
-                              rotaryDim: rotaryDim, theta: Float(cfg.fullRopeTheta))
-        attention.encodeFull(commandBuffer: cb, q: q, k: kSlot.buffer, kOffset: 0, v: vSlot.buffer, vOffset: 0,
-                             out: attnOut, headDim: UInt32(headDim), numQHeads: UInt32(heads),
-                             numKVHeads: UInt32(kvHeads), seqLen: UInt32(position + 1),
-                             scale: Float(cfg.attentionScale))
-        elementwise.encodeSigmoidGateMul(commandBuffer: cb, out: attnOut, gate: gate, count: qDim)
-        try gemv(cb, try model.oProj(layer: L), x: attnOut, y: blockOut, m: d, n: qDim)
+                                     heads: heads, dim: headDim, rows: t)
+        if t == 1 {
+            let kSlot = kv.kSlot(layer: L, position: position)
+            let vSlot = kv.vSlot(layer: L, position: position)
+            try project(cb, try model.kProj(layer: L), x: x, y: kSlot.buffer, yOffset: kSlot.offset,
+                        rows: 1, outFeatures: kvDim, inFeatures: d)
+            try project(cb, try model.vProj(layer: L), x: x, y: vSlot.buffer, yOffset: vSlot.offset,
+                        rows: 1, outFeatures: kvDim, inFeatures: d)
+            rms.encodeBF16WPerHead(commandBuffer: cb, x: q, weight: qNorm.buffer, weightOffset: Int(qNorm.offset),
+                                   out: q, headDim: UInt32(headDim), numHeads: heads, eps: eps)
+            rms.encodeBF16WPerHead(commandBuffer: cb, x: kSlot.buffer, xOffset: kSlot.offset,
+                                   weight: kNorm.buffer, weightOffset: Int(kNorm.offset),
+                                   out: kSlot.buffer, outOffset: kSlot.offset,
+                                   headDim: UInt32(headDim), numHeads: kvHeads, eps: eps)
+            rope.encodeNeoxSubdim(commandBuffer: cb, data: q, position: UInt32(position), headDim: UInt32(headDim),
+                                  numHeads: UInt32(heads), rotaryDim: rotaryDim, theta: theta)
+            rope.encodeNeoxSubdim(commandBuffer: cb, data: kSlot.buffer, dataOffset: kSlot.offset,
+                                  position: UInt32(position), headDim: UInt32(headDim), numHeads: UInt32(kvHeads),
+                                  rotaryDim: rotaryDim, theta: theta)
+            attention.encodeFull(commandBuffer: cb, q: q, k: kSlot.buffer, kOffset: 0, v: vSlot.buffer, vOffset: 0,
+                                 out: attnOut, headDim: UInt32(headDim), numQHeads: UInt32(heads),
+                                 numKVHeads: UInt32(kvHeads), seqLen: UInt32(position + 1),
+                                 scale: Float(cfg.attentionScale))
+        } else {
+            try project(cb, try model.kProj(layer: L), x: x, y: kStage, rows: t, outFeatures: kvDim, inFeatures: d)
+            try project(cb, try model.vProj(layer: L), x: x, y: vStage, rows: t, outFeatures: kvDim, inFeatures: d)
+            prefillQKVEpilogue.encodeNeoxSubdimNoVNorm(
+                commandBuffer: cb, q: q, k: kStage,
+                qWeight: qNorm.buffer, qWeightOffset: Int(qNorm.offset),
+                kWeight: kNorm.buffer, kWeightOffset: Int(kNorm.offset),
+                startPosition: UInt32(position), queryCount: UInt32(t), headDim: UInt32(headDim),
+                numQHeads: UInt32(heads), numKVHeads: UInt32(kvHeads),
+                qTokenStrideElements: UInt32(qDim), kvTokenStrideElements: UInt32(kvDim),
+                theta: theta, rotaryDim: rotaryDim, eps: eps)
+            // The cache holds maxContext positions, so the chunk never wraps.
+            let kDst = kv.kRange(layer: L, start: position, count: t)
+            let vDst = kv.vRange(layer: L, start: position, count: t)
+            guard let blit = cb.makeBlitCommandEncoder() else {
+                throw PrefillError.prefillCursorMismatch("Metal returned no blit encoder")
+            }
+            blit.copy(from: kStage, sourceOffset: 0, to: kDst.buffer, destinationOffset: kDst.offset,
+                      size: t * kvDim * 2)
+            blit.copy(from: vStage, sourceOffset: 0, to: vDst.buffer, destinationOffset: vDst.offset,
+                      size: t * kvDim * 2)
+            blit.endEncoding()
+            let valid = position + t
+            let params = PrefillAttentionParams(
+                startPosition: UInt32(position), queryCount: UInt32(t), headDim: UInt32(headDim),
+                numQHeads: UInt32(heads), numKVHeads: UInt32(kvHeads), kvValidCount: UInt32(valid),
+                slidingWindow: UInt32(valid), kvTokenStrideElements: UInt32(kvDim),
+                qTokenStrideElements: UInt32(qDim), oTokenStrideElements: UInt32(qDim),
+                scale: Float(cfg.attentionScale))
+            prefillAttention.encodeCausal(commandBuffer: cb, q: q,
+                                          k: kv.keyBuffer(layer: L, validTokenCount: valid),
+                                          v: kv.valueBuffer(layer: L, validTokenCount: valid),
+                                          out: attnOut, params: params)
+        }
+        elementwise.encodeSigmoidGateMul(commandBuffer: cb, out: attnOut, gate: gate, count: t * qDim)
+        try project(cb, try model.oProj(layer: L), x: attnOut, y: blockOut, rows: t, outFeatures: d, inFeatures: qDim)
     }
 
     // MARK: - Helpers
 
-    private func gemv(_ cb: MTLCommandBuffer, _ t: TensorView, x: MTLBuffer, y: MTLBuffer, yOffset: Int = 0,
-                      m: Int, n: Int) throws {
-        guard int4.encode(commandBuffer: cb, weights: t.buffer, weightsOffset: Int(t.offset),
-                          scales: t.buffer, scalesOffset: Int(t.scaleOffset),
-                          biases: t.buffer, biasesOffset: Int(t.biasOffset),
-                          x: x, y: y, yOffset: yOffset, m: UInt32(m), n: UInt32(n)) else {
-            throw PrefillError.prefillCursorMismatch("Metal returned no compute encoder")
+    /// Affine INT4 projection of `rows` FP16 rows: GEMV for one row, the
+    /// prefill QMM for a chunk.
+    private func project(_ cb: MTLCommandBuffer, _ t: TensorView, x: MTLBuffer, xOffset: Int = 0,
+                         y: MTLBuffer, yOffset: Int = 0, rows: Int, outFeatures: Int, inFeatures: Int) throws {
+        let encoded: Bool
+        if rows == 1 {
+            encoded = int4.encode(commandBuffer: cb, weights: t.buffer, weightsOffset: Int(t.offset),
+                                  scales: t.buffer, scalesOffset: Int(t.scaleOffset),
+                                  biases: t.buffer, biasesOffset: Int(t.biasOffset),
+                                  x: x, xOffset: xOffset, y: y, yOffset: yOffset,
+                                  m: UInt32(outFeatures), n: UInt32(inFeatures))
+        } else {
+            encoded = qmm.encode(commandBuffer: cb, weights: t.buffer, weightsOffset: Int(t.offset),
+                                 scales: t.buffer, scalesOffset: Int(t.scaleOffset),
+                                 biases: t.buffer, biasesOffset: Int(t.biasOffset),
+                                 x: x, xOffset: xOffset, y: y, yOffset: yOffset,
+                                 t: rows, n: outFeatures, k: inFeatures)
         }
+        guard encoded else { throw PrefillError.prefillCursorMismatch("Metal returned no compute encoder") }
     }
 
     private func encode(_ cb: MTLCommandBuffer, _ body: (MTLComputeCommandEncoder) -> Void) throws {
