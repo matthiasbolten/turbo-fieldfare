@@ -88,7 +88,7 @@ public enum ArgsError: Error, Equatable, CustomStringConvertible {
 
 extension Args {
     public static let usage = """
-    TurboFieldfareCLI — Gemma 4 26B-A4B / Qwen3.6 35B-A3B / Inkling 2 Mini text generation
+    TurboFieldfareCLI — Gemma 4 26B-A4B / Qwen3.6 35B-A3B / Inkling 2 Mini / Qwen4 35B-A3B text generation
 
     usage: TurboFieldfareCLI --model <dir> (--prompt <string> | --messages-file <path>) [options]
            TurboFieldfareCLI --model <dir> --score-tokens <path> --logits-out <path> [--score-prefill]

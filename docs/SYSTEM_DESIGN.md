@@ -135,9 +135,10 @@ records which manifest, directory, and files were verified.
 
 By default, TurboFieldfare hashes `manifest.json`, `model_weights.bin`, and
 `packed_experts/layout.json` at load, then hashes each routed-expert layer file
-on first use. The trusted-receipt policy is an explicit alternative. It still
-hashes the same three common files. For large layer files, it checks the
-receipt binding, manifest metadata, layout, and current file size instead of
+on first use. For Qwen4 it also hashes the 11.5 GB `ple.bin` before the first
+token. The trusted-receipt policy is an explicit alternative. It still
+hashes the same three common files. For `ple.bin` and the large layer files, it
+checks the receipt binding, manifest metadata, layout, and current file size instead of
 hashing the complete file again.
 
 In both modes, the runtime rejects unknown format flags, incompatible

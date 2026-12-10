@@ -159,6 +159,13 @@ struct Qwen4RepackPlannerTests {
         #expect(throws: RepackError.self) { _ = try makePlan("rows", pleTableRows: 100) }
     }
 
+    /// The runtime reads 4-bit tables only; refuse others before the download.
+    @Test func pleTablesOfAnotherWidthAreRejected() throws {
+        #expect { _ = try makePlan("bits", pleTableBits: 8) } throws: {
+            if case RepackError.configurationInvalid(let detail) = $0 { detail.contains("8-bit") } else { false }
+        }
+    }
+
     @Test func manifestRecordsQwen4BlockPLEAndBF16Router() throws {
         let plan = try makePlan("manifest")
         let data = try GTurboJSON.encodeManifest(
@@ -190,7 +197,7 @@ struct Qwen4RepackPlannerTests {
     // MARK: - Helpers
 
     private func makePlan(_ tag: String, omitPLETable: Int? = nil,
-                          pleTableRows: Int? = nil) throws -> RepackPlan {
+                          pleTableRows: Int? = nil, pleTableBits: Int = 4) throws -> RepackPlan {
         let snapshotDir = temporaryRoot(tag)
         let outputDir = temporaryRoot(tag + "-out")
         defer {
@@ -198,7 +205,8 @@ struct Qwen4RepackPlannerTests {
             try? FileManager.default.removeItem(atPath: outputDir)
         }
         let snapshot = try SyntheticSnapshot.buildQwen4(
-            at: snapshotDir, omitPLETable: omitPLETable, pleTableRows: pleTableRows)
+            at: snapshotDir, omitPLETable: omitPLETable, pleTableRows: pleTableRows,
+            pleTableBits: pleTableBits)
         return try RepackPlanner.plan(
             meta: try IndexLoader.load(snapshotDir: snapshotDir),
             arch: try ArchInfo.load(configPath: (snapshotDir as NSString).appendingPathComponent("config.json")),

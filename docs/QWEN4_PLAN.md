@@ -771,7 +771,29 @@ rund 42 ms je Token kostet ein völlig ungecachter Token also etwa 12 %. Die
 Reads laufen heute vor Layer 0 und nicht parallel dazu, wie in 2.4 vorgesehen.
 Wie oft Zeilen im echten Betrieb fehlen, ist nicht gemessen.
 
-**Offen:** Mac-App mit dem echten Modell, echter 8-GB-Mac, PLE-Reads parallel
+**Mac-App mit dem echten Modell** (2026-12-09, Commit `fc2b689`, Release-Build
+in einem temporären `.app`-Bundle, 4K Kontext, 16 Slots): Laden, die vier
+Denkstufen, getrennter Denktext, Abbruch mitten im Denken, Antworten über 2.048
+Token hinaus und Entladen funktionieren; 21,6–24,1 tok/s bei 1,5 GB. Nicht
+geprüft: Installation und Modellwechsel in der App, lange Prompts. Die App
+speichert Einstellungen erst bei „Generate“ (alle Modelle).
+
+**Lange Texte.** Eine lange deutsche Aufgabe (12 Kapitel) ergab in der App
+Wiederholungen und in der CLI einmal einen englischen Satz. Beides ist kein
+nachweisbarer Laufzeitfehler:
+
+- Frei erzeugt mit denselben Sampling-Werten (Seeds 1 und 2) wiederholt sich
+  mlx-lm in FP32 mit `low` selbst (38 % und 15 % wiederholte 8-Wort-Folgen), die
+  CLI in ihren vier Läufen kaum (höchstens 0,1 %). Für einen Vergleich der
+  Häufigkeit sind das zu wenige Läufe.
+- Mit `low` füllten alle fünf Läufe (App, CLI, mlx-lm) den 4K-Kontext, ohne
+  fertig zu werden. Für lange Aufgaben `off` oder mehr Kontext wählen.
+- Der englische Satz beginnt mit „However“; FP32 gibt dem Wort dort 8 %. Auf den
+  2.084 erzeugten Token ist die mittlere KL zu FP32 0,037 (mlx-lm BF16 0,052).
+- Für solche Prüfungen die erzeugten Token-IDs verwenden: Der neu tokenisierte
+  Text ergab andere IDs und für „However“ nur 0,07 %.
+
+**Offen:** echter 8-GB-Mac, PLE-Reads parallel
 zu Layer 0. `changingModelPathInvalidatesLoadedStateAndDiagnostics` hängt von der
 gespeicherten Modellwahl der App und vom freien Plattenplatz ab und schlägt bei
 weniger Platz fehl, als das gewählte Modell braucht. Das Toy-Modell

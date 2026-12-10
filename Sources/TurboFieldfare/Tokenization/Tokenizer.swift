@@ -463,10 +463,12 @@ public struct GFTokenizer: @unchecked Sendable {
 
     public struct FunctionDefinition: Sendable, Equatable {
         public let name: String
-        public let description: String
+        /// Nil when the declaration has none. Qwen4 then omits the key; the
+        /// other dialects render an empty text.
+        public let description: String?
         public let parameters: JSONValue
 
-        public init(name: String, description: String, parameters: JSONValue) {
+        public init(name: String, description: String?, parameters: JSONValue) {
             self.name = name
             self.description = description
             self.parameters = parameters
@@ -539,8 +541,24 @@ public struct GFTokenizer: @unchecked Sendable {
                                                   reasoningEffort: reasoningEffort)
         case .qwen4:
             return try Qwen4ChatTemplate.render(messages: messages, tools: [],
-                                                reasoningEffort: reasoningEffort)
+                                                reasoningEffort: reasoningEffort).text
         }
+    }
+
+    /// Token ids of the rendered chat prompt. Use this instead of encoding
+    /// `applyChatTemplate`'s text: for Qwen4, control tokens written out in
+    /// message text stay ordinary text.
+    public func encodeChat(_ messages: [Message],
+                           reasoningEffort: ReasoningEffort = .default) throws -> [Int32] {
+        guard dialect == .qwen4 else {
+            return encode(try applyChatTemplate(messages, reasoningEffort: reasoningEffort), addBOS: false)
+        }
+        return encode(try Qwen4ChatTemplate.render(messages: messages, tools: [],
+                                                   reasoningEffort: reasoningEffort))
+    }
+
+    func encode(_ prompt: Qwen4ChatTemplate.Prompt) -> [Int32] {
+        prompt.pieces.flatMap { $0.isEmpty ? [] : encode($0, addBOS: false) }
     }
 
     private func gemmaChatTemplate(_ messages: [Message]) throws -> String {
@@ -588,9 +606,8 @@ public struct GFTokenizer: @unchecked Sendable {
         }
         if dialect == .qwen4 {
             // Rendered in Swift for the same reasons (`{% generation %}`).
-            let rendered = try Qwen4ChatTemplate.render(
-                messages: messages, tools: tools, reasoningEffort: reasoningEffort)
-            return encode(rendered, addBOS: false)
+            return encode(try Qwen4ChatTemplate.render(
+                messages: messages, tools: tools, reasoningEffort: reasoningEffort))
         }
         guard tokenizer.hasChatTemplate else {
             throw GFTokenizerError.missingToolTemplate
@@ -621,7 +638,7 @@ public struct GFTokenizer: @unchecked Sendable {
                 "type": "function",
                 "function": [
                     "name": tool.name,
-                    "description": tool.description,
+                    "description": tool.description ?? "",
                     "parameters": try tool.parameters.jinjaSendableValue(),
                 ] as [String: any Sendable],
             ]
@@ -655,10 +672,8 @@ public struct GFTokenizer: @unchecked Sendable {
                 addBOS: false)
         case .qwen4:
             // The Qwen4 template keeps user content as is.
-            return [endOfTurnID] + encode(
-                "\n\(Self.imStartMark)user\n\(userContent)\(Self.imEndMark)\n"
-                    + Qwen4ChatTemplate.generationPrompt(Qwen4ReasoningEffort(reasoningEffort)),
-                addBOS: false)
+            return [endOfTurnID] + encode(Qwen4ChatTemplate.continuation(
+                userContent: userContent, effort: Qwen4ReasoningEffort(reasoningEffort)))
         case .inkling:
             // The template does not trim content; the effort entry was
             // already emitted before the first conversation message.

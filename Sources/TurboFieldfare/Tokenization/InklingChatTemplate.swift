@@ -102,7 +102,7 @@ enum InklingChatTemplate {
         if !tools.isEmpty {
             let specs: [JSONValue] = tools.map { tool in
                 .object([
-                    "description": .string(tool.description),
+                    "description": .string(tool.description ?? ""),
                     "name": .string(tool.name),
                     "parameters": tool.parameters == .null ? .object([:]) : tool.parameters,
                     "type": .string("function"),

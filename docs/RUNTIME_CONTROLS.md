@@ -77,9 +77,10 @@ dispatches (commit `87cdbd2`). After all three, three interleaved runs on the
 same Mac averaged 20.0 tok/s at 16 slots and 24.9 tok/s at 32 slots, with
 unchanged peak memory. That seeded answer has 1,206 tokens.
 
-More slots shortened only the expert I/O wait. The Inkling runner does not
-apply RDADVISE, so `--rdadvise` has no effect for Inkling 2 Mini. A Mac that
-cannot cache the model may behave differently. The default stays at 16 slots.
+More slots shortened only the expert I/O wait. The Inkling and Qwen4 runners
+do not apply RDADVISE, so `--rdadvise` has no effect for Inkling 2 Mini or
+Qwen4. A Mac that cannot cache the model may behave differently. The default
+stays at 16 slots.
 
 ## Read the results
 

@@ -313,8 +313,10 @@ final class Qwen4Kernels {
         Self.u32(encoder, topK, 3)
         Self.u32(encoder, ratio, 4)
         Self.u32(encoder, visible, 5)
+        // The kernel splits the blocks over however many threads it gets.
+        let threads = min(Self.selectThreads, indexerSelect.maxTotalThreadsPerThreadgroup)
         encoder.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: Self.selectThreads, height: 1, depth: 1))
+                                     threadsPerThreadgroup: MTLSize(width: threads, height: 1, depth: 1))
     }
 
     /// Compact FP16 K/V rows of `width` values for the `count` tokens in

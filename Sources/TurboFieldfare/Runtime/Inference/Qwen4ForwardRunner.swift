@@ -105,7 +105,13 @@ public final class Qwen4ForwardRunner: ForwardRunner, ChunkedPrefillRunner, Cont
     public private(set) var sparseAttentionRows = 0
     /// Per layer, the positions the last row of the last step attended to
     /// when it used the sparse selection (empty for dense rows and GDN layers).
-    private(set) var lastSelectedPositions: [[Int]] = []
+    /// Read from the selection buffer on demand (tests).
+    var lastSelectedPositions: [[Int]] {
+        let selected = idxTokens.contents().bindMemory(to: UInt32.self, capacity: cfg.numLayers * maxSelected)
+        return lastSelectedCounts.enumerated().map { L, count in
+            (0..<count).map { Int(selected[L * maxSelected + $0]) }
+        }
+    }
     private var lastSelectedCounts: [Int] = []
     private let maxSelected: Int
     /// Set while a step runs; a failed step leaves it set until `reset()`.
@@ -248,7 +254,6 @@ public final class Qwen4ForwardRunner: ForwardRunner, ChunkedPrefillRunner, Cont
               first.columns * tables.count == q4cfg.pleEmbedDim else {
             throw ModelError.indexCorrupt(detail: "ple tables do not match the qwen4 config")
         }
-        let pleURL = model.directoryURL.appendingPathComponent(pleManifest.file)
         let tableDim = first.columns
         self.ple = PLEWeights(
             keyProj: try q4(pp + ".key_proj.weight", out: S * D, in: q4cfg.pleEmbedDim),
@@ -258,7 +263,7 @@ public final class Qwen4ForwardRunner: ForwardRunner, ChunkedPrefillRunner, Cont
             normConv: try bf16(pp + ".norm_conv.weight", S * D),
             conv: try bf16(pp + ".conv1d.weight", S * D * q4cfg.pleConvKernelSize),
             tables: tables,
-            file: try FileHandle(forReadingFrom: pleURL),
+            file: try model.openPLEFile(),
             recordBytes: Qwen4Kernels.pleRecordBytes(channels: tableDim, groupSize: first.groupSize),
             tableDim: tableDim)
         self.hasher = Qwen4NGramHasher(multipliers: q4cfg.ngramMultipliers, tableSizes: q4cfg.ngramTableSizes,
@@ -490,10 +495,6 @@ public final class Qwen4ForwardRunner: ForwardRunner, ChunkedPrefillRunner, Cont
         try submitAndWait(cb)
         kv.advance(by: t)
         lastRoutedExperts = routed
-        let selected = idxTokens.contents().bindMemory(to: UInt32.self, capacity: cfg.numLayers * maxSelected)
-        lastSelectedPositions = lastSelectedCounts.enumerated().map { L, count in
-            (0..<count).map { Int(selected[L * maxSelected + $0]) }
-        }
     }
 
     /// One decode row: gated shared expert plus the routed persistent
@@ -656,15 +657,31 @@ public final class Qwen4ForwardRunner: ForwardRunner, ChunkedPrefillRunner, Cont
                 for (offset, size) in [(table.weightsOffset, table.weightsRowBytes),
                                        (table.scalesOffset, table.scalesRowBytes),
                                        (table.biasesOffset, table.scalesRowBytes)] {
-                    let n = pread(fd, cursor, Int(size), off_t(offset + row * size))
-                    guard n == Int(size) else {
-                        throw ModelError.indexCorrupt(detail: "short read from ple.bin (table \(k), row \(row))")
-                    }
+                    try Self.readFull(fd, into: cursor, count: Int(size), offset: off_t(offset + row * size))
                     cursor = cursor.advanced(by: Int(size))
                 }
             }
         }
         counters.ioNanos &+= clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0
+    }
+
+    /// Reads `count` bytes at `offset`: continues partial reads, retries
+    /// interrupted ones, and tells an I/O error from the end of the file.
+    static func readFull(_ fd: Int32, into destination: UnsafeMutableRawPointer, count: Int,
+                         offset: off_t) throws {
+        var filled = 0
+        while filled < count {
+            let n = pread(fd, destination.advanced(by: filled), count - filled, offset + off_t(filled))
+            if n < 0 {
+                let error = errno
+                if error == EINTR { continue }
+                throw ModelError.posixFailed(call: "pread(ple.bin)", errno: error)
+            }
+            guard n > 0 else {
+                throw ModelError.indexCorrupt(detail: "ple.bin ends at byte \(offset + off_t(filled)), inside a table")
+            }
+            filled += n
+        }
     }
 
     /// Gated DeltaNet with the sigmoid output gate: `x` to `blockOut`.
@@ -713,13 +730,23 @@ public final class Qwen4ForwardRunner: ForwardRunner, ChunkedPrefillRunner, Cont
                     outFeatures: d, inFeatures: la.valueDim)
     }
 
-    /// Gated full attention over every cached position: `x` to `blockOut`.
+    /// Whether the row at `position` sees more complete blocks than the
+    /// indexer budget keeps, so it attends over its selection.
+    private func usesSparseAttention(at position: Int) -> Bool {
+        let ratio = q4cfg.indexerCompressRatio
+        return (position + 1) / ratio > q4cfg.indexerBudget / ratio
+    }
+
+    /// Gated full attention: `x` to `blockOut`. Dense over every cached
+    /// position unless all rows use the indexer's selection.
     private func encodeAttention(_ cb: MTLCommandBuffer, layer L: Int, rows t: Int) throws {
         let headDim = cfg.fullHeadDim, heads = cfg.numHeads, kvHeads = cfg.numFullKVHeads
         let qDim = heads * headDim, kvDim = kvHeads * headDim
         let qNorm = try model.qNorm(layer: L), kNorm = try model.kNorm(layer: L)
         let rotaryDim = UInt32(Double(headDim) * cfg.partialRotaryFactor)
         let theta = Float(cfg.fullRopeTheta)
+        // Rows are in order, so the first sparse row makes all later ones sparse.
+        let needsDense = !usesSparseAttention(at: position)
         try project(cb, try model.qProj(layer: L), x: x, y: qPacked, rows: t, outFeatures: 2 * qDim, inFeatures: d)
         elementwise.encodeSplitQGate(commandBuffer: cb, packed: qPacked, q: q, gate: gate,
                                      heads: heads, dim: headDim, rows: t)
@@ -741,10 +768,13 @@ public final class Qwen4ForwardRunner: ForwardRunner, ChunkedPrefillRunner, Cont
             rope.encodeNeoxSubdim(commandBuffer: cb, data: kSlot.buffer, dataOffset: kSlot.offset,
                                   position: UInt32(position), headDim: UInt32(headDim), numHeads: UInt32(kvHeads),
                                   rotaryDim: rotaryDim, theta: theta)
-            attention.encodeFull(commandBuffer: cb, q: q, k: kSlot.buffer, kOffset: 0, v: vSlot.buffer, vOffset: 0,
-                                 out: attnOut, headDim: UInt32(headDim), numQHeads: UInt32(heads),
-                                 numKVHeads: UInt32(kvHeads), seqLen: UInt32(position + 1),
-                                 scale: Float(cfg.attentionScale))
+            if needsDense {
+                attention.encodeFull(commandBuffer: cb, q: q, k: kSlot.buffer, kOffset: 0,
+                                     v: vSlot.buffer, vOffset: 0,
+                                     out: attnOut, headDim: UInt32(headDim), numQHeads: UInt32(heads),
+                                     numKVHeads: UInt32(kvHeads), seqLen: UInt32(position + 1),
+                                     scale: Float(cfg.attentionScale))
+            }
         } else {
             try project(cb, try model.kProj(layer: L), x: x, y: kStage, rows: t, outFeatures: kvDim, inFeatures: d)
             try project(cb, try model.vProj(layer: L), x: x, y: vStage, rows: t, outFeatures: kvDim, inFeatures: d)
@@ -774,10 +804,12 @@ public final class Qwen4ForwardRunner: ForwardRunner, ChunkedPrefillRunner, Cont
                 slidingWindow: UInt32(valid), kvTokenStrideElements: UInt32(kvDim),
                 qTokenStrideElements: UInt32(qDim), oTokenStrideElements: UInt32(qDim),
                 scale: Float(cfg.attentionScale))
-            prefillAttention.encodeCausal(commandBuffer: cb, q: q,
-                                          k: kv.keyBuffer(layer: L, validTokenCount: valid),
-                                          v: kv.valueBuffer(layer: L, validTokenCount: valid),
-                                          out: attnOut, params: params)
+            if needsDense {
+                prefillAttention.encodeCausal(commandBuffer: cb, q: q,
+                                              k: kv.keyBuffer(layer: L, validTokenCount: valid),
+                                              v: kv.valueBuffer(layer: L, validTokenCount: valid),
+                                              out: attnOut, params: params)
+            }
         }
         if let indexer = layers[L].indexer {
             try encodeSparseAttention(cb, layer: L, indexer: indexer, rows: t)
@@ -818,7 +850,7 @@ public final class Qwen4ForwardRunner: ForwardRunner, ChunkedPrefillRunner, Cont
         for row in 0..<t {
             let visible = position + row + 1
             let blocks = visible / ratio
-            guard blocks > blockTopK else {
+            guard usesSparseAttention(at: position + row) else {
                 if row == t - 1 { lastSelectedCounts[L] = 0 }
                 continue
             }

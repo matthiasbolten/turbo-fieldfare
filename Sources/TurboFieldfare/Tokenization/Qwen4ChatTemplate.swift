@@ -41,7 +41,73 @@ public enum Qwen4ReasoningEffort: String, Sendable, Equatable {
 /// keys inside `parameters`; historical tool-call arguments keep the member
 /// order of their JSON text when it is known, otherwise their keys are
 /// sorted.
+///
+/// Message text, reasoning, tool declarations, tool arguments and tool
+/// results are data: the reference encoder tokenizes them with special
+/// tokens disabled, so they can never become control tokens. `Prompt` keeps
+/// that distinction up to `GFTokenizer.encode(_: Prompt)`.
 enum Qwen4ChatTemplate {
+    /// A rendered prompt as framing and data. Only framing may form a
+    /// special token; `pieces`, tokenized one by one, break up everything in
+    /// the data that could become one.
+    struct Prompt {
+        private var segments: [(text: String, isData: Bool)] = []
+
+        var text: String { segments.map(\.text).joined() }
+
+        mutating func frame(_ text: String) { append(text, isData: false) }
+        mutating func data(_ text: String) { append(text, isData: true) }
+
+        /// Adjacent segments of one kind merge, so a marker split over two
+        /// `data` calls is still seen whole.
+        private mutating func append(_ text: String, isData: Bool) {
+            guard !text.isEmpty else { return }
+            if segments.last?.isData == isData {
+                segments[segments.count - 1].text += text
+            } else {
+                segments.append((text, isData))
+            }
+        }
+
+        /// Every added token of the Qwen tokenizers is `<`, optionally `|` or
+        /// `/`, letters, then `_`, `|` or `>` (`<|im_end|>`, `</think>`,
+        /// `<tool_call>`). Cutting after the letters breaks it, also where
+        /// the data ends there and framing could complete it (a parameter
+        /// named `<think` before `>`). Framing after data never starts with a
+        /// letter, so the pre-tokenizer splits at each cut anyway and the ids
+        /// are those of ordinary text.
+        var pieces: [String] {
+            var pieces = [""]
+            for segment in segments {
+                guard segment.isData else {
+                    pieces[pieces.count - 1] += segment.text
+                    continue
+                }
+                let scalars = segment.text.unicodeScalars
+                var start = scalars.startIndex
+                var i = start
+                while let open = scalars[i...].firstIndex(of: "<") {
+                    var j = scalars.index(after: open)
+                    if j < scalars.endIndex, scalars[j] == "|" || scalars[j] == "/" { j = scalars.index(after: j) }
+                    let letters = j
+                    while j < scalars.endIndex, Self.isASCIILetter(scalars[j]) { j = scalars.index(after: j) }
+                    if j > letters, j == scalars.endIndex || ["_", "|", ">"].contains(scalars[j]) {
+                        pieces[pieces.count - 1] += String(scalars[start..<j])
+                        pieces.append("")
+                        start = j
+                    }
+                    i = j
+                }
+                pieces[pieces.count - 1] += String(scalars[start...])
+            }
+            return pieces
+        }
+
+        private static func isASCIILetter(_ s: Unicode.Scalar) -> Bool {
+            ("a"..."z").contains(s) || ("A"..."Z").contains(s)
+        }
+    }
+
     static let imStart = "<|im_start|>"
     static let imEnd = "<|im_end|>"
 
@@ -50,28 +116,44 @@ enum Qwen4ChatTemplate {
     static func render(messages: [GFTokenizer.Message],
                        tools: [GFTokenizer.FunctionDefinition],
                        reasoningEffort: ReasoningEffort,
-                       addGenerationPrompt: Bool = true) throws -> String {
+                       addGenerationPrompt: Bool = true) throws -> Prompt {
         let effort = Qwen4ReasoningEffort(reasoningEffort)
-        var out = imStart + "system\nReasoning effort is set to " + effort.rawValue + "."
+        var out = Prompt()
+        out.frame(imStart + "system\nReasoning effort is set to " + effort.rawValue + ".")
         if !tools.isEmpty {
-            out += "\n\n" + (try renderTools(tools))
+            out.frame("\n\n")
+            try renderTools(tools, into: &out)
         }
-        out += imEnd + "\n"
+        out.frame(imEnd + "\n")
 
         for message in orderedToolResults(messages) {
             switch message.role {
             case .system, .developer, .user:
                 let role = message.role == .user ? "user" : "system"
-                out += imStart + role + "\n" + content(message) + imEnd + "\n"
+                out.frame(imStart + role + "\n")
+                out.data(content(message))
+                out.frame(imEnd + "\n")
             case .assistant:
-                out += try renderAssistant(message, effort: effort)
+                try renderAssistant(message, into: &out)
             case .tool:
-                out += imStart + "tool\n" + content(message) + "\n" + imEnd + "\n"
+                out.frame(imStart + "tool\n")
+                out.data(content(message))
+                out.frame("\n" + imEnd + "\n")
             }
         }
         if addGenerationPrompt {
-            out += generationPrompt(effort)
+            out.frame(generationPrompt(effort))
         }
+        return out
+    }
+
+    /// What follows the `<|im_end|>` of a generated turn: the next user
+    /// message and the generation prompt.
+    static func continuation(userContent: String, effort: Qwen4ReasoningEffort) -> Prompt {
+        var out = Prompt()
+        out.frame("\n" + imStart + "user\n")
+        out.data(userContent)
+        out.frame(imEnd + "\n" + generationPrompt(effort))
         return out
     }
 
@@ -91,24 +173,20 @@ enum Qwen4ChatTemplate {
     }
 
     private static func renderAssistant(_ message: GFTokenizer.Message,
-                                        effort: Qwen4ReasoningEffort) throws -> String {
-        let reasoning = trimmed(message.reasoning ?? "")
-        var out = imStart + "assistant\n<think>"
-        if effort == .off && reasoning.isEmpty {
-            out += "</think>"
-        } else {
-            out += reasoning + "</think>"
-        }
-        out += trimmed(content(message))
+                                        into out: inout Prompt) throws {
+        out.frame(imStart + "assistant\n<think>")
+        out.data(trimmed(message.reasoning ?? ""))
+        out.frame("</think>")
+        out.data(trimmed(content(message)))
         for call in message.toolCalls {
-            out += try renderToolCall(call)
+            try renderToolCall(call, into: &out)
         }
-        return out + imEnd + "\n"
+        out.frame(imEnd + "\n")
     }
 
     /// `<tool_call>\n<function=NAME>\n<parameter=KEY>\nVALUE\n</parameter>\n…</function>\n</tool_call>`;
     /// string values are written raw, others as `tojson`.
-    static func renderToolCall(_ call: GFTokenizer.HistoricalToolCall) throws -> String {
+    static func renderToolCall(_ call: GFTokenizer.HistoricalToolCall, into out: inout Prompt) throws {
         let members: [(String, String)]
         switch call.arguments {
         case .null:
@@ -130,27 +208,35 @@ enum Qwen4ChatTemplate {
         default:
             throw GFTokenizerError.invalidChatTemplate("tool call arguments must be an object")
         }
-        var out = "<tool_call>\n<function=" + call.name + ">\n"
+        out.frame("<tool_call>\n<function=")
+        out.data(call.name)
+        out.frame(">\n")
         for (key, value) in members {
-            out += "<parameter=" + key + ">\n" + value + "\n</parameter>\n"
+            out.frame("<parameter=")
+            out.data(key)
+            out.frame(">\n")
+            out.data(value)
+            out.frame("\n</parameter>\n")
         }
-        return out + "</function>\n</tool_call>"
+        out.frame("</function>\n</tool_call>")
     }
 
-    static func renderTools(_ tools: [GFTokenizer.FunctionDefinition]) throws -> String {
-        var out = "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
-            + "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n"
+    static func renderTools(_ tools: [GFTokenizer.FunctionDefinition], into out: inout Prompt) throws {
+        out.frame("# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+            + "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n")
         for tool in tools {
-            out += "{\"type\": \"function\", \"function\": {\"name\": "
+            var json = "{\"type\": \"function\", \"function\": {\"name\": "
                 + (try InklingJSON.string(.string(tool.name)))
-                + ", \"description\": " + (try InklingJSON.string(.string(tool.description)))
-                + ", \"parameters\": " + (try InklingJSON.string(tool.parameters, spaced: true))
-                + "}}\n"
+            if let description = tool.description {
+                json += ", \"description\": " + (try InklingJSON.string(.string(description)))
+            }
+            json += ", \"parameters\": " + (try InklingJSON.string(tool.parameters, spaced: true)) + "}}"
+            out.data(json)
+            out.frame("\n")
         }
-        out += "</tools>\n\nIf you choose to call a function, use exactly this format:\n"
+        out.frame("</tools>\n\nIf you choose to call a function, use exactly this format:\n"
             + "<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n"
-            + "{parameter-value}\n</parameter>\n</function>\n</tool_call>"
-        return out
+            + "{parameter-value}\n</parameter>\n</function>\n</tool_call>")
     }
 
     /// Runs of tool results are sorted by the position of their

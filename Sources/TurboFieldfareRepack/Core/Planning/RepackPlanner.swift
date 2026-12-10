@@ -759,6 +759,11 @@ enum RepackPlanner {
             guard let s = registry[base + ".scales"] else { throw RepackError.missingScalesCompanion(name: name) }
             guard let b = registry[base + ".biases"] else { throw RepackError.missingBiasesCompanion(name: name) }
             let spec = IndexLoader.quantSpec(forTensor: w.name, meta: meta)
+            guard spec.bits == 4, meta.baseGroupSize == 64 else {
+                throw RepackError.configurationInvalid(detail:
+                    "PLE table \(k) is \(spec.bits)-bit with group size \(meta.baseGroupSize); "
+                        + "the runtime reads 4-bit tables with group size 64")
+            }
             let rows = q.ngramTableSizes[k]
             let words = q.ngramTableDim * spec.bits / 32
             let groups = q.ngramTableDim / meta.baseGroupSize

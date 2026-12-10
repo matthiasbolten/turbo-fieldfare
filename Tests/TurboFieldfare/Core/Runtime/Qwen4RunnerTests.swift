@@ -134,6 +134,67 @@ import Testing
               + "indexer margin \(trace.indexerMargin), router margin \(trace.routerMargin)")
     }
 
+    /// `ple.bin` is verified like the expert files: by hash under the default
+    /// policy, by size under the trusted receipt.
+    @Test func damagedPLEFileIsRejected() throws {
+        let toy = try Qwen4Toy.build(seed: 0x0A4E_0001)
+        defer { try? FileManager.default.removeItem(at: toy.root) }
+        let ctx = try MetalContext()
+        let url = toy.model.appendingPathComponent("ple.bin")
+        let manifestData = try Data(contentsOf: toy.model.appendingPathComponent("manifest.json"))
+        let manifest = try JSONDecoder().decode(Manifest.self, from: manifestData)
+        let manifestSha = try Sha256Verifier.hashFile(at: toy.model.appendingPathComponent("manifest.json"))
+        var files = manifest.files.mapValues {
+            VerifiedInstallReceipt.FileEntry(size: $0.size, sha256: $0.sha256)
+        }
+        files["manifest.json"] = .init(size: UInt64(manifestData.count), sha256: manifestSha)
+        let receipt = VerifiedInstallReceipt(
+            manifestSha256: manifestSha, modelDirectoryPath: toy.model.standardizedFileURL.path,
+            verificationTimestamp: "2026-01-01T00:00:00Z", toolVersion: "test", files: files)
+        try JSONEncoder().encode(receipt)
+            .write(to: toy.model.appendingPathComponent(VerifiedInstallReceiptReader.fileName))
+        func start(_ policy: ModelIntegrityPolicy) throws {
+            let model = try Model.load(directoryURL: toy.model, device: ctx.device, expecting: toy.arch,
+                                       integrityPolicy: policy)
+            _ = try Qwen4ForwardRunner(model: model, context: ctx, maxContext: 16, chunkTokens: 1)
+        }
+        try start(.fullSha256)
+        try start(.sizeCheckTrustedReceipt)
+
+        let intact = try Data(contentsOf: url)
+        var flipped = intact
+        flipped[0] ^= 1
+        try flipped.write(to: url)
+        #expect { try start(.fullSha256) } throws: {
+            if case ModelError.checksumMismatch(file: "ple.bin") = $0 { true } else { false }
+        }
+        try intact.dropLast(16_384).write(to: url)
+        #expect { try start(.sizeCheckTrustedReceipt) } throws: {
+            if case ModelError.trustedReceiptInvalid = $0 { true } else { false }
+        }
+    }
+
+    /// A failed read keeps its errno; only the end of the file is corruption.
+    @Test func pleReadErrorsAreToldApart() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("ple-read-\(UUID().uuidString)")
+        try Data([1, 2, 3, 4]).write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let file = try FileHandle(forReadingFrom: url)
+        defer { try? file.close() }
+        var bytes = [UInt8](repeating: 0, count: 4)
+        try bytes.withUnsafeMutableBytes { buffer in
+            let out = buffer.baseAddress!
+            try Qwen4ForwardRunner.readFull(file.fileDescriptor, into: out, count: 2, offset: 1)
+            #expect(buffer[0] == 2 && buffer[1] == 3)
+            #expect { try Qwen4ForwardRunner.readFull(file.fileDescriptor, into: out, count: 4, offset: 2) } throws: {
+                if case ModelError.indexCorrupt = $0 { true } else { false }
+            }
+            #expect { try Qwen4ForwardRunner.readFull(-1, into: out, count: 4, offset: 0) } throws: {
+                if case ModelError.posixFailed(_, EBADF) = $0 { true } else { false }
+            }
+        }
+    }
+
     /// `scoreChunked` gives the logits of every prefill row, dense and sparse.
     @Test(arguments: [16, 128])
     func everyPrefillRowMatchesCPUReference(chunk: Int) async throws {

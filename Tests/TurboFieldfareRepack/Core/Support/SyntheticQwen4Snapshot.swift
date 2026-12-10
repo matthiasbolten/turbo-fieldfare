@@ -96,11 +96,13 @@ extension SyntheticSnapshot {
     }
 
     /// `omitPLETable` drops one n-gram table; `pleTableRows` overrides the
-    /// row count of table 0 (to test the prime check).
+    /// row count of table 0 (to test the prime check); `pleTableBits` sets
+    /// the width of every table, with the matching config overrides.
     static func buildQwen4(at dir: String,
                            seed: UInt64 = 0x0A4E_4000_5EED_0001,
                            omitPLETable: Int? = nil,
-                           pleTableRows: Int? = nil) throws -> Snapshot {
+                           pleTableRows: Int? = nil,
+                           pleTableBits: Int = 4) throws -> Snapshot {
         try? FileManager.default.removeItem(atPath: dir)
         try FileManager.default.createDirectory(atPath: dir,
                                                 withIntermediateDirectories: true)
@@ -108,9 +110,9 @@ extension SyntheticSnapshot {
         var rng = SplitMix64(seed: seed)
         var tensors: [(String, String, [Int], [UInt8])] = []
 
-        func quantized(_ name: String, _ outer: [Int], _ columns: Int) {
+        func quantized(_ name: String, _ outer: [Int], _ columns: Int, bits: Int = 4) {
             appendQuantizedWeight(name: name, outerShape: outer, innerLogical: columns,
-                                  bits: 4, groupSize: arch.groupSize,
+                                  bits: bits, groupSize: arch.groupSize,
                                   into: &tensors, rng: &rng)
         }
         func bf16(_ name: String, _ shape: [Int]) {
@@ -130,7 +132,8 @@ extension SyntheticSnapshot {
             if layer == arch.pleLayer {
                 for k in 0..<arch.tableCount where k != omitPLETable {
                     let rows = k == 0 ? (pleTableRows ?? arch.tableSizes[k]) : arch.tableSizes[k]
-                    quantized("\(p).ple.ple_embedding.ngram_embedding.\(k)", [rows], arch.tableDim)
+                    quantized("\(p).ple.ple_embedding.ngram_embedding.\(k)", [rows], arch.tableDim,
+                              bits: pleTableBits)
                 }
                 bf16("\(p).ple.conv1d.weight", [arch.streams, 4, 1])
                 quantized("\(p).ple.key_proj", [arch.streams], arch.pleEmbedDim)
@@ -187,7 +190,13 @@ extension SyntheticSnapshot {
         let shardPath = (dir as NSString).appendingPathComponent(shardName)
         try writeShard(path: shardPath, tensors: tensors)
 
-        let quant: [String: Any] = ["bits": 4, "group_size": arch.groupSize, "mode": "affine"]
+        var quant: [String: Any] = ["bits": 4, "group_size": arch.groupSize, "mode": "affine"]
+        if pleTableBits != 4 {
+            for k in 0..<arch.tableCount {
+                quant["model.layers.\(arch.pleLayer).ple.ple_embedding.ngram_embedding.\(k)"] =
+                    ["bits": pleTableBits, "group_size": arch.groupSize]
+            }
+        }
         let config: [String: Any] = [
             "architectures": ["Qwen4MoeForConditionalGeneration"],
             "model_type": "qwen4_moe",

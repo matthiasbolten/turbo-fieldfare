@@ -56,6 +56,7 @@ public struct Model {
     final class StreamersBox: @unchecked Sendable {
         var streamers: [PreadExpertStreamer?]
         var layerVerified: [Bool]
+        var pleVerified = false
         init(numLayers: Int) {
             self.streamers = Array(repeating: nil, count: numLayers)
             self.layerVerified = Array(repeating: false, count: numLayers)
@@ -311,6 +312,30 @@ public struct Model {
         streamersQueue.async {
             try? model.openLayerLocked(L)
         }
+    }
+
+    /// Opens Qwen4's `ple.bin` for reading, verified once per model under its
+    /// integrity policy, as the routed-expert files are.
+    func openPLEFile() throws -> FileHandle {
+        guard let ple = manifest.ple, let entry = manifest.files[ple.file] else {
+            throw ModelError.missingFile(name: "ple.bin")
+        }
+        let url = directoryURL.appendingPathComponent(ple.file)
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            throw ModelError.missingFile(name: ple.file)
+        }
+        try streamersQueue.sync {
+            guard !streamersBox.pleVerified else { return }
+            switch integrityPolicy {
+            case .fullSha256:
+                try Sha256Verifier.verifyFile(at: url, named: ple.file, expectedHex: entry.sha256)
+            case .sizeCheckTrustedReceipt:
+                try Self.verifyTrustedReceiptFileSize(url: url, relativePath: ple.file,
+                                                      expectedSize: entry.size)
+            }
+            streamersBox.pleVerified = true
+        }
+        return try FileHandle(forReadingFrom: url)
     }
 
     private func openLayerLocked(_ L: Int) throws {

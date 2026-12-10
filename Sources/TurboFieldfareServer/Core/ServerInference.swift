@@ -237,9 +237,8 @@ public actor ServerModelSession: ServerInferenceBackend {
             promptIDs = try tokenizer.encodeToolChat(messages: request.messages, tools: request.tools,
                                                      reasoningEffort: request.reasoningEffort)
         } else {
-            let rendered = try tokenizer.applyChatTemplate(request.messages,
-                                                           reasoningEffort: request.reasoningEffort)
-            promptIDs = tokenizer.encode(rendered, addBOS: false)
+            promptIDs = try tokenizer.encodeChat(request.messages,
+                                                 reasoningEffort: request.reasoningEffort)
         }
         guard promptIDs.count < maxContext else {
             throw ServerRequestError.invalid(

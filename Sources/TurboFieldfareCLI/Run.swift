@@ -45,8 +45,7 @@ public func run(args: Args,
                 }
                 effort = parsed
             }
-            let rendered = try tokenizer.applyChatTemplate(messages, reasoningEffort: effort)
-            promptIds = tokenizer.encode(rendered, addBOS: false)
+            promptIds = try tokenizer.encodeChat(messages, reasoningEffort: effort)
         } else {
             return errored(stderr, "one of --prompt or --messages-file is required", 2)
         }

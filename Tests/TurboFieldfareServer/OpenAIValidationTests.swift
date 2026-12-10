@@ -29,6 +29,42 @@ struct OpenAIValidationTests {
         #expect(throws: (any Error).self) { try effort("huge", .qwen4) }
     }
 
+    /// `reasoning_content` of earlier turns: Qwen4 takes a string or text
+    /// parts; the other models ignore the field whatever it holds.
+    @Test func reasoningContentMayBeTextParts() throws {
+        func reasoning(_ value: String, _ dialect: ChatDialect) throws -> String? {
+            let json = #"{"model":"m","messages":[{"role":"user","content":"hi"},"#
+                + #"{"role":"assistant","content":"a","reasoning_content":\#(value)},{"role":"user","content":"b"}]}"#
+            let request = try JSONDecoder().decode(OpenAIChatRequest.self, from: Data(json.utf8))
+            return try OpenAIRequestValidator.validate(request, modelID: "m", dialect: dialect).messages[1].reasoning
+        }
+        #expect(try reasoning(#""plan""#, .qwen4) == "plan")
+        #expect(try reasoning(#"[{"type":"text","text":"pl"},"an",{"text":"!"}]"#, .qwen4) == "plan!")
+        #expect(try reasoning("null", .qwen4) == nil)
+        #expect(throws: ServerRequestError.self) { try reasoning(#"[{"type":"image"}]"#, .qwen4) }
+        #expect(throws: ServerRequestError.self) { try reasoning(#"{"a":1}"#, .qwen4) }
+        for value in [#"[{"type":"image"}]"#, #"{"a":1}"#, "3", #""plan""#] {
+            #expect(try reasoning(value, .gemma) == nil)
+        }
+    }
+
+    /// A missing description stays missing for Qwen4 only; elsewhere it
+    /// equals an empty one, so prompt reuse does not depend on it.
+    @Test func missingToolDescription() throws {
+        func tools(_ description: String, _ dialect: ChatDialect) throws -> [GFTokenizer.FunctionDefinition] {
+            let json = #"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","#
+                + #""function":{"name":"f",\#(description)"parameters":{"type":"object"}}}]}"#
+            let request = try JSONDecoder().decode(OpenAIChatRequest.self, from: Data(json.utf8))
+            return try OpenAIRequestValidator.validate(request, modelID: "m", dialect: dialect).tools
+        }
+        let empty = #""description":"","#
+        #expect(try tools("", .qwen4).first?.description == nil)
+        #expect(try tools(empty, .qwen4).first?.description == "")
+        for dialect in [ChatDialect.gemma, .chatml, .inkling] {
+            #expect(try tools("", dialect) == tools(empty, dialect))
+        }
+    }
+
     @Test func capturedOpenCodeInitialRequestValidates() throws {
         let request = try fixture("opencode-1.15.11-initial.json")
         let validated = try OpenAIRequestValidator.validate(

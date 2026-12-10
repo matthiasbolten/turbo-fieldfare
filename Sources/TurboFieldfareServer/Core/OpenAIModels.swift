@@ -87,8 +87,8 @@ public struct OpenAIChatMessage: Codable, Equatable, Sendable {
     public let name: String?
     /// Thinking text of an earlier assistant turn, as this server returns
     /// it. Rendered by Qwen4 (which keeps earlier reasoning in the prompt),
-    /// ignored by the other dialects.
-    public var reasoningContent: String? = nil
+    /// ignored by the other dialects, whatever its JSON type.
+    public var reasoningContent: JSONValue? = nil
 
     enum CodingKeys: String, CodingKey {
         case role, content, name
@@ -96,6 +96,34 @@ public struct OpenAIChatMessage: Codable, Equatable, Sendable {
         case toolCallID = "tool_call_id"
         case reasoningContent = "reasoning_content"
     }
+
+    /// The thinking text: a string, or text parts joined as in the Qwen4
+    /// template (plain strings or `{"type": "text", "text": ...}`).
+    func reasoningText() throws -> String? {
+        switch reasoningContent {
+        case nil, .some(.null): return nil
+        case .some(.string(let text)): return text
+        case .some(.array(let parts)):
+            return try parts.map { part in
+                if case .string(let text) = part { return text }
+                guard case .object(let object) = part,
+                      [nil, .null, .string("text")].contains(object["type"]) else {
+                    throw Self.unsupportedReasoning
+                }
+                switch object["text"] {
+                case nil, .some(.null): return ""
+                case .some(.string(let text)): return text
+                default: throw Self.unsupportedReasoning
+                }
+            }.joined()
+        default: throw Self.unsupportedReasoning
+        }
+    }
+
+    private static let unsupportedReasoning = ServerRequestError.invalid(
+        message: "reasoning_content must be a string or text parts",
+        param: "messages",
+        code: "unsupported_content")
 }
 
 public struct OpenAIFunctionDefinition: Codable, Equatable, Sendable {
@@ -397,8 +425,11 @@ public enum OpenAIRequestValidator {
             throw invalid("tool schema contains a number that cannot be represented exactly",
                           "tools", "invalid_tool_schema")
         }
+        // Only Qwen4 renders a missing description differently from an empty
+        // one; for the others they are the same tool to the prompt cache.
+        let description = tool.function.description ?? (dialect == .qwen4 ? nil : "")
         return GFTokenizer.FunctionDefinition(name: name,
-                                              description: tool.function.description ?? "",
+                                              description: description,
                                               parameters: tool.function.parameters)
     }
 
@@ -510,7 +541,7 @@ public enum OpenAIRequestValidator {
                                               name: message.name,
                                               textParts: try message.content?.textParts(),
                                               reasoning: role == .assistant && dialect == .qwen4
-                                                ? message.reasoningContent : nil))
+                                                ? try message.reasoningText() : nil))
         }
         return result
     }
