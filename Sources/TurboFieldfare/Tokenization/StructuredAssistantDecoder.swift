@@ -54,14 +54,32 @@ public final class StructuredAssistantDecoder: @unchecked Sendable {
         if tokenizer.dialect == .inkling {
             return try consumeInkling(tokenID: tokenID, delta: delta)
         }
+
+        // A non-empty delta on a control token is text the detokenizer held
+        // back from BEFORE the token (a skipped special contributes nothing of
+        // its own), so it belongs to the channel state in effect now — route
+        // it before the token changes that state. Inside a tool call the held
+        // bytes are part of the payload, which is re-decoded from its IDs at
+        // toolCallEnd, so nothing is lost by not routing there.
+        let isControl = tokenID == tokenizer.channelStartID
+            || tokenID == tokenizer.channelEndID
+            || tokenID == tokenizer.toolCallStartID
+            || tokenID == tokenizer.toolCallEndID
+            || tokenID == tokenizer.toolResponseID
+            || tokenID == tokenizer.toolResponseEndID
+        var events: [StructuredAssistantEvent] = []
+        if isControl, !delta.isEmpty, toolTokens == nil {
+            events = routeText(delta)
+        }
+
         if tokenID == tokenizer.channelStartID {
             label = ""
             channel = .label
-            return []
+            return events
         }
         if tokenID == tokenizer.channelEndID {
             channel = .visible
-            return []
+            return events
         }
         if tokenID == tokenizer.toolCallStartID {
             guard toolTokens == nil else {
@@ -69,7 +87,7 @@ public final class StructuredAssistantDecoder: @unchecked Sendable {
                 throw ToolCallParserError.malformed
             }
             toolTokens = []
-            return []
+            return events
         }
         if tokenID == tokenizer.toolCallEndID {
             guard let tokens = toolTokens else {
@@ -82,7 +100,7 @@ public final class StructuredAssistantDecoder: @unchecked Sendable {
                 let call = try GemmaToolCallParser().parse(
                     text, allowedTools: allowedTools, id: idGenerator())
                 emittedCalls += 1
-                return [.toolCall(call)]
+                return events + [.toolCall(call)]
             } catch {
                 failed = true
                 throw error
@@ -93,7 +111,7 @@ public final class StructuredAssistantDecoder: @unchecked Sendable {
                 failed = true
                 throw ToolCallParserError.malformed
             }
-            return []
+            return events
         }
         if var tokens = toolTokens {
             tokens.append(tokenID)
@@ -104,6 +122,23 @@ public final class StructuredAssistantDecoder: @unchecked Sendable {
             toolTokens = tokens
             return []
         }
+        return routeText(delta)
+    }
+
+    /// Route text flushed at a stop boundary through the current channel
+    /// state. The flush tail is not tied to a token ID, so it cannot go
+    /// through `consume`; without this a generation cut off inside the
+    /// thought channel would leak its held-back bytes into visible content.
+    public func consumeTail(_ text: String) throws -> [StructuredAssistantEvent] {
+        guard !failed else { throw ToolCallParserError.malformed }
+        guard !text.isEmpty else { return [] }
+        // Inkling's text stream already holds only answer text.
+        if tokenizer.dialect == .inkling { return [.content(text)] }
+        guard toolTokens == nil else { return [] }
+        return routeText(text)
+    }
+
+    private func routeText(_ delta: String) -> [StructuredAssistantEvent] {
         switch channel {
         case .thought:
             return []
@@ -241,17 +276,6 @@ public final class StructuredAssistantDecoder: @unchecked Sendable {
         case .reasoning, .control:
             return []
         }
-    }
-
-    /// Routes the detokenizer's final flush. Gemma and ChatML deltas carry
-    /// every token's text, so a tail held back inside a thought section or a
-    /// tool call stays hidden; Inkling's text stream already holds only
-    /// answer text.
-    public func tail(_ text: String) -> [StructuredAssistantEvent] {
-        guard !text.isEmpty, !failed else { return [] }
-        if tokenizer.dialect == .inkling { return [.content(text)] }
-        guard toolTokens == nil, channel == .visible else { return [] }
-        return [.content(text)]
     }
 
     public func finish() throws {

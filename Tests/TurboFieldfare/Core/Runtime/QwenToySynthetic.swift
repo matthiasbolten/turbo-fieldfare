@@ -1,5 +1,6 @@
 import Foundation
 @testable import TurboFieldfare
+import TurboFieldfareFormat
 @testable import TurboFieldfareRepackCore
 
 /// Synthetic Qwen 3.6 toy fixture: a tiny runnable `.gturbo/` directory with
@@ -142,7 +143,9 @@ enum QwenToySynthetic {
             nameAbsOffsets.append(UInt32(stringTableBase + cursor))
             cursor += n.utf8.count
         }
-        let indexBytes = UInt64(stringTableBase + stringTable.count)
+        // The index region is padded to the format's alignment, as the installer writes it.
+        let alignment = GTurboFormatV1.alignmentBytes
+        let indexBytes = (UInt64(stringTableBase + stringTable.count) + alignment - 1) / alignment * alignment
 
         var entries: [ResidentEntry] = []
         entries.reserveCapacity(specs.count)
@@ -356,7 +359,12 @@ enum QwenToySynthetic {
             "linearValueHeadDim": la.valueHeadDim,
             "linearConvKernelSize": la.convKernelSize,
         ]
+        func quantSlot(_ bits: Int) -> [String: Any] {
+            ["weightBits": bits, "scheme": "affine", "scaleType": "BF16", "biasType": "BF16", "groupSize": 64]
+        }
         let manifestRoot: [String: Any] = [
+            "quant": ["embedding": quantSlot(4), "attention": quantSlot(4), "router": quantSlot(8),
+                      "sharedExpert": quantSlot(4), "routedExpert": quantSlot(4)],
             "magic": "GTURBO",
             "versionMajor": 1,
             "versionMinor": 0,

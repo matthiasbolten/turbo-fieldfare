@@ -20,7 +20,8 @@ struct AssistantTextStream {
     /// `promptIDs` tells whether the turn starts inside `<think>`: the
     /// Qwen4 generation prompt ends with it unless thinking is off.
     init(tokenizer: GFTokenizer, promptIDs: [Int32] = []) {
-        self.detok = GFDetokenizer(tokenizer: tokenizer)
+        self.detok = GFDetokenizer(tokenizer: tokenizer,
+                                   barrierTokenIDs: tokenizer.structuralMarkerIDs)
         self.reasoningDetok = GFDetokenizer(tokenizer: tokenizer)
         self.channels = tokenizer.makeChannelTracker()
         if tokenizer.dialect == .qwen4, let start = tokenizer.thinkStartID,

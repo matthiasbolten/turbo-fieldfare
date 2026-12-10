@@ -48,6 +48,21 @@ public struct ExpertCachePlan: Sendable, Equatable {
     }
 }
 
+/// A slot-sized buffer outside every slot pool, which a routed expert is read
+/// into before its layer is planned. Adopting it into a plan swaps it with the
+/// slot the plan assigned to that expert, so afterwards this object holds the
+/// buffer that left the slot. Every slot buffer frees its own memory, so a
+/// buffer may move between layers' streamers.
+public final class ExpertStagingBuffer: @unchecked Sendable {
+    public fileprivate(set) var pointer: UnsafeMutableRawPointer
+    public fileprivate(set) var buffer: MTLBuffer
+
+    fileprivate init(pointer: UnsafeMutableRawPointer, buffer: MTLBuffer) {
+        self.pointer = pointer
+        self.buffer = buffer
+    }
+}
+
 public enum ExpertCachePolicy: String, Sendable {
     case lru
     case lfu
@@ -60,6 +75,7 @@ public final class PreadExpertStreamer: @unchecked Sendable {
 
     public let layout: StreamLayout
     public let slotCount: Int
+    private let slotAllocationSize: Int
     public let cachePolicy: ExpertCachePolicy
     /// Bytes per `pread` when a cache plan reads its misses: each miss is
     /// split into page-aligned pieces of this size so the pieces of a few
@@ -68,8 +84,9 @@ public final class PreadExpertStreamer: @unchecked Sendable {
     public let missReadChunkBytes: Int
 
     private let fd: Int32
-    private let slotPointers: [UnsafeMutableRawPointer]
-    private let slotBuffers: [MTLBuffer]
+    // Mutated only by `adoptStagedExpert`, under `cacheLock`.
+    private var slotPointers: [UnsafeMutableRawPointer]
+    private var slotBuffers: [MTLBuffer]
 
     private var nextSlot = 0
     private let cursorLock = NSLock()
@@ -88,11 +105,36 @@ public final class PreadExpertStreamer: @unchecked Sendable {
     }
     private let cacheLock = NSLock()
 
-    public init(layout: StreamLayout,
-                device: MTLDevice,
-                slotCount: Int,
-                cachePolicy: ExpertCachePolicy = .lfu,
-                missReadChunkBytes: Int? = nil) throws {
+    public convenience init(layout: StreamLayout,
+                            device: MTLDevice,
+                            slotCount: Int,
+                            cachePolicy: ExpertCachePolicy = .lfu) throws {
+        try self.init(layout: layout,
+                      device: device,
+                      slotCount: slotCount,
+                      cachePolicy: cachePolicy,
+                      missReadChunkBytes: nil)
+    }
+
+    public convenience init(layout: StreamLayout,
+                            device: MTLDevice,
+                            slotCount: Int,
+                            cachePolicy: ExpertCachePolicy = .lfu,
+                            missReadChunkBytes: Int?) throws {
+        try self.init(layout: layout,
+                      device: device,
+                      slotCount: slotCount,
+                      cachePolicy: cachePolicy,
+                      missReadChunkBytes: missReadChunkBytes,
+                      fileDescriptor: nil)
+    }
+
+    package init(layout: StreamLayout,
+                 device: MTLDevice,
+                 slotCount: Int,
+                 cachePolicy: ExpertCachePolicy = .lfu,
+                 missReadChunkBytes: Int? = nil,
+                 fileDescriptor: Int32?) throws {
         precondition(slotCount > 0, "slotCount must be positive")
         precondition((missReadChunkBytes ?? 1) > 0, "missReadChunkBytes must be positive")
         self.layout = layout
@@ -107,24 +149,37 @@ public final class PreadExpertStreamer: @unchecked Sendable {
             self.missReadChunkBytes = stride
         }
 
-        let openedFD = open(layout.path, O_RDONLY)
+        let openedFD = fileDescriptor.map { fcntl($0, F_DUPFD_CLOEXEC, 0) }
+            ?? open(layout.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
         guard openedFD >= 0 else {
             throw StreamerError.openFailed(path: layout.path, errno: errno)
         }
         self.fd = openedFD
+        var closeFDOnFailure = true
+        defer { if closeFDOnFailure { close(openedFD) } }
 
         var fileStats = stat()
-        if fstat(openedFD, &fileStats) == 0 {
-            let required = layout.streamOffset + layout.streamSize
-            if UInt64(fileStats.st_size) < required {
-                close(openedFD)
-                throw StreamerError.sizeMismatch(
-                    expected: required,
-                    actual: UInt64(fileStats.st_size))
-            }
+        guard fstat(openedFD, &fileStats) == 0,
+              (fileStats.st_mode & S_IFMT) == S_IFREG,
+              fileStats.st_size >= 0 else {
+            throw StreamerError.openFailed(
+                path: layout.path, errno: errno == 0 ? EINVAL : errno)
+        }
+        let (required, requiredOverflow) = layout.streamOffset
+            .addingReportingOverflow(layout.streamSize)
+        guard !requiredOverflow, UInt64(fileStats.st_size) >= required else {
+            throw StreamerError.sizeMismatch(
+                expected: requiredOverflow ? UInt64.max : required,
+                actual: UInt64(fileStats.st_size))
+        }
+        guard layout.expertStride > 0,
+              layout.expertStride <= UInt64(Int.max - (pageSize - 1)) else {
+            throw StreamerError.invalidIOSplitConfiguration(
+                "expertStride \(layout.expertStride) is not addressable")
         }
 
         let allocationSize = ((Int(layout.expertStride) + pageSize - 1) / pageSize) * pageSize
+        self.slotAllocationSize = allocationSize
         var pointers: [UnsafeMutableRawPointer] = []
         var buffers: [MTLBuffer] = []
         pointers.reserveCapacity(slotCount)
@@ -134,7 +189,6 @@ public final class PreadExpertStreamer: @unchecked Sendable {
             for index in buffers.count..<pointers.count {
                 free(pointers[index])
             }
-            close(openedFD)
         }
 
         for _ in 0..<slotCount {
@@ -145,13 +199,7 @@ public final class PreadExpertStreamer: @unchecked Sendable {
                 throw StreamerError.allocFailed(errno: result)
             }
             pointers.append(pointer)
-            nonisolated(unsafe) let capturedPointer = pointer
-            guard let buffer = device.makeBuffer(
-                bytesNoCopy: pointer,
-                length: allocationSize,
-                options: .storageModeShared,
-                deallocator: { _, _ in free(capturedPointer) })
-            else {
+            guard let buffer = Self.wrapSlot(pointer, length: allocationSize, device: device) else {
                 unwind()
                 throw StreamerError.bufferWrapFailed
             }
@@ -163,10 +211,76 @@ public final class PreadExpertStreamer: @unchecked Sendable {
         self.slotExpert = [Int](repeating: -1, count: slotCount)
         self.slotLastUse = [Int](repeating: 0, count: slotCount)
         self.expertUseCount = [Int](repeating: 0, count: max(1, layout.expertsPerLayer))
+        closeFDOnFailure = false
     }
 
     deinit {
         close(fd)
+    }
+
+    /// The buffer owns `pointer` from here on and frees it when released.
+    private static func wrapSlot(_ pointer: UnsafeMutableRawPointer,
+                                 length: Int,
+                                 device: MTLDevice) -> MTLBuffer? {
+        nonisolated(unsafe) let capturedPointer = pointer
+        return device.makeBuffer(
+            bytesNoCopy: pointer,
+            length: length,
+            options: .storageModeShared,
+            deallocator: { _, _ in free(capturedPointer) })
+    }
+
+    /// A buffer allocated exactly like one of this streamer's slots.
+    public func makeStagingBuffer() throws -> ExpertStagingBuffer {
+        var raw: UnsafeMutableRawPointer?
+        let result = posix_memalign(&raw, Self.scratchAlignment, slotAllocationSize)
+        guard result == 0, let pointer = raw else {
+            throw StreamerError.allocFailed(errno: result)
+        }
+        guard let buffer = Self.wrapSlot(pointer, length: slotAllocationSize,
+                                         device: slotBuffers[0].device) else {
+            free(pointer)
+            throw StreamerError.bufferWrapFailed
+        }
+        return ExpertStagingBuffer(pointer: pointer, buffer: buffer)
+    }
+
+    /// Experts currently held in a slot.
+    public func residentExperts() -> Set<Int> {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        return Set(slotExpert.filter { $0 >= 0 })
+    }
+
+    /// Reads one expert into memory outside the slot pool, normally a staging
+    /// buffer's `pointer` captured before any adoption could swap it.
+    public func readEarly(expert: Int, into destination: UnsafeMutableRawPointer) throws {
+        let regionOffset = layout.expertOffset(layer: 0, expert: expert)
+        guard regionOffset + layout.expertStride <= layout.streamSize else {
+            throw StreamerError.offsetOutOfRange(regionOffset)
+        }
+        try readFull(
+            into: destination,
+            fileOffset: layout.streamOffset + regionOffset,
+            count: Int(layout.expertStride))
+    }
+
+    /// Puts `staging`'s buffer in the slot `plan` assigned to its miss at
+    /// `index`, and leaves the slot's previous buffer in `staging`. Call it
+    /// before the plan's buffers are bound, and execute the plan skipping
+    /// `index`. The previous buffer was last used for an expert the plan
+    /// evicted, the same condition under which a miss is read into it.
+    public func adoptStagedExpert(_ staging: ExpertStagingBuffer,
+                                  plan: ExpertCachePlan,
+                                  index: Int) {
+        precondition(plan.misses.contains(index), "only a planned miss can adopt a staged read")
+        precondition(staging.buffer.length == slotAllocationSize,
+                     "staging buffer size differs from this streamer's slots")
+        let slot = plan.assignedSlots[index]
+        cacheLock.lock()
+        swap(&slotPointers[slot], &staging.pointer)
+        swap(&slotBuffers[slot], &staging.buffer)
+        cacheLock.unlock()
     }
 
     public func loadExpert(layer: Int, expert: Int) throws
@@ -276,18 +390,31 @@ public final class PreadExpertStreamer: @unchecked Sendable {
 
     public func executeExpertCachePlan(_ plan: ExpertCachePlan) throws
         -> [(buffer: MTLBuffer, offset: UInt64, size: UInt64)] {
+        try executeExpertCachePlan(plan, skippingMisses: [], beforeAdmitting: {})
+    }
+
+    /// Reads the plan's misses except `skippingMisses`, whose bytes arrive by
+    /// another route (an adopted staged read). `beforeAdmitting` runs after
+    /// this plan's reads and before any miss is marked resident; it must not
+    /// return until the skipped misses' bytes are in place. It also runs when
+    /// a foreground read fails, so no adopted writer can outlive recovery.
+    public func executeExpertCachePlan(_ plan: ExpertCachePlan,
+                                       skippingMisses: Set<Int>,
+                                       beforeAdmitting: () throws -> Void) throws
+        -> [(buffer: MTLBuffer, offset: UInt64, size: UInt64)] {
         precondition(plan.experts.count <= slotCount,
                      "expert cache plan exceeds slot count")
         precondition(plan.assignedSlots.count == plan.experts.count,
                      "expert cache plan slot count mismatch")
 
+        let toRead = plan.misses.filter { !skippingMisses.contains($0) }
         let errorLock = NSLock()
         nonisolated(unsafe) var firstError: Error?
         let stride = Int(layout.expertStride)
         let chunkBytes = missReadChunkBytes
         let chunksPerMiss = (stride + chunkBytes - 1) / chunkBytes
-        DispatchQueue.concurrentPerform(iterations: plan.misses.count * chunksPerMiss) { item in
-            let index = plan.misses[item / chunksPerMiss]
+        DispatchQueue.concurrentPerform(iterations: toRead.count * chunksPerMiss) { item in
+            let index = toRead[item / chunksPerMiss]
             let start = (item % chunksPerMiss) * chunkBytes
             do {
                 try self.readExpertRange(
@@ -301,7 +428,16 @@ public final class PreadExpertStreamer: @unchecked Sendable {
                 errorLock.unlock()
             }
         }
-        if let firstError { throw firstError }
+        let admission: Result<Void, any Error>
+        do { try beforeAdmitting(); admission = .success(()) }
+        catch { admission = .failure(error) }
+        if let firstError {
+            if case .failure(let drain) = admission {
+                throw RequestCompletionFailure(primary: firstError, drain: drain)
+            }
+            throw firstError
+        }
+        try admission.get()
 
         cacheLock.lock()
         for index in plan.misses {
@@ -316,8 +452,11 @@ public final class PreadExpertStreamer: @unchecked Sendable {
         -> [(buffer: MTLBuffer, offset: UInt64, size: UInt64)] {
         precondition(plan.assignedSlots.count == plan.experts.count,
                      "expert cache plan slot count mismatch")
+        cacheLock.lock()
+        let buffers = slotBuffers
+        cacheLock.unlock()
         return plan.assignedSlots.map { slot in
-            (slotBuffers[slot], UInt64(0), layout.expertStride)
+            (buffers[slot], UInt64(0), layout.expertStride)
         }
     }
 
@@ -422,5 +561,12 @@ public final class PreadExpertStreamer: @unchecked Sendable {
             }
             filled += readCount
         }
+    }
+
+    /// Model-derived CPU-side scratch owned by this streamer: its aligned
+    /// slot allocation. Diagnostic metadata for residency reporting, not an
+    /// ownership or lifetime API.
+    public var diagnosticSlotScratchBytes: UInt64 {
+        UInt64(slotCount) * UInt64(slotAllocationSize)
     }
 }

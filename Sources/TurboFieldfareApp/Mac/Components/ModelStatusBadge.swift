@@ -1,5 +1,6 @@
 import TurboFieldfareAppCore
 import SwiftUI
+import TurboFieldfareMacPresentation
 
 struct ModelStatusBadge: View {
     let model: AppModel
@@ -8,6 +9,7 @@ struct ModelStatusBadge: View {
         HStack(spacing: 6) {
             statusDot
             ModelPickerMenu(model: model)
+                .accessibilityIdentifier(.hudStatus)
         }
     }
 
@@ -36,7 +38,7 @@ struct ModelPickerMenu: View {
         Menu {
             ForEach(model.availableModels) { descriptor in
                 Button {
-                    model.selectModel(descriptor)
+                    Task { await model.selectModel(descriptor) }
                 } label: {
                     if descriptor.id == model.installDescriptor.id {
                         Label(itemTitle(descriptor), systemImage: "checkmark")
@@ -95,7 +97,7 @@ struct ModelSelectionCommands: View {
             set: { id in
                 guard let descriptor = model.availableModels.first(where: { $0.id == id })
                 else { return }
-                model.selectModel(descriptor)
+                Task { await model.selectModel(descriptor) }
             })
     }
 }

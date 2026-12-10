@@ -1,18 +1,20 @@
 import Foundation
+import TurboFieldfareFormat
 
 struct SubTensorEntry: Sendable, Equatable {
     let offset: UInt64    // relative to the expert blob's start
     let size: UInt64
-
-    init(offset: UInt64, size: UInt64 = 0) {
-        self.offset = offset
-        self.size = size
-    }
+    let dtype: String     // "U32" | "BF16"
+    let shape: [UInt32]
+    let bits: Int?        // weight bit width override (4 or 8), if applicable
 }
 
 struct ExpertEntry: Sendable {
     /// Logical routed-expert id used by the model/router.
     let expert: Int
+    /// Physical rank inside the layer file. Old identity layouts use
+    /// `physicalRank == expert`.
+    let physicalRank: Int
     /// Absolute byte offset of this expert blob's start inside its layer file.
     let offset: UInt64
     /// Total bytes consumed by this expert blob (== `expertStride`).
@@ -22,10 +24,12 @@ struct ExpertEntry: Sendable {
     let subTensors: [String: SubTensorEntry]
 
     init(expert: Int,
+                physicalRank: Int? = nil,
                 offset: UInt64,
                 size: UInt64,
                 subTensors: [String: SubTensorEntry]) {
         self.expert = expert
+        self.physicalRank = physicalRank ?? expert
         self.offset = offset
         self.size = size
         self.subTensors = subTensors
@@ -77,12 +81,13 @@ struct LayerLayout: Sendable {
     let expertStride: UInt64
     let quant: ExpertQuantFormat
 
+    /// `expertStride` defaults to the blob size the experts declare.
     init(layer: Int, file: String, experts: [ExpertEntry],
-         expertStride: UInt64, quant: ExpertQuantFormat = .legacyAffine4) {
+         expertStride: UInt64? = nil, quant: ExpertQuantFormat = .legacyAffine4) {
         self.layer = layer
         self.file = file
         self.experts = experts
-        self.expertStride = expertStride
+        self.expertStride = expertStride ?? experts.first?.size ?? 0
         self.quant = quant
     }
 }
@@ -111,158 +116,75 @@ enum PackedExpertsLayoutReader {
 
     static func load(directoryURL: URL,
                             maxBytes: UInt64 = defaultMaxBytes) throws -> PackedExpertsLayout {
-        let url = directoryURL
-            .appendingPathComponent("packed_experts")
-            .appendingPathComponent("layout.json")
-        guard FileManager.default.fileExists(atPath: url.path) else {
-            throw ModelError.missingFile(name: "packed_experts/layout.json")
-        }
-        let size = try metadataFileSize(url)
-        guard size <= maxBytes else {
-            throw ModelError.indexCorrupt(
-                detail: "layout.json size \(size) exceeds metadata cap \(maxBytes)")
-        }
-        let data = try Data(contentsOf: url)
-        let root: [String: Any]
+        try load(directoryURL: directoryURL, manifest: nil, maxBytes: maxBytes)
+    }
+
+    package static func load(directoryURL: URL,
+                             manifest: Manifest,
+                             maxBytes: UInt64 = defaultMaxBytes) throws -> PackedExpertsLayout {
+        try load(directoryURL: directoryURL, manifest: Optional(manifest), maxBytes: maxBytes)
+    }
+
+    private static func load(directoryURL: URL,
+                             manifest: Manifest?,
+                             maxBytes: UInt64) throws -> PackedExpertsLayout {
+        let directory = try GTurboModelDirectory(rootURL: directoryURL)
+        let data = try directory.readMetadata(
+            "packed_experts/layout.json", maxBytes: maxBytes)
+        return try decode(data: data, manifest: manifest)
+    }
+
+    package static func decode(data: Data,
+                               manifest: Manifest?) throws -> PackedExpertsLayout {
+        let wire: GTurboPackedExpertsLayoutV1
         do {
-            root = try (JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+            wire = try GTurboPackedExpertsLayoutCodec.decode(data)
+            if let manifest {
+                try GTurboV1StructuralValidator.crossValidate(
+                    manifestNumLayers: manifest.numLayers,
+                    manifestExpertsPerLayer: manifest.expertsPerLayer,
+                    manifestExpertStride: manifest.expertStride,
+                    manifestFileSizes: manifest.files.mapValues(\.size),
+                    layout: wire)
+            }
         } catch {
             throw ModelError.indexCorrupt(detail: "layout.json: \(error)")
         }
-        guard
-            let expertStride = (root["expertStride"] as? NSNumber)?.uint64Value,
-            let numLayers = root["numLayers"] as? Int,
-            let expertsPerLayer = root["expertsPerLayer"] as? Int,
-            let layersArr = root["layers"] as? [[String: Any]]
-        else {
-            throw ModelError.indexCorrupt(detail: "layout.json: missing top-level keys")
-        }
-        // Bounded before anything is allocated from them.
-        guard (0...Self.maximumCount).contains(numLayers),
-              (0...Self.maximumCount).contains(expertsPerLayer),
-              layersArr.count <= numLayers,
-              expertsPerLayer == 0 || expertStride > 0 else {
-            throw ModelError.indexCorrupt(detail:
-                "layout.json: \(numLayers) layers x \(expertsPerLayer) experts is out of range")
-        }
-
-        var layers: [LayerLayout] = []
-        layers.reserveCapacity(layersArr.count)
-        for layerObj in layersArr {
-            guard
-                let layerIdx = layerObj["layer"] as? Int,
-                let file = layerObj["file"] as? String,
-                let expertsArr = layerObj["experts"] as? [[String: Any]]
-            else {
-                throw ModelError.indexCorrupt(detail: "layout.json: malformed layer entry")
-            }
-            var experts = [ExpertEntry?](repeating: nil, count: expertsPerLayer)
-            for expertObj in expertsArr {
-                guard
-                    let offset = (expertObj["offset"] as? NSNumber)?.uint64Value,
-                    let size = (expertObj["size"] as? NSNumber)?.uint64Value,
-                    let tensorsObj = expertObj["tensors"] as? [String: [String: Any]]
-                else {
-                    throw ModelError.indexCorrupt(detail: "layout.json: malformed expert entry")
-                }
-                var subTensors: [String: SubTensorEntry] = [:]
-                for (role, t) in tensorsObj {
-                    guard
-                        let toff = (t["offset"] as? NSNumber)?.uint64Value,
-                        let tsize = (t["size"] as? NSNumber)?.uint64Value,
-                        t["dtype"] is String,
-                        t["shape"] is [Int]
-                    else {
-                        throw ModelError.indexCorrupt(detail: "layout.json: malformed tensor \(role)")
-                    }
-                    if let bits = t["bits"], !(bits is Int) {
-                        throw ModelError.indexCorrupt(detail: "layout.json: malformed tensor bits \(role)")
-                    }
-                    subTensors[role] = SubTensorEntry(offset: toff, size: tsize)
-                }
-                let expertID = expertObj["expert"] as? Int ?? experts.compactMap { $0 }.count
-                guard expertID >= 0 && expertID < expertsPerLayer else {
-                    throw ModelError.indexCorrupt(detail: "layout.json: expert id out of range")
-                }
-                guard experts[expertID] == nil else {
-                    throw ModelError.indexCorrupt(detail: "layout.json: duplicate expert \(expertID)")
-                }
-                let physicalRank = expertObj["physicalRank"] as? Int
-                if let physicalRank,
-                   (physicalRank < 0 || physicalRank >= expertsPerLayer) {
-                    throw ModelError.indexCorrupt(detail: "layout.json: physicalRank out of range")
-                }
-                experts[expertID] = ExpertEntry(expert: expertID,
-                                                offset: offset,
-                                                size: size,
-                                                subTensors: subTensors)
-            }
-            guard experts.allSatisfy({ $0 != nil }) else {
-                throw ModelError.indexCorrupt(detail: "layout.json: missing expert entries")
-            }
-            let layerStride: UInt64
-            if let value = layerObj["expertStride"] {
-                guard let stride = (value as? NSNumber)?.uint64Value,
-                      stride > 0, stride <= expertStride else {
-                    throw ModelError.indexCorrupt(
-                        detail: "layout.json: layer \(layerIdx) expertStride is invalid")
-                }
-                layerStride = stride
-            } else {
-                layerStride = expertStride
-            }
+        let layers = try wire.layers.sorted { $0.layer < $1.layer }.map { layer -> LayerLayout in
+            let experts = layer.experts.enumerated().map { position, expert -> ExpertEntry in
+                let logical = expert.expert ?? position
+                return ExpertEntry(
+                    expert: logical,
+                    physicalRank: expert.physicalRank,
+                    offset: expert.offset,
+                    size: expert.size,
+                    subTensors: expert.tensors.mapValues {
+                        SubTensorEntry(offset: $0.offset, size: $0.size,
+                                       dtype: $0.dtype, shape: $0.shape,
+                                       bits: $0.bits)
+                    })
+            }.sorted { $0.expert < $1.expert }
             let quant: ExpertQuantFormat
-            if let value = layerObj["quant"] {
-                guard let q = value as? [String: Any],
-                      let rawMode = q["mode"] as? String,
-                      let mode = ExpertQuantFormat.Mode(rawValue: rawMode),
-                      let bits = q["bits"] as? Int,
-                      let groupSize = q["groupSize"] as? Int else {
+            if let entry = layer.quant {
+                guard let mode = ExpertQuantFormat.Mode(rawValue: entry.mode) else {
                     throw ModelError.indexCorrupt(
-                        detail: "layout.json: layer \(layerIdx) quant is invalid")
+                        detail: "layout.json: layer \(layer.layer) quant is invalid")
                 }
-                quant = ExpertQuantFormat(mode: mode, bits: bits, groupSize: groupSize)
+                quant = ExpertQuantFormat(mode: mode, bits: entry.bits, groupSize: entry.groupSize)
             } else {
                 quant = .legacyAffine4
             }
-            let layerExperts = experts.map { $0! }
-            // Every logical expert owns its own stride-sized blob: the
-            // offsets are a permutation of the layer file's slots, so no two
-            // experts can read the same weights.
-            let slots = Set(layerExperts.map(\.offset))
-            guard slots.count == layerExperts.count,
-                  layerExperts.allSatisfy({ $0.size == layerStride && $0.offset % layerStride == 0
-                                            && $0.offset / layerStride < UInt64(layerExperts.count) }) else {
-                throw ModelError.indexCorrupt(
-                    detail: "layout.json: layer \(layerIdx) expert blobs are not one stride-sized slot each")
-            }
-            try validateMicroscaled(layer: layerIdx, experts: layerExperts,
-                                    quant: quant, stride: layerStride)
-            layers.append(LayerLayout(layer: layerIdx,
-                                      file: file,
-                                      experts: layerExperts,
-                                      expertStride: layerStride,
-                                      quant: quant))
+            let stride = wire.stride(of: layer)
+            try validateMicroscaled(layer: layer.layer, experts: experts,
+                                    quant: quant, stride: stride)
+            return LayerLayout(layer: layer.layer, file: layer.file, experts: experts,
+                               expertStride: stride, quant: quant)
         }
-
-        // Consumers index `layers` by layer number.
-        layers.sort { $0.layer < $1.layer }
-        for (position, layer) in layers.enumerated() where layer.layer != position {
-            throw ModelError.indexCorrupt(
-                detail: "layout.json: layer ids must be unique and start at 0 (found \(layer.layer) at \(position))")
-        }
-        guard layers.count <= numLayers else {
-            throw ModelError.indexCorrupt(detail: "layout.json: more layers than numLayers")
-        }
-
-        return PackedExpertsLayout(expertStride: expertStride,
-                                   numLayers: numLayers,
-                                   expertsPerLayer: expertsPerLayer,
+        return PackedExpertsLayout(expertStride: wire.expertStride,
+                                   numLayers: wire.numLayers,
+                                   expertsPerLayer: wire.expertsPerLayer,
                                    layers: layers)
     }
-
-    /// Upper bound for layer and expert counts read from disk.
-    static let maximumCount = 1 << 16
 
     /// Microscaled (NVFP4 / MXFP8) layers: supported bit width and group,
     /// every required sub-tensor present inside the stride, and the same
@@ -290,13 +212,5 @@ enum PackedExpertsLayoutReader {
             throw ModelError.indexCorrupt(
                 detail: "layout.json: layer \(layer) expert \(expert.expert) sub-tensor offsets differ")
         }
-    }
-
-    private static func metadataFileSize(_ url: URL) throws -> UInt64 {
-        let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
-        guard let number = attrs[.size] as? NSNumber else {
-            throw ModelError.indexCorrupt(detail: "layout.json: file size unavailable")
-        }
-        return number.uint64Value
     }
 }

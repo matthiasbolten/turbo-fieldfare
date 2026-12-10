@@ -222,6 +222,10 @@ public struct ArchConfig: Sendable, Equatable {
     public let attentionKEqV: Bool
     public let fullAttentionLayerMask: [UInt8]
     public let hiddenActivation: String
+    /// The checkpoint's `max_position_embeddings`. The one ceiling every
+    /// surface refuses above; not a manifest-compared field, so
+    /// `ManifestReader.validateArch` does not read it.
+    public let maxPositionEmbeddings: Int
 
     // Family-dependent extensions. Defaults describe Gemma 4 so that legacy
     // manifests (which omit them) validate unchanged.
@@ -277,6 +281,7 @@ public struct ArchConfig: Sendable, Equatable {
         attentionKEqV: Bool,
         fullAttentionLayerMask: [UInt8],
         hiddenActivation: String,
+        maxPositionEmbeddings: Int = 262_144,
         family: ModelFamily = .gemma4,
         attnOutputGate: Bool = false,
         attentionScale: Double = 1.0,
@@ -310,6 +315,7 @@ public struct ArchConfig: Sendable, Equatable {
         self.attentionKEqV = attentionKEqV
         self.fullAttentionLayerMask = fullAttentionLayerMask
         self.hiddenActivation = hiddenActivation
+        self.maxPositionEmbeddings = maxPositionEmbeddings
         self.family = family
         self.attnOutputGate = attnOutputGate
         self.attentionScale = attentionScale
@@ -347,7 +353,8 @@ public struct ArchConfig: Sendable, Equatable {
         tieWordEmbeddings: true,
         attentionKEqV: true,
         fullAttentionLayerMask: Self.gemma4LayerMask(),
-        hiddenActivation: "gelu_pytorch_tanh"
+        hiddenActivation: "gelu_pytorch_tanh",
+        maxPositionEmbeddings: 262_144
     )
 
     private static func gemma4LayerMask() -> [UInt8] {
@@ -435,6 +442,7 @@ public struct ArchConfig: Sendable, Equatable {
         attentionKEqV: false,
         fullAttentionLayerMask: (0..<24).map { [5, 11, 17, 23].contains($0) ? 1 : 0 },
         hiddenActivation: "silu_softcapped",
+        maxPositionEmbeddings: 1_048_576,
         family: .inkling2,
         attnOutputGate: true,
         attentionScale: 1.0 / Double(128).squareRoot(),
@@ -494,6 +502,7 @@ public struct ArchConfig: Sendable, Equatable {
         attentionKEqV: false,
         fullAttentionLayerMask: Self.qwen36LayerMask(),
         hiddenActivation: "silu",
+        maxPositionEmbeddings: 1_048_576,
         family: .qwen4,
         attnOutputGate: true,
         attentionScale: 0.0625,
@@ -542,6 +551,19 @@ public struct ArchConfig: Sendable, Equatable {
         .qwen4: .qwen4_35B_A3B,
     ]
 
+    public static let largestMaxPositionEmbeddings =
+        knownArchitectures.values.map(\.maxPositionEmbeddings).max() ?? 0
+
+    /// The baseline of the model installed at `directoryURL`, from its
+    /// manifest's family (absent means Gemma 4).
+    public static func forModelDirectory(_ directoryURL: URL) throws -> ArchConfig {
+        let family = try ManifestReader.peekFamily(directoryURL: directoryURL)
+        guard let config = knownArchitectures[family] else {
+            throw ModelError.indexCorrupt(detail: "no baseline for family \(family.rawValue)")
+        }
+        return config
+    }
+
     /// Resident INT4 GEMV shapes this architecture issues during decode, for
     /// pipeline specialization. Constant-folding the loop bounds measurably
     /// raises achieved bandwidth on the narrower projections.
@@ -584,7 +606,7 @@ public struct ArchConfig: Sendable, Equatable {
 }
 
 /// Failure modes for the validation gates in `Model.load`.
-enum ModelError: Error, CustomStringConvertible, Equatable {
+public enum ModelError: Error, CustomStringConvertible, Equatable {
     case partialInstall(path: String)
     case notAGTurboDirectory
     case unsupportedVersion(major: Int, minor: Int)
@@ -601,6 +623,8 @@ enum ModelError: Error, CustomStringConvertible, Equatable {
     case trustedReceiptInvalid(detail: String)
     /// The installed model's family has no forward runner yet.
     case unsupportedFamily(family: String, detail: String)
+    case contextExceedsModel(requested: Int, maximum: Int)
+    case kvAllocationFailed(layer: Int, bytes: Int)
 
     public var description: String {
         switch self {
@@ -634,6 +658,10 @@ enum ModelError: Error, CustomStringConvertible, Equatable {
             return "trusted install receipt invalid: \(detail)"
         case .unsupportedFamily(let family, let detail):
             return "model family \(family) cannot run yet: \(detail)"
+        case .contextExceedsModel(let requested, let maximum):
+            return "maxContext \(requested) exceeds the model's maximum position \(maximum)"
+        case .kvAllocationFailed(let layer, let bytes):
+            return "KV cache allocation of \(bytes) bytes for layer \(layer) failed"
         }
     }
 }

@@ -23,6 +23,31 @@ public struct ForwardRunnerCounters: Sendable, Equatable {
 public protocol ForwardRunner: ContinuableLogitProducer {
     var maxContext: Int { get }
     var counters: ForwardRunnerCounters { get }
+    /// Nil unless the runner was built with early expert reads.
+    var earlyExpertReadStats: EarlyExpertReadStats? { get }
+    /// Waits for the request's outstanding early reads.
+    func finishRequest() throws
+}
+
+extension ForwardRunner {
+    public var earlyExpertReadStats: EarlyExpertReadStats? { nil }
+    public func finishRequest() throws {}
+}
+
+public enum ForwardRunnerError: Error, Equatable, CustomStringConvertible {
+    case earlyExpertReadUnsupported(ModelFamily)
+
+    public var description: String {
+        switch self {
+        case .earlyExpertReadUnsupported(let family):
+            "early expert reads (router) are not available for \(family.rawValue)"
+        }
+    }
+}
+
+extension ModelFamily {
+    /// Whether `RuntimeEarlyExpertRead.router` works for this family.
+    public var supportsEarlyExpertRead: Bool { self == .gemma4 || self == .qwen36 }
 }
 
 /// The runner for `model`'s family: `InklingForwardRunner` for Inkling 2,
@@ -33,6 +58,9 @@ public func makeForwardRunner(model: Model,
                               maxContext: Int,
                               runtimeConfiguration: RuntimeConfiguration = .production) throws
     -> any ForwardRunner {
+    guard runtimeConfiguration.earlyExpertRead == .off || model.config.family.supportsEarlyExpertRead else {
+        throw ForwardRunnerError.earlyExpertReadUnsupported(model.config.family)
+    }
     switch model.config.family {
     case .inkling2:
         return try InklingForwardRunner(model: model, context: context, maxContext: maxContext,

@@ -43,7 +43,7 @@ struct StreamingDetokenizerTests {
         }
 
         // Direct: the decoder output grows by scalars that merge graphemes.
-        var detok = GFDetokenizer(tokenizer: tok)
+        var detok = ByteLevelDetokenizer(tokenizer: tok.tokenizer)
         var out = ""
         for step in ["e", "e\u{0301}", "e\u{0301}\r", "e\u{0301}\r\n", "e\u{0301}\r\n\u{1F1E9}",
                      "e\u{0301}\r\n\u{1F1E9}\u{1F1EA}"] {
@@ -52,6 +52,6 @@ struct StreamingDetokenizerTests {
         #expect(Array(out.utf8) == Array("e\u{0301}\r\n\u{1F1E9}\u{1F1EA}".utf8))
 
         // A held replacement that forms one Character with the scalar before it.
-        #expect(GFDetokenizer.withoutTrailingReplacement("a\u{0600}\u{FFFD}") == "a\u{0600}")
+        #expect(ByteLevelDetokenizer.withoutTrailingReplacement("a\u{0600}\u{FFFD}") == "a\u{0600}")
     }
 }

@@ -1,7 +1,7 @@
 # System design
 
 TurboFieldfare is a Swift and Metal runtime for Gemma 4 26B-A4B on Apple
-Silicon. The text-only installation is about 14.3 GB, but the target machine
+Silicon. The text installation is about 14.3 GB, but the target machine
 has 8 GB of memory. The runtime keeps the common weights and working state
 available to Metal. It stores routed experts in per-layer files and reads only
 the experts chosen for the current token or prefill chunk.
@@ -133,6 +133,14 @@ may load. It records the architecture, file sizes, and SHA-256 hashes. Without
 it, the runtime treats the installation as partial. `verified-install.json`
 records which manifest, directory, and files were verified.
 
+[`TurboFieldfareFormat`](../Sources/TurboFieldfareFormat) defines the v1 JSON
+files and resident index used by the installer, verifier, and runtime. This
+keeps parsing and validation consistent across all three.
+
+The model path itself may be a symlink. TurboFieldfare resolves it once when
+the model opens, then rejects any symlinks inside the model directory. Changing
+the original symlink later cannot switch files under a running model.
+
 By default, TurboFieldfare hashes `manifest.json`, `model_weights.bin`, and
 `packed_experts/layout.json` at load, then hashes each routed-expert layer file
 on first use. For Qwen4 it also hashes the 11.5 GB `ple.bin` before the first
@@ -165,6 +173,7 @@ Streamed expert resources:
 | Resource | Current size or capacity | Ownership and behavior |
 | --- | ---: | --- |
 | Routed-expert slots | 16 per opened layer; one page-rounded 3,358,720-byte blob per slot | App-owned buffers allocated with 2 MiB alignment and wrapped by Metal without another copy. Opening all 30 layer streamers reserves about 1.50 GiB of slot capacity; pages become resident as reads fill them. |
+| Next-layer expert stage | One page-rounded 3,358,720-byte buffer (about 3.20 MiB) by default in router mode | Runner-owned and reused across layers; separate from all 16 cache slots. The off mode allocates no early-read stage. Pages become resident when the speculative read fills them. |
 | Routed-expert files | 12,897,484,800 bytes (12.01 GiB) on disk | Thirty per-layer files. Only selected blobs enter explicit slots; the files are not mapped as one resident pool. |
 | macOS unified file cache | Dynamic | OS-owned second-chance cache. It may make a `pread` cheap, but it is not a guaranteed part of the app budget. |
 
@@ -188,6 +197,13 @@ least-frequently used (LFU) eviction with recency as the tie-breaker. A hit
 reuses the existing buffer. A miss assigns an evictable slot and starts a
 bounded read. Distinct misses can run in parallel, but no two reads may write
 the same slot concurrently.
+
+Router prefetch is optional. Its reader captures a separate stage's address
+before dispatch. An exact native-route miss may swap that stage into its
+assigned slot before Metal binding; the stage takes the slot's old buffer.
+Adoption does not change the writer's destination. Adopted writers join before
+cache admission, even if foreground I/O fails. All speculative writers join
+before request completion, recovery or storage reuse.
 
 ```mermaid
 flowchart LR
@@ -242,7 +258,7 @@ flowchart LR
 
 ## Instruction framing
 
-The Mac app and CLI `--messages-file` mode use the pinned text-only Gemma 4 chat
+The Mac app and CLI `--messages-file` mode use the pinned Gemma 4 chat
 format. The app wraps one user prompt. `--messages-file` accepts user and
 assistant messages plus optional leading system guidance. Assistant messages
 render with Gemma's `model` role. The separate loopback server uses the pinned
@@ -294,9 +310,12 @@ final prompt row needed to start generation.
 ## Decode
 
 Decode generates one token at a time. In each layer, the first Metal
-command-buffer phase, `cb1`, produces the router's top-8 result. The CPU must
-read those expert IDs before it knows which files to access, creating a CPU and
-I/O handoff before `cb2`.
+command-buffer phase, `cb1`, produces the native router's top-8 result. The
+CPU must read those expert IDs before it knows which files to access, creating
+a CPU and I/O handoff before `cb2`. In router mode, the same `cb1` also scores
+layer L+1's router using layer L's router input. That score is a prediction;
+layer L+1 later computes its own authoritative top-8 IDs and FP16 weights
+from its actual hidden state. Prefetch never changes routing or reduction.
 
 The resident router normalizes and scales the layer's post-attention hidden
 state, then projects it to 128 expert scores:
@@ -316,8 +335,8 @@ The implementation labels this handoff as three phases:
 
 | Phase | Work |
 | --- | --- |
-| `cb1` | Metal runs input norm, Q/K/V projections, RoPE and KV writes, attention, output projection, post-attention setup, and the router. It completes when the top-8 IDs are ready for CPU readback. |
-| `io` | The CPU looks up the top-8 experts in the layer cache and fills only missing slots with `pread`. Metal starts the resident shared-expert branch after `cb1` so it overlaps these reads. Cached routed-expert work can also begin early. |
+| `cb1` | Metal runs input norm, Q/K/V projections, RoPE and KV writes, attention, output projection, post-attention setup, and the native router. In router mode it also scores L+1's router for early-read candidates. It completes when the native top-8 IDs are ready for CPU readback. |
+| `io` | The CPU plans native top-8 cache hits and misses. An exact matching staged miss can supply its assigned slot; other misses use foreground `pread`. After this layer's reads, the speculative reader can start its separate stage for L+1. Metal runs the resident shared-expert branch and cached routed work while reads proceed. |
 | `cb2` | Metal finishes the routed top-8 branch, reduces it with the router weights, combines it with the shared branch, and applies the post-FFN norms, residual, and layer scalar. |
 
 Work overlaps across these phases. The command-buffer pipeline can delay
@@ -410,6 +429,8 @@ references lead to the supporting code and tests.
   [`ModelExpertIO`](../Sources/TurboFieldfare/Runtime/Inference/ModelExpertIO.swift),
   and [`PreadExpertStreamer`](../Sources/TurboFieldfare/Infrastructure/Streaming/PreadExpertStreamer.swift)
   own common weights, expert-cache planning, slots, and parallel bounded reads.
+  [`NextLayerExpertPrefetcher`](../Sources/TurboFieldfare/Runtime/Inference/NextLayerExpertPrefetcher.swift)
+  owns the separate stage, early reader, exact-match adoption, and join points.
 - **KV cache and attention.** [`KVCacheManager`](../Sources/TurboFieldfare/Runtime/KVCache/KVCacheManager.swift)
   owns bounded circular SWA storage and linear full-attention storage.
   [`Attention`](../Sources/TurboFieldfare/Kernels/Attention/Attention.swift) and
@@ -449,9 +470,14 @@ references lead to the supporting code and tests.
 
 ## Scope and limitations
 
-The runtime supports text-only generation from three pinned instruction
-checkpoints, Gemma 4 26B-A4B, Qwen 3.6 35B-A3B and Inkling 2 Mini. All three
-source models support image input; TurboFieldfare omits their vision towers.
+The runtime supports four pinned instruction checkpoints: Gemma 4 26B-A4B,
+Qwen 3.6 35B-A3B, Inkling 2 Mini and Qwen4 35B-A3B. Image input works with
+Gemma 4 only and is optional: its vision tower and projector live in a separate
+companion pack, so an installation without that pack has the footprint it had
+before. The image tower requires M2 or newer; text-only inference remains
+available on M1. See [Images](#images). The other three run text only, and a
+request with an image is refused. Speculative expert prefetch is available for
+Gemma 4 and Qwen 3.6.
 
 Inkling 2 Mini is a looped transformer (layers 6-17 run three times, 48 layer
 applications per token) with attention-residual blocks, a message bank
@@ -471,13 +497,14 @@ needs about 19.6 GB of disk against Gemma's 14.3 GB. Acceptance evidence covers
 4K context. See [Qwen 3.6 performance notes](QWEN36_PERFORMANCE.md) and
 [Benchmarks](BENCHMARKS.md#qwen-36-35b-a3b-measured-decode).
 
-The Mac app offers 4K, 8K, 16K, 32K, and 64K context lengths. Published app
-and CLI acceptance evidence covers up to 4K. Vision input, training,
-fine-tuning, server batching, remote serving, and general model support are
-outside the current scope. The runtime supports the three architectures above by
-explicit enumeration — each with its own pinned checkpoint, compile-time
-baseline, and manifest contract — rather than by discovering arbitrary
-checkpoints. The optional HTTP server is loopback-only, owns one
+The Mac app offers context lengths from 4K to 256K, as far as the Mac's memory
+allows for Gemma 4. Manual acceptance covers the Mac app at 8K and CLI stress at
+64K, both with Gemma 4. Audio input, video input, training, fine-tuning, server
+batching, remote serving, and general model support are outside the current
+scope. The runtime supports the four architectures above by explicit
+enumeration — each with its own pinned checkpoint, compile-time baseline, and
+manifest contract — rather than by discovering arbitrary checkpoints. The
+optional HTTP server is loopback-only, owns one
 warm model, serializes generation, and retains one verified conversational KV
 prefix by default. It retains only that prefix. See the
 [local server guide](OPENAI_SERVER.md).
@@ -488,6 +515,15 @@ attention, a 16-slot LFU expert cache, chunked prefill, staged affine MPP
 prefill, and batched routed MoE prefill. File-read advice (`RDADVISE`) is off by
 default.
 
+## App conversations
+
+The Mac app keeps one conversation in memory and reuses its KV cache, so later
+turns prefill only new text and images. An epoch and turn index keep the app and
+decode service in sync. The app rejects turns that exceed the context window
+instead of trimming history. **New Chat** clears the transcript, KV cache, and
+images; reload and unload keep the transcript but start fresh model context.
+Conversations are not saved.
+
 ## Read next
 
 - [Local OpenAI-compatible server](OPENAI_SERVER.md)
@@ -495,3 +531,50 @@ default.
 - [The experiments that shaped TurboFieldfare](OPTIMIZATION_JOURNEY.md)
 - [Complete experiment inventory](experiments/EXPERIMENT_INVENTORY.md)
 - [Implementation references](IMPLEMENTATION_REFERENCES.md)
+
+## Images
+
+Image support ships as a companion pack, `<name>.vision.gturbo`, installed
+beside the text model. The pack's manifest records the SHA-256 of the text
+manifest it was built against, so a pack cannot be used with a model it does
+not match. When the pack is absent or fails verification, the text runtime
+runs unchanged and image input is unavailable.
+
+Preprocessing reads the image header before anything else. Orientation, colour
+space, and pixel dimensions come from metadata, and the number of tokens an
+image will occupy follows from its dimensions. A request whose images cannot
+fit the selected context is rejected at that point, before any pixel is
+decoded.
+
+The tower then runs on bounded scratch. Attention is tiled with an online
+softmax, so the full attention matrix is never allocated. The runtime keeps
+the projected features and releases the rest.
+
+Projected features enter the language model as whole spans of rows. Within the
+25 sliding-window layers, the rows of one image attend to each other in both
+directions. The 5 full-attention layers stay causal, and text rows stay causal
+in every layer. An image span prefills as one chunk, so it is never split
+across a chunk boundary. The chunk scratch and the KV ring are sized for the
+largest pooled span rather than for the text chunk size.
+
+Two residency policies decide what the tower costs while it is idle.
+
+Load on demand is the default. Before encoding, the runtime releases the
+routed-expert streamers and their slot scratch, then recreates them for
+language prefill. This is what stops the tower and the expert cache from being
+resident at the same time on an 8 GB machine.
+
+Keep ready maps the tower during the load and leaves it mapped. It spends
+memory to save latency on repeated image work. Page advice is not a guarantee
+of residency; the operating system can still reclaim those pages.
+
+Large images remain metadata-bounded: at most 50 million source pixels, 32,768
+pixels on either side, and 200,000,000 decoded bytes for one surface. This
+admits an 8-bit 8,000x6,000 camera image while rejecting sources beyond the
+pixel boundary before decode.
+
+In one functional pass on the 8 GB M2, 48 MP JPEG and PNG completed under both
+residency policies at 2,224 to 2,229 MiB peak footprint. Per-row system
+swapouts ranged from 0 to 383 MiB. Five smaller images at a 64K context
+completed at 3,357 MiB footprint with 425 MiB of swapouts. These figures are
+observed costs, not rejection thresholds; on-demand remains the default.

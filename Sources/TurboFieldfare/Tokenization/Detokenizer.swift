@@ -1,57 +1,120 @@
 import Foundation
 import Tokenizers
 
-/// Streaming detokenizer for generation loops.
+/// Streaming detokenizer for generation loops. `GFTokenizer.decode` is a
+/// push-loop over this type, so batch and streaming decode agree by
+/// construction.
 ///
-/// Two challenges drive the design:
+/// Emits each token's own contribution to the output as it arrives. Two
+/// properties make that safe:
 ///
-/// 1. BPE byte-fallback splits multi-byte codepoints (e.g. emoji) across several
-///    tokens. Naively decoding each token in isolation yields broken UTF-8.
-/// 2. swift-transformers' decoder silently drops byte-fallback tokens that sit
-///    at the **end** of the decoded sequence (the bytes are committed only once
-///    a non-byte-fallback token follows). For us this matters at `flush()`.
+/// 1. The Gemma decoder sequence (`Replace`, `ByteFallback`, `Fuse`) is
+///    position-independent, so the decode of a token stream is the
+///    concatenation of its per-token fragments. `GemmaDecoding` reproduces that
+///    sequence without HF's `clean_up_tokenization_spaces` pass, which is the
+///    one stage that rewrites already-decoded text and is wrong for this
+///    tokenizer anyway (see `GemmaDecoding`).
+/// 2. BPE byte fallback splits a multi-byte codepoint across several tokens, so
+///    a run of `<0xXX>` tokens is held until the token that closes it and
+///    commits as a whole, with the reference decoder's semantics (see
+///    `ByteFallbackRun`). Skipped special tokens are filtered before the run
+///    logic — matching the library, which drops special IDs before its decoder
+///    chain — so a run fuses across them; in keep mode a special is an ordinary
+///    token and closes the run.
 ///
-/// Strategy:
-///   - During `push(_:)` we decode the longest prefix of accumulated IDs that
-///     does NOT end with byte-fallback tokens, then emit the delta vs. previously
-///     emitted text. Any trailing byte-fallback IDs are held back.
-///   - During `flush()` we decode the stable prefix as above AND manually
-///     assemble the trailing byte-fallback bytes into a UTF-8 string. This
-///     recovers text the library would otherwise drop on a sequence-ending
-///     codepoint.
+/// `barrierTokenIDs` carves out an exception to the fuse rule for the
+/// generation pipeline: the channel/tool markers structure assistant output,
+/// and text held back across one would surface after the marker and be routed
+/// under the wrong channel state (thought text leaking into the visible
+/// answer). A barrier commits the run and returns its text as the marker's own
+/// delta, which `StructuredAssistantDecoder.consume` routes under the channel
+/// in effect before the marker switches it. Plain `decode` passes no barriers,
+/// keeping full library parity.
+///
+/// Cost is O(1) per token and independent of how much has already been
+/// generated. The previous implementation re-decoded the entire accumulated
+/// token list on every push, which made a generation O(n²) — roughly 3.6·10⁹
+/// dictionary lookups over the app's 64K-token budget — and compared the result
+/// against the full emitted prefix to recover a delta.
+///
+/// The other dialects (ChatML, Qwen4, Inkling) use byte-level BPE, whose
+/// decoder is not the pinned Gemma sequence; they go through
+/// `ByteLevelDetokenizer` and ignore the barriers.
 struct GFDetokenizer {
-    @usableFromInline let tokenizer: any Tokenizer
-    @usableFromInline var stableIDs: [Int] = []
-    @usableFromInline var trailingByteIDs: [Int] = []
-    @usableFromInline var emitted: String = ""
+    let tokenizer: any Tokenizer
+    let skipSpecialTokens: Bool
+    private let specialTokenIDs: Set<Int32>
+    private let barrierTokenIDs: Set<Int32>
+    /// In-flight byte-fallback run.
+    private var run = ByteFallbackRun()
+    /// Set for every dialect except Gemma.
+    private var byteLevel: ByteLevelDetokenizer?
 
-    init(tokenizer: GFTokenizer) {
+    init(tokenizer: GFTokenizer,
+         skipSpecialTokens: Bool = true,
+         barrierTokenIDs: Set<Int32> = []) {
         self.tokenizer = tokenizer.tokenizer
+        self.skipSpecialTokens = skipSpecialTokens
+        self.specialTokenIDs = tokenizer.specialTokenIDs
+        self.barrierTokenIDs = barrierTokenIDs
+        self.byteLevel = tokenizer.dialect == .gemma
+            ? nil
+            : ByteLevelDetokenizer(tokenizer: tokenizer.tokenizer,
+                                   skipSpecialTokens: skipSpecialTokens)
+    }
+
+    /// Text contributed by `id`, ready to append to the stream.
+    ///
+    /// Returns `""` while a byte-fallback run is still open and valid; those
+    /// bytes come out with the token that closes the run, at a barrier marker,
+    /// or at `flush()`.
+    mutating func push(_ id: Int32) -> String {
+        if byteLevel != nil { return byteLevel!.push(id) }
+        // An unknown ID contributes nothing and leaves the run open, matching
+        // the library, whose decode compactMap-drops unresolvable IDs.
+        guard let token = tokenizer.convertIdToToken(Int(id)) else { return "" }
+        if skipSpecialTokens, specialTokenIDs.contains(id) {
+            return barrierTokenIDs.contains(id) ? run.commit() : ""
+        }
+        if let byte = GemmaDecoding.byteValue(token) { return run.push(byte) }
+        return run.commit() + GemmaDecoding.fragment(token)
+    }
+
+    /// Remainder held back at a stop boundary.
+    mutating func flush() -> String {
+        if byteLevel != nil { return byteLevel!.flush() }
+        return run.commit()
+    }
+}
+
+/// Streaming decode for byte-level BPE tokenizers: decodes the accumulated
+/// tokens with the library and emits what each token adds.
+struct ByteLevelDetokenizer {
+    private let tokenizer: any Tokenizer
+    private let skipSpecialTokens: Bool
+    private var ids: [Int] = []
+    private var emitted = ""
+
+    init(tokenizer: any Tokenizer, skipSpecialTokens: Bool = true) {
+        self.tokenizer = tokenizer
+        self.skipSpecialTokens = skipSpecialTokens
     }
 
     mutating func push(_ id: Int32) -> String {
-        let tokenID = Int(id)
-        let token = tokenizer.convertIdToToken(tokenID) ?? ""
-        if Self.isByteFallback(token) {
-            trailingByteIDs.append(tokenID)
-            return ""
-        }
-
-        if !trailingByteIDs.isEmpty {
-            stableIDs.append(contentsOf: trailingByteIDs)
-            trailingByteIDs.removeAll(keepingCapacity: true)
-        }
-        stableIDs.append(tokenID)
-
-        let current = tokenizer.decode(tokens: stableIDs, skipSpecialTokens: true)
+        ids.append(Int(id))
+        let current = tokenizer.decode(tokens: ids, skipSpecialTokens: skipSpecialTokens)
         return commitDelta(Self.withoutTrailingReplacement(current))
     }
 
-    /// Byte-level BPE (ChatML, Inkling) splits a multi-byte UTF-8 character
-    /// across tokens; until its last byte arrives the decoded text ends in
-    /// U+FFFD. Holding trailing replacement characters back emits the real
-    /// character once it completes; `flush()` still emits anything left.
-    @usableFromInline
+    mutating func flush() -> String {
+        guard !ids.isEmpty else { return "" }
+        return commitDelta(tokenizer.decode(tokens: ids, skipSpecialTokens: skipSpecialTokens))
+    }
+
+    /// Byte-level BPE splits a multi-byte UTF-8 character across tokens;
+    /// until its last byte arrives the decoded text ends in U+FFFD. Holding
+    /// trailing replacement characters back emits the real character once it
+    /// completes; `flush()` still emits anything left.
     static func withoutTrailingReplacement(_ text: String) -> String {
         // Scalars, not Characters: U+FFFD can join a preceding scalar's
         // grapheme (U+0600 + U+FFFD is one Character).
@@ -60,21 +123,10 @@ struct GFDetokenizer {
         return String(scalars)
     }
 
-    mutating func flush() -> String {
-        let stableText = stableIDs.isEmpty
-            ? ""
-            : tokenizer.decode(tokens: stableIDs, skipSpecialTokens: true)
-
-        let trailingText = assembleByteFallback(trailingByteIDs)
-        let fullText = stableText + trailingText
-        return commitDelta(fullText)
-    }
-
     /// Emits what `current` adds to the text emitted so far. Compares UTF-8
     /// bytes, not `Character`s: a later scalar may extend an emitted grapheme
     /// (`e` + U+0301, CR + LF, two regional indicators), which would break a
     /// grapheme-wise prefix check and lose the new scalar.
-    @usableFromInline
     mutating func commitDelta(_ current: String) -> String {
         guard current.utf8.starts(with: emitted.utf8) else {
             // Decoder altered the prefix — extremely rare in append-only streams.
@@ -86,27 +138,5 @@ struct GFDetokenizer {
         let delta = String(decoding: current.utf8.dropFirst(emitted.utf8.count), as: UTF8.self)
         emitted = current
         return delta
-    }
-
-    @usableFromInline
-    func assembleByteFallback(_ ids: [Int]) -> String {
-        var bytes: [UInt8] = []
-        bytes.reserveCapacity(ids.count)
-        for id in ids {
-            guard let tok = tokenizer.convertIdToToken(id) else { continue }
-            guard Self.isByteFallback(tok),
-                  let byte = UInt8(tok.dropFirst(3).dropLast(), radix: 16)
-            else { continue }
-            bytes.append(byte)
-        }
-        return String(bytes: bytes, encoding: .utf8) ?? ""
-    }
-
-    @usableFromInline
-    static func isByteFallback(_ token: String) -> Bool {
-        token.count == 6
-            && token.hasPrefix("<0x")
-            && token.hasSuffix(">")
-            && token.dropFirst(3).dropLast().allSatisfy { $0.isHexDigit }
     }
 }

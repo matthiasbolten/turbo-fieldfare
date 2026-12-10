@@ -1,4 +1,5 @@
 import Foundation
+import Hub
 import Tokenizers
 
 public enum GFTokenizerError: Error, CustomStringConvertible {
@@ -11,6 +12,10 @@ public enum GFTokenizerError: Error, CustomStringConvertible {
     case missingTokenizer(family: String)
     /// The tokenizer's chat dialect does not belong to the model family.
     case dialectMismatch(family: String, dialect: String)
+    case missingTokenizerConfig
+    case unsupportedDecoder(actual: String)
+    case invalidTokenID(token: String, id: Int)
+    case specialTokenMismatch(token: String, expected: Int32, resolved: Int32)
 
     public var description: String {
         switch self {
@@ -24,6 +29,16 @@ public enum GFTokenizerError: Error, CustomStringConvertible {
             return "\(family) model has no tokenizer/ sidecar; reinstall the model"
         case .dialectMismatch(let family, let dialect):
             return "tokenizer uses the \(dialect) chat format, which does not belong to a \(family) model"
+        case .missingTokenizerConfig:
+            return "tokenizer_config.json is missing or unreadable"
+        case .unsupportedDecoder(let actual):
+            return "tokenizer decoder is not the pinned Gemma 4 sequence "
+                + "Sequence[Replace(▁→␣), ByteFallback, Fuse]; found: \(actual)"
+        case .invalidTokenID(let token, let id):
+            return "tokenizer declares out-of-range ID \(id) for token \(token)"
+        case .specialTokenMismatch(let token, let expected, let resolved):
+            return "tokenizer resolves \(token) to \(resolved), but the runtime "
+                + "expects \(expected); the tokenizer does not match this build"
         }
     }
 }
@@ -60,6 +75,16 @@ public struct GFTokenizer: @unchecked Sendable {
     public static let chatTemplateIdentity = "gemma4-it-text-no-tools-v1"
     public static let toolChatTemplateIdentity = "gemma4-it-tools-jinja-v1"
 
+    /// Chat framing of a stored conversation's tokens, per model family.
+    public static func chatTemplateIdentity(for family: ModelFamily) -> String {
+        switch family {
+        case .gemma4: chatTemplateIdentity
+        case .qwen36: "qwen36-chatml-text-no-tools-v1"
+        case .inkling2: "inkling2-text-no-tools-v1"
+        case .qwen4: "qwen4-text-no-tools-v1"
+        }
+    }
+
     public let dialect: ChatDialect
     /// Nominal BOS. For ChatML this is `<|endoftext|>` (the config's unused
     /// `bos_token_id`); it is never prepended — see `encode(_:addBOS:)`.
@@ -89,6 +114,18 @@ public struct GFTokenizer: @unchecked Sendable {
     /// BOS actually prepended by `encode(_:addBOS:)`; nil for dialects that
     /// never use a BOS prefix (ChatML).
     private let bosPrefixID: Int32?
+    /// The channel/tool markers that structure assistant output. Streaming
+    /// treats them as detokenizer barriers: a byte-fallback run must not span
+    /// one, or its text would surface after the marker and be routed under the
+    /// wrong channel state.
+    public var structuralMarkerIDs: Set<Int32> {
+        [toolCallStartID, toolCallEndID, toolResponseID, toolResponseEndID,
+         channelStartID, channelEndID]
+    }
+    /// IDs that `decode(skipSpecialTokens: true)` strips — the
+    /// `added_tokens[special == true]` set from `tokenizer.json`, identical to
+    /// the filter the library's own decode applies before its decoder chain.
+    let specialTokenIDs: Set<Int32>
 
     @usableFromInline
     let tokenizer: any Tokenizer
@@ -182,21 +219,121 @@ public struct GFTokenizer: @unchecked Sendable {
     }
 
     static func loadUncached(pretrained modelID: String = Self.modelID) async throws -> GFTokenizer {
-        let underlying = try await AutoTokenizer.from(pretrained: modelID)
-        return try GFTokenizer(tokenizer: underlying)
+        try await make(from: LanguageModelConfigurationFromHub(modelName: modelID))
     }
 
     static func loadUncached(from folder: URL) async throws -> GFTokenizer {
-        let underlying = try await AutoTokenizer.from(modelFolder: folder)
-        return try GFTokenizer(tokenizer: underlying)
+        try await make(from: LanguageModelConfigurationFromHub(modelFolder: folder))
+    }
+
+    /// Build from the raw tokenizer configs so the decoder pipeline and the
+    /// special-token set can be validated against `tokenizer.json` itself.
+    /// Same fetch/caching path `AutoTokenizer.from(pretrained:)` uses internally.
+    private static func make(from hub: LanguageModelConfigurationFromHub) async throws -> GFTokenizer {
+        guard let tokenizerConfig = try await hub.tokenizerConfig else {
+            throw GFTokenizerError.missingTokenizerConfig
+        }
+        let tokenizerData = try await hub.tokenizerData
+        let underlying = try AutoTokenizer.from(
+            tokenizerConfig: preservingNullToolArguments(in: tokenizerConfig),
+            tokenizerData: tokenizerData)
+        return try GFTokenizer(tokenizer: underlying, tokenizerData: tokenizerData)
+    }
+
+    /// The pinned template otherwise renders Jinja's null as an empty value
+    /// when replaying tool calls. Apply the upstream null branch in memory.
+    static func preservingNullToolArguments(in tokenizerConfig: Config) -> Config {
+        let legacy = """
+        {%- macro format_argument(argument, escape_keys=True) -%}
+            {%- if argument is string -%}
+        """
+        guard var template = tokenizerConfig.chatTemplate.string(),
+              let legacyBranch = template.range(of: legacy),
+              var config = tokenizerConfig.dictionary() else {
+            return tokenizerConfig
+        }
+        template.replaceSubrange(legacyBranch, with: """
+        {%- macro format_argument(argument, escape_keys=True) -%}
+            {%- if argument is none -%}
+                {{- 'null' -}}
+            {%- elif argument is string -%}
+        """)
+        config["chat_template"] = .init(template)
+        return Config(config)
     }
 
     private static func hasTokenizerJSON(in folder: URL, fileManager: FileManager) -> Bool {
         fileManager.fileExists(atPath: folder.appendingPathComponent("tokenizer.json").path)
     }
 
-    public init(tokenizer: any Tokenizer) throws {
+    /// Reject a tokenizer whose declared decoder is not the pinned Gemma 4
+    /// sequence.
+    ///
+    /// `GemmaDecoding` reproduces `Sequence[Replace("▁" -> " "), ByteFallback,
+    /// Fuse]` rather than calling `Tokenizers.decode`, so that decode stays
+    /// lossless and per-token (see `GemmaDecoding`). The installed tokenizer is
+    /// pinned and hash-validated, but `TURBO_FIELDFARE_TOKENIZER_DIR` can point
+    /// at any directory. Without this check a tokenizer declaring a different
+    /// decoder would decode subtly wrong text instead of failing.
+    ///
+    /// The check reads `tokenizer.json`'s decoder declaration structurally, so
+    /// it rejects any foreign decoder — including one whose behavior happens to
+    /// coincide on a handful of probe strings — without asserting the library's
+    /// exact runtime output, which a benign dependency bump may change.
+    /// Behavioral agreement with the library is pinned by the differential
+    /// tests instead.
+    static func verifyDecoderConfiguration(_ tokenizerData: Config) throws {
+        let decoder = tokenizerData["decoder"]
+        let steps = decoder.decoders.array(or: [])
+        guard decoder.type.string() == "Sequence",
+              steps.count == 3,
+              steps[0].type.string() == "Replace",
+              steps[0].pattern.String.string() == "▁",
+              steps[0].content.string() == " ",
+              steps[1].type.string() == "ByteFallback",
+              steps[2].type.string() == "Fuse"
+        else {
+            throw GFTokenizerError.unsupportedDecoder(actual: decoder.description)
+        }
+    }
+
+    /// Resolve a special token to its ID, rejecting `<unk>` substitution.
+    ///
+    /// BPE's `convertTokenToId` returns the unknown-token ID — not `nil` — for
+    /// a token absent from the vocab, so a plain `guard let` never fires and a
+    /// missing marker would silently bind to `<unk>`, colliding with every
+    /// other missing marker. The round-trip through `convertIdToToken` detects
+    /// any substitution.
+    static func requireTokenID(_ tokenizer: any Tokenizer, _ token: String) throws -> Int32 {
+        guard let id = tokenizer.convertTokenToId(token),
+              tokenizer.convertIdToToken(id) == token else {
+            throw GFTokenizerError.missingSpecialToken(token)
+        }
+        return try int32ID(token, id)
+    }
+
+    /// Config-supplied IDs are full-range `Int`; a trapping `Int32(_:)` would
+    /// crash on a corrupt tokenizer instead of taking the typed error path
+    /// every other malformed-config case uses.
+    private static func int32ID(_ token: String, _ id: Int) throws -> Int32 {
+        guard let value = Int32(exactly: id) else {
+            throw GFTokenizerError.invalidTokenID(token: token, id: id)
+        }
+        return value
+    }
+
+    public init(tokenizer: any Tokenizer, tokenizerData: Config) throws {
         self.tokenizer = tokenizer
+
+        // The same `added_tokens[special == true]` ID set the library's
+        // `decode(skipSpecialTokens: true)` filters before running its decoder.
+        var specials: Set<Int32> = []
+        for added in tokenizerData["addedTokens"].array(or: []) {
+            guard added["special"].boolean(or: false),
+                  let id = added["id"].integer() else { continue }
+            try specials.insert(Self.int32ID(added.content.string() ?? "added token", id))
+        }
+        self.specialTokenIDs = specials
 
         let dialect: ChatDialect
         if Self.specialTokenID(tokenizer, InklingSpecialTokens.endSamplingMark) != nil {
@@ -208,7 +345,10 @@ public struct GFTokenizer: @unchecked Sendable {
         }
         let resolved: ResolvedSpecialTokens
         switch dialect {
-        case .gemma: resolved = try Self.resolveGemmaTokens(tokenizer)
+        case .gemma:
+            // Only Gemma decodes through `GemmaDecoding`.
+            try Self.verifyDecoderConfiguration(tokenizerData)
+            resolved = try Self.resolveGemmaTokens(tokenizer)
         case .chatml, .qwen4: resolved = try Self.resolveChatMLTokens(tokenizer)
         case .inkling: resolved = try Self.resolveInklingTokens(tokenizer)
         }
@@ -234,6 +374,7 @@ public struct GFTokenizer: @unchecked Sendable {
 
     private init(_ other: GFTokenizer, dialect: ChatDialect) {
         self.tokenizer = other.tokenizer
+        self.specialTokenIDs = other.specialTokenIDs
         self.dialect = dialect
         self.bosID = other.bosID
         self.bosPrefixID = other.bosPrefixID
@@ -281,37 +422,42 @@ public struct GFTokenizer: @unchecked Sendable {
         guard let eos = tokenizer.eosTokenId else {
             throw GFTokenizerError.missingSpecialToken("<eos>")
         }
-        guard let pad = tokenizer.convertTokenToId("<pad>") else {
-            throw GFTokenizerError.missingSpecialToken("<pad>")
-        }
-        guard let eot = tokenizer.convertTokenToId("<turn|>") else {
-            throw GFTokenizerError.missingSpecialToken("<turn|>")
-        }
-        guard let toolResponse = tokenizer.convertTokenToId("<|tool_response>") else {
-            throw GFTokenizerError.missingSpecialToken("<|tool_response>")
-        }
-        guard let toolCallStart = tokenizer.convertTokenToId("<|tool_call>"),
-              let toolCallEnd = tokenizer.convertTokenToId("<tool_call|>"),
-              let toolResponseEnd = tokenizer.convertTokenToId("<tool_response|>"),
-              let channelStart = tokenizer.convertTokenToId("<|channel>"),
-              let channelEnd = tokenizer.convertTokenToId("<channel|>") else {
-            throw GFTokenizerError.missingSpecialToken("Gemma tool/channel markers")
+        let bosID = try int32ID("<bos>", bos)
+        let eosID = try int32ID("<eos>", eos)
+        let endOfTurnID = try requireTokenID(tokenizer, "<turn|>")
+        let toolResponseID = try requireTokenID(tokenizer, "<|tool_response>")
+        // The image markers are compile-time constants on the renderer because
+        // prompt layout code references them without a tokenizer in hand, but
+        // they must still describe THIS vocabulary: a tokenizer revision that
+        // renumbers them would otherwise corrupt every image prompt silently.
+        // Resolve and compare here so a mismatched tokenizer fails at load,
+        // exactly like every other special token.
+        for (token, expected) in [
+            ("<|image>", MultimodalPromptRenderer.beginImageTokenID),
+            ("<|image|>", MultimodalPromptRenderer.imageTokenID),
+            ("<image|>", MultimodalPromptRenderer.endImageTokenID),
+        ] {
+            let resolved = try requireTokenID(tokenizer, token)
+            guard resolved == expected else {
+                throw GFTokenizerError.specialTokenMismatch(
+                    token: token, expected: expected, resolved: resolved)
+            }
         }
         return ResolvedSpecialTokens(
-            bosID: Int32(bos),
-            bosPrefixID: Int32(bos),
-            eosID: Int32(eos),
-            padID: Int32(pad),
-            endOfTurnID: Int32(eot),
-            toolCallStartID: Int32(toolCallStart),
-            toolCallEndID: Int32(toolCallEnd),
-            toolResponseID: Int32(toolResponse),
-            toolResponseEndID: Int32(toolResponseEnd),
-            channelStartID: Int32(channelStart),
-            channelEndID: Int32(channelEnd),
+            bosID: bosID,
+            bosPrefixID: bosID,
+            eosID: eosID,
+            padID: try requireTokenID(tokenizer, "<pad>"),
+            endOfTurnID: endOfTurnID,
+            toolCallStartID: try requireTokenID(tokenizer, "<|tool_call>"),
+            toolCallEndID: try requireTokenID(tokenizer, "<tool_call|>"),
+            toolResponseID: toolResponseID,
+            toolResponseEndID: try requireTokenID(tokenizer, "<tool_response|>"),
+            channelStartID: try requireTokenID(tokenizer, "<|channel>"),
+            channelEndID: try requireTokenID(tokenizer, "<channel|>"),
             thinkStartID: nil,
             thinkEndID: nil,
-            stopTokenIDs: [Int32(eos), Int32(eot), Int32(toolResponse)],
+            stopTokenIDs: [eosID, endOfTurnID, toolResponseID],
             vocabSize: 262_144)
     }
 
@@ -431,8 +577,24 @@ public struct GFTokenizer: @unchecked Sendable {
     }
 
     /// Decode token IDs to text. `skipSpecialTokens` strips BOS/EOS/turn markers from the output.
+    ///
+    /// Runs the pinned Gemma decoder sequence directly (see `GemmaDecoding`)
+    /// rather than `Tokenizers.decode`, whose trailing
+    /// `clean_up_tokenization_spaces` pass defaults to on for this tokenizer and
+    /// rewrites model output (`"he said ' ok ' now"` -> `"he said'ok'now"`),
+    /// breaking `decode(encode(x)) == x`. Batch decode is a push-loop over
+    /// `GFDetokenizer`, so batch and streaming decode agree by construction.
+    /// The byte-level dialects use the library's decoder.
     public func decode(_ ids: [Int32], skipSpecialTokens: Bool = true) -> String {
-        tokenizer.decode(tokens: ids.map(Int.init), skipSpecialTokens: skipSpecialTokens)
+        guard dialect == .gemma else {
+            return tokenizer.decode(tokens: ids.map(Int.init), skipSpecialTokens: skipSpecialTokens)
+        }
+        var detok = GFDetokenizer(tokenizer: self, skipSpecialTokens: skipSpecialTokens)
+        var text = ""
+        for id in ids {
+            text += detok.push(id)
+        }
+        return text + detok.flush()
     }
 
     // MARK: - Chat template
@@ -563,14 +725,16 @@ public struct GFTokenizer: @unchecked Sendable {
 
     private func gemmaChatTemplate(_ messages: [Message]) throws -> String {
         var s = Self.bosMark
-        for (index, message) in messages.enumerated() {
+        var sawConversation = false
+        for message in messages {
             guard let rawContent = message.content else {
                 throw GFTokenizerError.invalidChatTemplate("text-only messages require content")
             }
             let content = rawContent.trimmingCharacters(in: .whitespacesAndNewlines)
-            if message.role == .system && index != 0 {
-                throw GFTokenizerError.invalidChatTemplate("system message must be first")
+            if message.role == .system && sawConversation {
+                throw GFTokenizerError.invalidChatTemplate("system messages must precede conversation")
             }
+            if message.role != .system { sawConversation = true }
             let role = message.role == .assistant ? "model" : message.role.rawValue
             s += Self.turnOpen + role + "\n" + content + Self.turnClose + "\n"
         }
@@ -684,6 +848,118 @@ public struct GFTokenizer: @unchecked Sendable {
         }
     }
 
+    /// What an assistant turn cut off mid-section (max tokens, Stop) needs
+    /// before its end-of-turn token: `<|end_message|>` for an open Inkling
+    /// section, `</think>` for an open Qwen thought. Gemma needs nothing.
+    func closingInterruptedTurn(_ lineage: [Int32]) -> [Int32] {
+        switch dialect {
+        case .gemma:
+            return []
+        case .inkling:
+            guard var channels = makeChannelTracker(), let marks = inklingTokens else { return [] }
+            for token in lineage { _ = channels.classify(token) }
+            return channels.current == .unframed ? [] : [marks.endMessage]
+        case .chatml, .qwen4:
+            guard let start = thinkStartID, let end = thinkEndID,
+                  let last = lineage.last(where: { $0 == start || $0 == end }),
+                  last == start else { return [] }
+            return [end]
+        }
+    }
+
+    /// A user turn carrying images, encoded as a continuation onto an existing
+    /// KV prefix. Mirrors `encodeTextContinuation` exactly and then expands each
+    /// image marker the way `MultimodalPromptRenderer` does, so the result is
+    /// the same tokens a full render of that turn would produce. Token counts
+    /// come from image geometry, so no image has to be encoded to build this.
+    /// `openingConversation` builds the turn as the *first* turn of a
+    /// conversation instead of a continuation: the chat template's opening,
+    /// including `<bos>`, rather than a continuation's leading end-of-turn.
+    /// Without it a fresh conversation's first image turn started with a
+    /// dangling end-of-turn and no BOS, which this model is sensitive to.
+    public func encodeMultimodalUserContinuation(
+        textAndImages: [MultimodalContinuationPart],
+        imageTokenCounts: [Int],
+        openingConversation: Bool = false
+    ) throws -> MultimodalContinuationTokens {
+        var text = ""
+        var expected = 0
+        for part in textAndImages {
+            switch part {
+            case .text(let value):
+                guard !value.contains(MultimodalPromptRenderer.placeholder) else {
+                    throw MultimodalPromptRendererError.reservedImageMarker
+                }
+                text += value
+            case .image:
+                text += MultimodalPromptRenderer.placeholder
+                expected += 1
+            }
+        }
+        guard expected == imageTokenCounts.count, expected > 0 else {
+            throw MultimodalPromptRendererError.placeholderMismatch
+        }
+        guard text.components(
+            separatedBy: MultimodalPromptRenderer.placeholder).count - 1 == expected else {
+            throw MultimodalPromptRendererError.reservedImageMarker
+        }
+        let content = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let template: [Int32]
+        if openingConversation {
+            // The same rendering the text path uses for an empty KV, so the
+            // first turn of a conversation is identical whether or not it
+            // carries an image.
+            template = encode(
+                try applyChatTemplate([Message(role: .user, content: content)]),
+                addBOS: false)
+        } else {
+            template = [endOfTurnID] + encode(
+                "\n\(Self.turnOpen)user\n\(content)\(Self.turnClose)\n"
+                    + "\(Self.turnOpen)model\n<|channel>thought\n<channel|>",
+                addBOS: false)
+        }
+        // Count the placeholders the tokenizer actually produced before indexing
+        // anything by them. The per-part marker check above cannot see a marker
+        // split across two text parts, which concatenation would reassemble into
+        // a real image token and leave more placeholders than counts.
+        let placeholders = template.reduce(into: 0) {
+            if $1 == MultimodalPromptRenderer.imageTokenID { $0 += 1 }
+        }
+        guard placeholders == imageTokenCounts.count else {
+            throw MultimodalPromptRendererError.placeholderMismatch
+        }
+
+        var effective: [Int32] = []
+        var embedding: [Int32] = []
+        var ranges: [Range<Int>] = []
+        var index = 0
+        for token in template {
+            guard token == MultimodalPromptRenderer.imageTokenID else {
+                effective.append(token)
+                embedding.append(token)
+                continue
+            }
+            let count = imageTokenCounts[index]
+            effective.append(MultimodalPromptRenderer.beginImageTokenID)
+            embedding.append(MultimodalPromptRenderer.beginImageTokenID)
+            let lower = effective.count
+            effective.append(contentsOf: repeatElement(
+                MultimodalPromptRenderer.imageTokenID, count: count))
+            embedding.append(contentsOf: repeatElement(Int32(0), count: count))
+            ranges.append(lower..<effective.count)
+            effective.append(MultimodalPromptRenderer.endImageTokenID)
+            embedding.append(MultimodalPromptRenderer.endImageTokenID)
+            index += 1
+        }
+        guard index == imageTokenCounts.count else {
+            throw MultimodalPromptRendererError.placeholderMismatch
+        }
+        return MultimodalContinuationTokens(
+            effectiveTokenIDs: effective,
+            embeddingTokenIDs: embedding,
+            imageTokenRanges: ranges)
+    }
+
     public func encodeToolResultContinuation(
         cachedMessages: [Message],
         assistant: Message,
@@ -710,12 +986,21 @@ public struct GFTokenizer: @unchecked Sendable {
         }
         let callStart = starts[starts.count - callCount]
         let callSequence = Array(prefix[callStart...callEnd])
-        let matches = full.subsequenceStartIndices(matching: callSequence)
-        guard matches.count == 1 else {
-            throw GFTokenizerError.invalidChatTemplate(
-                "cached assistant tool-call boundary is ambiguous")
+        // A verbatim-repeated call renders an identical token sequence, so
+        // requiring a unique match dropped the cache for the rest of the
+        // conversation. The boundary is positional whenever both renders agree
+        // through the call block; otherwise only a unique match is trusted.
+        let suffixStart: Int
+        if full.count > callEnd, full[...callEnd] == prefix[...callEnd] {
+            suffixStart = callEnd + 1
+        } else {
+            let matches = full.subsequenceStartIndices(matching: callSequence)
+            guard matches.count == 1 else {
+                throw GFTokenizerError.invalidChatTemplate(
+                    "cached assistant tool-call boundary is ambiguous")
+            }
+            suffixStart = matches[0] + callSequence.count
         }
-        let suffixStart = matches[0] + callSequence.count
         let suffix = Array(full[suffixStart...])
         guard suffix.first == toolResponseID else {
             throw GFTokenizerError.invalidChatTemplate(

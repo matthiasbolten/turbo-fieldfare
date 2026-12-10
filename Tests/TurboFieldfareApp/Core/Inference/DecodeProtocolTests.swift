@@ -1,13 +1,48 @@
 import Foundation
 import Testing
 import TurboFieldfareDecodeProtocol
+@testable import TurboFieldfareAppCore
 
 @Suite struct DecodeProtocolTests {
+    @Test(arguments: ["null", "1", "\"true\"", "{}", "[]"])
+    func invalidExpertPrefetchIsRejected(_ value: String) throws {
+        let encoded = try JSONEncoder().encode(DecodeRuntimeOptions())
+        var object = try #require(
+            JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        object["expertPrefetchEnabled"] = try JSONSerialization.jsonObject(
+            with: Data(value.utf8), options: .fragmentsAllowed)
+        let data = try JSONSerialization.data(withJSONObject: object)
+        #expect(throws: DecodingError.self) {
+            try JSONDecoder().decode(DecodeRuntimeOptions.self, from: data)
+        }
+    }
+
+    @Test func expertPrefetchWireDefaultAndLegacyDecodeAreOff() throws {
+        #expect(!DecodeRuntimeOptions().expertPrefetchEnabled)
+        let legacy = Data("""
+        {"expertCacheSlots":16,"expertCachePolicy":"lfu","prefillEnabled":true,
+         "prefillChunkTokens":128,"rdadvisePolicy":"off","modelVerification":"full-sha256"}
+        """.utf8)
+        #expect(try !JSONDecoder().decode(DecodeRuntimeOptions.self, from: legacy).expertPrefetchEnabled)
+    }
+
+    @Test func outboundRuntimeMappingPreservesExpertPrefetchChoice() throws {
+        for enabled in [false, true] {
+            let options = AppRuntimeOptions(expertPrefetchEnabled: enabled)
+            let wire = DecodeServiceInferenceClient.decodeRuntimeOptions(options)
+            #expect(wire.expertPrefetchEnabled == enabled)
+            let decoded = try JSONDecoder().decode(DecodeRuntimeOptions.self, from: JSONEncoder().encode(wire))
+            #expect(decoded == wire)
+            #expect(decoded.expertPrefetchEnabled == enabled)
+        }
+    }
+
     @Test func loadRequestRoundTripPreservesEveryPublicRuntimeOption() throws {
         let options = DecodeRuntimeOptions(
             expertCacheSlots: 32,
             expertCachePolicy: "lru",
             prefillEnabled: false,
+            expertPrefetchEnabled: false,
             prefillChunkTokens: 64,
             rdadvisePolicy: "adaptive",
             modelVerification: "trusted-install")
@@ -47,6 +82,7 @@ import TurboFieldfareDecodeProtocol
             generationID: UUID(),
             tokenCount: 256,
             promptTokenCount: 1_017,
+            computedPrefillTokens: 17,
             prefillSeconds: 10.2,
             timeToFirstTokenSeconds: 0.04,
             decodeSeconds: 7.7,
@@ -64,6 +100,7 @@ import TurboFieldfareDecodeProtocol
 
         #expect(decoded.tokenCount == 256)
         #expect(decoded.promptTokenCount == 1_017)
+        #expect(decoded.computedPrefillTokens == 17)
         #expect(decoded.currentMemoryBytes == 2_000_000_000)
         #expect(decoded.peakMemoryBytes == 2_100_000_000)
         #expect(decoded.runner == runner)
@@ -137,4 +174,27 @@ import TurboFieldfareDecodeProtocol
                 from: pipe.fileHandleForReading)
         }
     }
+    @Test func generationRequestRoundTripPreservesImageDescriptors() throws {
+        let attachment = DecodeImageAttachment(
+            id: UUID(),
+            path: "/tmp/staged-image",
+            displayName: "image.png",
+            encodedBytes: 123,
+            sha256: String(repeating: "b", count: 64))
+        let request = DecodeGenerationRequest(
+            prompt: "describe",
+            imageAttachments: [attachment],
+            maxNewTokens: 16,
+            maxContextTokens: 4096,
+            temperature: 0)
+        let pipe = Pipe()
+        try pipe.fileHandleForWriting.write(contentsOf: DecodeFrameCodec.encode(request))
+        try pipe.fileHandleForWriting.close()
+
+        let decoded = try DecodeFrameCodec.read(
+            DecodeGenerationRequest.self,
+            from: pipe.fileHandleForReading)
+        #expect(decoded.imageAttachments == [attachment])
+    }
+
 }

@@ -53,6 +53,16 @@ public struct AppModelInstallDescriptor: Equatable, Sendable, Identifiable {
         rangeStagingBytes: UInt64(RemoteChunkPolicy.defaultBytes),
         reserveBytes: 1_073_741_824)
 
+    public static let visionCompanion = AppModelInstallDescriptor(
+        displayName: "Gemma 4 Image Support",
+        repoID: "mlx-community/gemma-4-26b-a4b-it-4bit",
+        revision: "0d77464eeb233a2da68ebf9d7dc4edaac7db956d",
+        sourceIndexSHA256: "bf198c9f5ea6462addca1966e5dd669c407537a876e82cf06db9084c5c850b13",
+        approximateDownloadBytes: 1_539_478_890,
+        installedBytes: 1_144_373_248 + 4_194_304,
+        rangeStagingBytes: UInt64(RemoteChunkPolicy.defaultBytes),
+        reserveBytes: 1_073_741_824)
+
     public static let qwen36 = AppModelInstallDescriptor(
         id: "qwen36",
         displayName: "Qwen3.6 35B-A3B 4-bit",
@@ -98,8 +108,24 @@ public struct AppModelInstallDescriptor: Equatable, Sendable, Identifiable {
         }
     }
 
+    /// The family this descriptor installs; nil for an ad-hoc descriptor.
+    var family: ModelFamily? {
+        ArchConfig.knownArchitectures.keys.first { Self.descriptor(for: $0) == self }
+    }
+
     /// Every model the app can install and select, in picker order.
     public static let all: [AppModelInstallDescriptor] = [.default, .qwen36, .inkling2, .qwen4]
+
+    /// Which of `models` a directory holds (by its manifest), or is meant for
+    /// (by its name) when nothing is installed there.
+    static func descriptor(
+        at directory: URL, in models: [AppModelInstallDescriptor]
+    ) -> AppModelInstallDescriptor? {
+        if let family = try? ManifestReader.peekFamily(directoryURL: directory) {
+            return descriptor(for: family).flatMap { held in models.first { $0 == held } }
+        }
+        return models.first { $0.installDirectoryName == directory.lastPathComponent }
+    }
 
     /// The shipped descriptor with the given selector, if any.
     public static func descriptor(id: String) -> AppModelInstallDescriptor? {
@@ -129,8 +155,17 @@ public struct AppModelSelectionStore: Sendable {
 
     public static let standard = AppModelSelectionStore(
         environment: { ProcessInfo.processInfo.environment },
-        read: { UserDefaults(suiteName: defaultsSuiteName)?.string(forKey: defaultsKey) },
-        write: { UserDefaults(suiteName: defaultsSuiteName)?.set($0, forKey: defaultsKey) })
+        read: {
+            usesSeparateAppData ? nil : UserDefaults(suiteName: defaultsSuiteName)?.string(forKey: defaultsKey)
+        },
+        write: {
+            if !usesSeparateAppData { UserDefaults(suiteName: defaultsSuiteName)?.set($0, forKey: defaultsKey) }
+        })
+
+    /// An isolated app check must neither follow nor change the user's choice.
+    private static var usesSeparateAppData: Bool {
+        ProcessInfo.processInfo.environment["TURBO_FIELDFARE_APP_DATA_PATH"] != nil
+    }
 
     private let environment: @Sendable () -> [String: String]
     private let read: @Sendable () -> String?
@@ -147,12 +182,19 @@ public struct AppModelSelectionStore: Sendable {
     public func load(
         from candidates: [AppModelInstallDescriptor] = AppModelInstallDescriptor.all
     ) -> AppModelInstallDescriptor {
+        explicitChoice(from: candidates) ?? candidates.first ?? .default
+    }
+
+    /// The model named by the environment or the stored preference, if any.
+    public func explicitChoice(
+        from candidates: [AppModelInstallDescriptor]
+    ) -> AppModelInstallDescriptor? {
         for value in [environment()[Self.environmentKey], read()] {
             if let value, let match = candidates.first(where: { $0.id == value }) {
                 return match
             }
         }
-        return candidates.first ?? .default
+        return nil
     }
 
     public func save(_ descriptor: AppModelInstallDescriptor) {
@@ -179,6 +221,7 @@ public struct AppModelInstallRequirement: Equatable, Sendable {
 }
 
 public enum AppModelInstallReadiness: Equatable, Sendable {
+    case installed
     case checking
     case ready(AppModelInstallRequirement)
     case insufficientSpace(AppModelInstallRequirement)
@@ -188,7 +231,7 @@ public enum AppModelInstallReadiness: Equatable, Sendable {
         switch self {
         case .ready(let requirement), .insufficientSpace(let requirement):
             return requirement
-        case .checking, .failed:
+        case .installed, .checking, .failed:
             return nil
         }
     }

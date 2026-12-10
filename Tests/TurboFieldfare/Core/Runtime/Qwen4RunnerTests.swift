@@ -170,7 +170,7 @@ import Testing
         }
         try intact.dropLast(16_384).write(to: url)
         #expect { try start(.sizeCheckTrustedReceipt) } throws: {
-            if case ModelError.trustedReceiptInvalid = $0 { true } else { false }
+            if case ModelError.tensorSizeMismatch(name: "ple.bin", _, _) = $0 { true } else { false }
         }
     }
 

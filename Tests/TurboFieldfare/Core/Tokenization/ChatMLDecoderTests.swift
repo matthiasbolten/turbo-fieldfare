@@ -42,11 +42,11 @@ struct ChatMLDecoderTests {
     func hiddenTail() throws {
         let thinking = decoder()
         _ = try feed("<think>still thinking", into: thinking)
-        #expect(thinking.tail("é").isEmpty)
+        #expect(try thinking.consumeTail("é").isEmpty)
 
         let answering = decoder()
         _ = try feed("<think>done</think>Answer", into: answering)
-        #expect(answering.tail("é") == [.content("é")])
+        #expect(try answering.consumeTail("é") == [.content("é")])
     }
 
     @Test("Visible text streams through unchanged")

@@ -130,7 +130,7 @@ internal enum PrefillProjectionDispatchPolicy {
     }
 }
 
-public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporting, ContinuableLogitProducer, @unchecked Sendable {
+public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRunner, ContextWindowReporting, ContinuableLogitProducer, RequestFinishingProducer, @unchecked Sendable {
     private struct LayerSharedExpertProjections {
         let gate: SharedExpertInt8Proj
         let up: SharedExpertInt8Proj
@@ -199,6 +199,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
     private let denseScratchUp: MTLBuffer   // [F=2112] FP16
     private let denseScratchAct: MTLBuffer  // [F=2112] FP16
     private let routerInput: MTLBuffer   // [D] FP16 (rmsnorm_no_scale(h))
+    private let nextLayerScores: MTLBuffer // [numExperts] FP32, early-read guess
     private let zeroResidual: MTLBuffer  // [D] FP16 zeros — for routed branch base
     private let outIndices: MTLBuffer    // [topK] UInt32
     private let outWeights: MTLBuffer    // [topK] FP16
@@ -236,6 +237,18 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
     /// host work done once at init.
     private let effectiveScaleBuffers: [MTLBuffer]
     private let sharedExpertProjections: [LayerSharedExpertProjections]
+    /// Next-layer early read; nil when `RuntimeConfiguration.earlyExpertRead`
+    /// is off. See `NextLayerExpertPrefetcher`.
+    private let earlyExpertReads: NextLayerExpertPrefetcher?
+    /// Early-read counts since this runner was created; nil when it is off.
+    public var earlyExpertReadStats: EarlyExpertReadStats? { earlyExpertReads?.stats }
+
+    /// Join speculative readers before a caller reports request success or
+    /// reuses/disposes the runner after an error. No-op when early reads are off.
+    /// Shared completion and standalone restore call this before recovery.
+    public func finishRequest() throws {
+        try earlyExpertReads?.finishRequest()
+    }
 
     public let maxContext: Int
 
@@ -285,7 +298,9 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                                      maxContext: maxContext,
                                      fp16RingEnabled: useFP16Ring,
                                      slidingWindow: cfg.slidingWindow,
-                                     maxPrefillChunkTokens: PrefillRuntimeConfig.maxChunkTokens)
+                                     maxPrefillChunkTokens: max(
+                                        PrefillRuntimeConfig.maxChunkTokens,
+                                        VisionConfig().maximumPooledTokens))
 
         let silu = cfg.hiddenActivation == "silu"
         self.embedInt4 = try EmbedLookupInt4(context: context)
@@ -378,6 +393,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
         self.denseScratchUp   = try buf(F)
         self.denseScratchAct  = try buf(F)
         self.routerInput   = try buf(D)
+        self.nextLayerScores = try buf(cfg.numExperts, MemoryLayout<Float>.size)
         self.zeroResidual  = try buf(D)
         // The routed MoE kernel seeds y[d] = residual[d]; pinning this buffer
         // to zero once at init makes the routed branch's residual contribution
@@ -498,6 +514,9 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
             self.onesPerExpertScale = try bf16OnesBuffer(count: cfg.numExperts,
                                                          label: "per_expert_scale.ones")
         }
+        self.earlyExpertReads = runtimeConfiguration.earlyExpertRead == .off
+            ? nil
+            : try NextLayerExpertPrefetcher(model: model)
     }
 
     public func reset() {
@@ -506,11 +525,37 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
         resetTransientState()
     }
 
+    /// Abandons the newest KV tokens so a stateful conversation can resume at
+    /// an earlier visible boundary.
+    public func rewind(to position: Int) throws {
+        try finishPendingBeforeReuse()
+        guard let kv else {
+            throw PrefillError.prefillCursorMismatch(
+                "rewind requires an initialized KV cache")
+        }
+        guard position > 0, position <= kv.position,
+              kv.highWaterPosition - position <= kv.maxRewindTokens else {
+            throw PrefillError.prefillCursorMismatch(
+                "cannot rewind KV from \(kv.position) to \(position); "
+                    + "high water \(kv.highWaterPosition), "
+                    + "ring slack \(kv.maxRewindTokens)")
+        }
+        // Gated-DeltaNet state is recurrent; it cannot drop its newest tokens.
+        guard gdnState == nil || position == kv.position else {
+            throw PrefillError.prefillCursorMismatch(
+                "cannot rewind from \(kv.position) to \(position): "
+                    + "the model has linear-attention state")
+        }
+        kv.rewind(to: position)
+        resetTransientState()
+    }
+
     public var continuationPosition: Int {
         kv?.position ?? 0
     }
 
     public func prepareForContinuation(expectedPosition: Int) throws {
+        try finishPendingBeforeReuse()
         guard let kv else {
             throw PrefillError.prefillCursorMismatch(
                 "continuation requires an initialized KV cache")
@@ -528,6 +573,12 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
         rdadviseAdaptiveState.reset()
         rdadviseAdaptivePosition = -1
         rdadviseAdaptivePositionBytes = 0
+    }
+
+    /// reset() only changes KV/transient metadata. Direct callers must join
+    /// old speculative writers before any throwing path can reuse slots.
+    private func finishPendingBeforeReuse() throws {
+        try earlyExpertReads?.finishBeforeReuse()
     }
 
     public private(set) var totalIoNanos: UInt64 = 0
@@ -615,6 +666,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                                config: PrefillRuntimeConfig,
                                into logits: MTLBuffer,
                                onProgress: (Int) -> Void) async throws -> PrefillResult {
+        try finishPendingBeforeReuse()
         try prefillChunkState.requireClean(operation: "prefillChunked")
         guard config.mode == .chunked else {
             throw PrefillError.chunkedUnsupported(
@@ -641,7 +693,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
         let spans = PrefillChunkPlanner.spans(tokenCount: tokens.count,
                                               startPosition: startPosition,
                                               config: config)
-        for (spanIndex, span) in spans.enumerated() {
+        try await PrefillSpanIteration.forEachSpan(spans) { spanIndex, span in
             let lower = tokens.index(tokens.startIndex, offsetBy: span.tokenOffset)
             let upper = tokens.index(lower, offsetBy: span.tokenCount)
             try await executePrefillChunk(
@@ -662,9 +714,107 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                              seed: .logitsWritten)
     }
 
+
+    public func prefillMultimodal(input: MultimodalPrefillInput,
+                                  startPosition: Int,
+                                  outputMode: PrefillOutputMode,
+                                  config: PrefillRuntimeConfig,
+                                  into logits: MTLBuffer,
+                                  onProgress: (Int) -> Void) async throws -> PrefillResult {
+        try finishPendingBeforeReuse()
+        try prefillChunkState.requireClean(operation: "prefillMultimodal")
+        guard cfg.family == .gemma4 else {
+            throw PrefillError.chunkedUnsupported(
+                "image input is only supported for Gemma 4")
+        }
+        // The same property `coercedForImagePrompt()` repairs, so the guard and
+        // the coercion cannot drift apart.
+        guard config.servesImagePrompt else {
+            throw PrefillError.chunkedUnsupported(
+                "multimodal prefill requires the complete chunked prefill path")
+        }
+        let tokens = input.embeddingTokenIDs
+        guard startPosition >= 0,
+              startPosition + tokens.count <= maxContext else {
+            throw PrefillError.chunkedUnsupported(
+                "multimodal prefill range exceeds maxContext \(maxContext)")
+        }
+        let kvPosition = kv?.position ?? 0
+        guard kvPosition == startPosition else {
+            throw PrefillError.chunkedUnsupported(
+                "multimodal prefill cursor \(kvPosition) != startPosition \(startPosition)")
+        }
+        guard !tokens.isEmpty else {
+            return PrefillResult(newPosition: startPosition, seed: .logitsWritten)
+        }
+
+        // The planner applies the same clamp the scratch layout does. Cutting at
+        // the raw `config.chunkTokens` let a caller size a 280-token scratch and
+        // then hand it a larger chunk, which died on the guard.
+        let textChunkTokens = min(config.chunkTokens, PrefillRuntimeConfig.maxChunkTokens)
+        let work = PrefillChunkPlanner.multimodalWork(
+            tokenCount: tokens.count,
+            imageRanges: input.imageSpans.map(\.tokenRange),
+            chunkTokens: config.chunkTokens)
+        let imageBuffers = input.imageSpans.map(\.features.buffer)
+
+        // One layout for the whole turn, sized for the largest item in it.
+        // Keying the single-slot cache on each item's exact chunk size made a
+        // text-image-text prompt free and reallocate the entire chunk scratch at
+        // every boundary, twice per image span, every turn.
+        let pooledTokens = VisionConfig().maximumPooledTokens
+        let hasImages = work.contains(where: \.isImage)
+        let layoutTokens = hasImages
+            ? max(config.chunkTokens, pooledTokens)
+            : config.chunkTokens
+        let layoutLimit = hasImages
+            ? max(PrefillRuntimeConfig.maxChunkTokens, pooledTokens)
+            : PrefillRuntimeConfig.maxChunkTokens
+        let scratch = try ensurePrefillScratch(
+            config: config.replacingChunkTokens(layoutTokens),
+            chunkTokenLimit: layoutLimit)
+
+        var completed = 0
+        for (index, item) in work.enumerated() {
+            try Task.checkCancellation()
+            let isImage = item.isImage
+            let imageFeatures = item.imageIndex.map { imageBuffers[$0] }
+            // Every item executes under the chunk size it was planned at.
+            let chunkConfig = config.replacingChunkTokens(
+                isImage ? item.range.count : textChunkTokens)
+            let lower = tokens.index(tokens.startIndex, offsetBy: item.range.lowerBound)
+            let upper = tokens.index(tokens.startIndex, offsetBy: item.range.upperBound)
+            try await executePrefillChunk(
+                tokens: tokens[lower..<upper],
+                startPosition: startPosition + item.range.lowerBound,
+                outputMode: outputMode,
+                logits: logits,
+                scratch: scratch,
+                config: chunkConfig,
+                writeFinalHead: index == work.count - 1,
+                embeddingOverride: imageFeatures,
+                bidirectionalBlock: isImage
+                    ? (startPosition + item.range.lowerBound)..<(startPosition + item.range.upperBound)
+                    : nil)
+            completed += item.range.count
+            onProgress(completed)
+        }
+        if outputMode == .greedyIfAvailable, useFusedGreedyHead {
+            return PrefillResult(newPosition: startPosition + tokens.count,
+                                 seed: .greedyToken(lastGreedyToken))
+        }
+        return PrefillResult(newPosition: startPosition + tokens.count,
+                             seed: .logitsWritten)
+    }
+
     @discardableResult
-    private func ensurePrefillScratch(config: PrefillRuntimeConfig) throws -> PrefillChunkScratchBuffers {
-        let layout = PrefillChunkScratchLayout(config: cfg, runtime: config)
+    private func ensurePrefillScratch(
+        config: PrefillRuntimeConfig,
+        chunkTokenLimit: Int = PrefillRuntimeConfig.maxChunkTokens
+    ) throws -> PrefillChunkScratchBuffers {
+        let layout = PrefillChunkScratchLayout(config: cfg,
+                                               chunkTokens: config.chunkTokens,
+                                               chunkTokenLimit: chunkTokenLimit)
         if let scratch = prefillScratch, scratch.layout == layout {
             return scratch
         }
@@ -679,7 +829,9 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                                      logits: MTLBuffer,
                                      scratch: PrefillChunkScratchBuffers,
                                      config: PrefillRuntimeConfig,
-                                     writeFinalHead: Bool) async throws {
+                                     writeFinalHead: Bool,
+                                     embeddingOverride: MTLBuffer? = nil,
+                                     bidirectionalBlock: Range<Int>? = nil) async throws {
         guard !tokens.isEmpty else { return }
         guard kv != nil else {
             throw PrefillError.chunkedUnsupported("chunked prefill attention requires FP16 KV")
@@ -800,7 +952,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
             if tokenCount >= 32,
                family == .q || family == .kv || family == .o,
                let candidate = prefillMPPAffineInt4 {
-                let path = candidate.encode(
+                let metadata = candidate.encode(
                     commandBuffer: commandBuffer,
                     weights: weights.buffer,
                     weightsOffset: Int(weights.offset),
@@ -813,7 +965,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                     m: tokenCount,
                     n: rows,
                     k: columns)
-                if path == .affineThreadgroupF16 {
+                if metadata.path == .affineThreadgroupF16 {
                     return
                 }
             }
@@ -918,6 +1070,24 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
         guard var cb = ctx.queue.makeCommandBuffer() else {
             throw ModelError.residentBufferWrapFailed
         }
+        cb.label = "prefill start=\(startPosition) count=\(t) phase=embed"
+        if let embeddingOverride {
+            // The override spans the whole chunk — the planner emits image spans
+            // as standalone chunks — so the INT4 gather it would cover is
+            // skipped rather than encoded and fully overwritten.
+            let bytes = t * D * MemoryLayout<Float16>.stride
+            guard embeddingOverride.length >= bytes,
+                  let blit = cb.makeBlitCommandEncoder() else {
+                throw VisionRuntimeError.invalidInput(
+                    "projected image feature buffer is too small")
+            }
+            blit.copy(from: embeddingOverride,
+                      sourceOffset: 0,
+                      to: scratch.hidden,
+                      destinationOffset: 0,
+                      size: bytes)
+            blit.endEncoding()
+        } else {
         prefillEmbed.encode(commandBuffer: cb,
                             table: emb.buffer,
                             tableOffset: Int(emb.offset),
@@ -930,6 +1100,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                             t: UInt32(t),
                             d: UInt32(D),
                             outScale: embedOutScale)
+        }
 
         for L in 0..<cfg.numLayers {
             model.beginOpeningRoutedExpertStreamer(layer: L)
@@ -1160,7 +1331,11 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                         kvTokenStrideElements: UInt32(kvDim),
                         qTokenStrideElements: UInt32(qDim),
                         oTokenStrideElements: UInt32(qDim),
-                        scale: Float(cfg.attentionScale))
+                        scale: Float(cfg.attentionScale),
+                        bidirectionalBlockStart: UInt32(
+                            isFull ? 0 : bidirectionalBlock?.lowerBound ?? 0),
+                        bidirectionalBlockEnd: UInt32(
+                            isFull ? 0 : bidirectionalBlock?.upperBound ?? 0))
                 if let kv {
                         let keyBuffer = kv.keyBuffer(layer: L, validTokenCount: startPosition + t)
                         let valueBuffer = kv.valueBuffer(layer: L, validTokenCount: startPosition + t)
@@ -1175,6 +1350,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                                                       out: scratch.attentionOutput,
                                                       params: params,
                                                       kvRingCapacity: activeRingCapacity,
+                                                      layerKind: isFull ? .full : .slidingWindow,
                                                       path: prefillAttentionPath)
                 } else {
                     throw PrefillError.chunkedUnsupported(
@@ -1263,10 +1439,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                         hiddenStrideElements: UInt32(D))
 
                     cb.commit()
-                    waitForCompletion(cb)
-                    if let error = cb.error {
-                        throw error
-                    }
+                    try waitForCompletion(cb)
 
                     let routeCount = t * cfg.topKExperts
                     let idPtr = scratch.routeIDs.contents()
@@ -1307,6 +1480,8 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                     guard let sharedCB = ctx.queue.makeCommandBuffer() else {
                         throw ModelError.residentBufferWrapFailed
                     }
+                    sharedCB.label =
+                        "prefill start=\(startPosition) count=\(t) layer=\(L) phase=shared_expert"
                     let sharedProj = sharedExpertProjections[L]
                     try prefillSharedExpert.encodeBlock(commandBuffer: sharedCB,
                                                         x: cfg.ffnSandwichNorms
@@ -1365,10 +1540,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                         }
                     }
                     sharedCB.commit()
-                    waitForCompletion(sharedCB)
-                    if let error = sharedCB.error {
-                        throw error
-                    }
+                    try waitForCompletion(sharedCB)
 
                     let metadata = try prefillGroupedMoE.makeStreamedMetadataBuffers(
                         device: ctx.device,
@@ -1385,11 +1557,8 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                     func drainOldestPendingTile() throws {
                         guard !pendingTiles.isEmpty else { return }
                         let pending = pendingTiles.removeFirst()
-                        withExtendedLifetime((pending.fetch, pending.argumentBuffer)) {
-                            waitForCompletion(pending.commandBuffer)
-                        }
-                        if let error = pending.commandBuffer.error {
-                            throw error
+                        try withExtendedLifetime((pending.fetch, pending.argumentBuffer)) {
+                            try waitForCompletion(pending.commandBuffer)
                         }
                         if !pending.fetch.plannedMissSlots.isEmpty {
                             try tileLifetime.complete(tileIndex: pending.tileIndex)
@@ -1487,6 +1656,8 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                         guard let tileCB = ctx.queue.makeCommandBuffer() else {
                             throw ModelError.residentBufferWrapFailed
                         }
+                        tileCB.label =
+                            "prefill start=\(startPosition) count=\(t) layer=\(L) phase=routed_tile"
                         _ = prefillGroupedMoE.encodeStreamedBatched(
                             commandBuffer: tileCB,
                             hidden: scratch.routedX,
@@ -1553,16 +1724,15 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                                                        count: t * D)
                     }
                     tailCB.commit()
-                    withExtendedLifetime(metadata) {
-                        waitForCompletion(tailCB)
-                    }
-                    if let error = tailCB.error {
-                        throw error
+                    try withExtendedLifetime(metadata) {
+                        try waitForCompletion(tailCB)
                     }
                     if L + 1 < cfg.numLayers {
                         guard let nextCB = ctx.queue.makeCommandBuffer() else {
                             throw ModelError.residentBufferWrapFailed
                         }
+                        nextCB.label =
+                            "prefill start=\(startPosition) count=\(t) layer=\(L + 1) phase=qkv_attention"
                         cb = nextCB
                     }
                     continue
@@ -1574,6 +1744,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
             guard let finalCB = ctx.queue.makeCommandBuffer() else {
                 throw ModelError.residentBufferWrapFailed
             }
+            finalCB.label = "prefill start=\(startPosition) count=\(t) phase=final_head"
             if outputMode == .greedyIfAvailable, useFusedGreedyHead {
                 fusionHead.encodeGreedyDecode(
                     commandBuffer: finalCB,
@@ -1610,10 +1781,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                                                  rmsEps: eps)
             }
             finalCB.commit()
-            waitForCompletion(finalCB)
-            if let error = finalCB.error {
-                throw error
-            }
+            try waitForCompletion(finalCB)
             if outputMode == .greedyIfAvailable, useFusedGreedyHead {
                 lastGreedyToken = greedyTokenBuf.contents().load(as: UInt32.self)
             }
@@ -1652,30 +1820,23 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
         var pendingRoutedCommand: PendingRoutedCommand?
 
         func finishPendingRoutedCommand(_ pending: PendingRoutedCommand,
-                                        waitIfNeeded: Bool) {
+                                        waitIfNeeded: Bool) throws {
             if waitIfNeeded {
-                func wait(_ cb: MTLCommandBuffer) {
-                    waitForCompletion(cb)
-                }
                 if let sharedCB = pending.sharedCB {
-                    wait(sharedCB)
+                    waitUntilCompleted(sharedCB)
                 }
                 if let phase1HitCB = pending.phase1HitCB {
-                    wait(phase1HitCB)
+                    waitUntilCompleted(phase1HitCB)
                 }
-                wait(pending.cb)
-            } else if let err = pending.cb.error {
-                print("CB error: \(err)")
+                waitUntilCompleted(pending.cb)
             }
             if let sharedCB = pending.sharedCB {
-                if let err = sharedCB.error {
-                    print("CB error: \(err)")
-                }
+                try checkCommandBufferError(sharedCB)
             }
-            if let phase1HitCB = pending.phase1HitCB,
-               let err = phase1HitCB.error {
-                print("CB error: \(err)")
+            if let phase1HitCB = pending.phase1HitCB {
+                try checkCommandBufferError(phase1HitCB)
             }
+            try checkCommandBufferError(pending.cb)
             totalCb2Nanos &+= pending.encodeAndCommitNanos
         }
 
@@ -1684,10 +1845,12 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
             for i in 0..<slots.count { ptr[i] = slots[i] }
         }
 
+        try earlyExpertReads?.beginForward()
+
         // Embed lookup + sqrt(H) fused.
         let emb = model.embedding
         do {
-            runSync { cb in
+            try runSync { cb in
                 embedInt4.encode(commandBuffer: cb,
                                  table:  emb.buffer, tableOffset:  Int(emb.offset),
                                  scales: emb.buffer, scalesOffset: Int(emb.scaleOffset),
@@ -1874,14 +2037,30 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                 perExpertScaleOffset: perExpertScale.offset,
                 outIndices: outIndices, outWeights: outWeights,
                 numExperts: UInt32(cfg.numExperts), d: D, topK: UInt32(cfg.topKExperts))
+
+            // Early read: score layer L+1's experts with its own router over
+            // this layer's router input, in the same command buffer.
+            let earlyLayer = earlyExpertReads != nil && L + 1 < cfg.numLayers ? L + 1 : nil
+            let earlyRouterW = try earlyLayer.map { try model.router(layer: $0) }
+            if let earlyLayer, let earlyRouterW {
+                moe.encodeRouterLogitsGemma4(commandBuffer: cb,
+                    weights: earlyRouterW.buffer, weightsOffset: Int(earlyRouterW.offset),
+                    scales:  earlyRouterW.buffer, scalesOffset:  Int(earlyRouterW.scaleOffset),
+                    biases:  earlyRouterW.buffer, biasesOffset:  Int(earlyRouterW.biasOffset),
+                    hidden: cfg.ffnSandwichNorms ? routerInput : routedX,
+                    effectiveScale: effectiveScaleBuffers[earlyLayer],
+                    outLogits: nextLayerScores,
+                    numExperts: UInt32(cfg.numExperts), d: D)
+            }
             cb.commit()
             let tWait = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
-            waitForCompletion(cb)
+            waitUntilCompleted(cb)
             let waitNanos = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - tWait
             if let pending = pendingRoutedCommand {
-                finishPendingRoutedCommand(pending, waitIfNeeded: false)
+                try finishPendingRoutedCommand(pending, waitIfNeeded: false)
                 pendingRoutedCommand = nil
             }
+            try checkCommandBufferError(cb)
             totalCb1Nanos &+= clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - tCb1Start - waitNanos
 
             // CPU readback to fetch routed-expert blobs from disk.
@@ -1891,6 +2070,15 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
             for i in 0..<cfg.topKExperts {
                 experts[i] = min(Int(idxPtr[i]), cfg.numExperts - 1)
             }
+            var earlyGuess: (streamer: PreadExpertStreamer, experts: [Int])?
+            if let earlyLayer, let early = earlyExpertReads {
+                let streamer = try model.routedExpertStreamer(layer: earlyLayer)
+                let scores = nextLayerScores.contents().bindMemory(to: Float.self,
+                                                                   capacity: cfg.numExperts)
+                earlyGuess = (streamer, NextLayerExpertPrefetcher.choose(
+                    scores: scores, count: cfg.numExperts,
+                    resident: streamer.residentExperts(), limit: early.readsPerLayer))
+            }
 
             let routedOffsets = model.routedExpertOffsets(layer: L)
             let topK = UInt32(cfg.topKExperts)
@@ -1899,6 +2087,12 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
             let plannedFetch = canPlanPhase1HitSplit
                 ? try model.planRoutedExperts(layer: L, experts: experts)
                 : nil
+            // Before any of the plan's buffers are bound: adopting swaps buffers.
+            var adoptedEarlyMisses: Set<Int> = []
+            if let early = earlyExpertReads, let plannedFetch {
+                adoptedEarlyMisses = early.adopt(into: plannedFetch,
+                                               streamer: try model.routedExpertStreamer(layer: L))
+            }
             var phase1HitCB: MTLCommandBuffer?
             var phase1HitSplitArgBuf: MTLBuffer?
             var phase1HitSplitRoutedBufs: [MTLBuffer] = []
@@ -2042,10 +2236,22 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
             // Routed-expert pread — overlaps the shared MLP GPU work above.
             let tIoStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
             let blobs: [TensorView]
-            if let plannedFetch {
+            if let plannedFetch, let early = earlyExpertReads, !adoptedEarlyMisses.isEmpty {
+                blobs = try await model.fetchRoutedExperts(
+                    plan: plannedFetch,
+                    skippingMisses: adoptedEarlyMisses,
+                    beforeAdmitting: { try early.waitForAdopted() })
+            } else if let plannedFetch {
                 blobs = try await model.fetchRoutedExperts(plan: plannedFetch)
             } else {
                 blobs = try await model.fetchRoutedExperts(layer: L, experts: experts)
+            }
+            // This layer's reads are done, so storage is idle until the next
+            // layer's: start the next layer's early reads now.
+            if let early = earlyExpertReads, let layer = earlyLayer, let earlyGuess,
+               !earlyGuess.experts.isEmpty {
+                try early.issue(layer: layer, experts: earlyGuess.experts,
+                                streamer: earlyGuess.streamer)
             }
             let layerIo = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - tIoStart
             totalIoNanos &+= layerIo
@@ -2127,7 +2333,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
             continue
         }
         if let pending = pendingRoutedCommand {
-            finishPendingRoutedCommand(pending, waitIfNeeded: true)
+            try finishPendingRoutedCommand(pending, waitIfNeeded: true)
             pendingRoutedCommand = nil
         }
 
@@ -2163,11 +2369,11 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
             let useFusedHeadForThisToken = useFusedGreedyHead && outputMode == .greedyIfAvailable
             let tHead = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
             if useFusedHeadForThisToken {
-                runSync(gFusionHead)
+                try runSync(gFusionHead)
                 totalHeadFusedNanos &+= clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - tHead
                 lastGreedyToken = greedyTokenBuf.contents().load(as: UInt32.self)
             } else {
-                runSync { cb in
+                try runSync { cb in
                     gFinalNorm(cb)
                     gLmHead(cb)
                 }
@@ -2341,21 +2547,20 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                     x: attnOut, y: oOut, m: D, n: qDim)
     }
 
-    private func runSync(_ body: (MTLCommandBuffer) -> Void) {
+    private func runSync(_ body: (MTLCommandBuffer) -> Void) throws {
         let cb = ctx.queue.makeCommandBuffer()!
         body(cb)
         cb.commit()
-        cb.waitUntilCompleted()
-        if let err = cb.error {
-            print("CB error: \(err)")
-        }
+        try waitForCompletion(cb)
     }
 
-    private nonisolated func waitForCompletion(_ cb: MTLCommandBuffer) {
+    private nonisolated func waitForCompletion(_ cb: MTLCommandBuffer) throws {
+        waitUntilCompleted(cb)
+        try checkCommandBufferError(cb)
+    }
+
+    private nonisolated func waitUntilCompleted(_ cb: MTLCommandBuffer) {
         cb.waitUntilCompleted()
-        if let err = cb.error {
-            print("CB error: \(err)")
-        }
     }
 
 }

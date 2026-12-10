@@ -69,7 +69,7 @@ import Testing
         let gemmaDirectory = directory(for: .default)
         model.loadState = .ready(modelDirectory: gemmaDirectory, loadSeconds: 1)
 
-        model.selectModel(.qwen36)
+        await model.selectModel(.qwen36)
 
         #expect(model.installDescriptor == .qwen36)
         #expect(model.modelPathText == directory(for: .qwen36).path)
@@ -80,12 +80,12 @@ import Testing
     }
 
     @MainActor
-    @Test func selectingTheActiveModelIsANoOp() {
+    @Test func selectingTheActiveModelIsANoOp() async {
         let fixture = SelectionStoreFixture(environment: nil, stored: nil)
         let model = makeModel(client: MockInferenceClient(), store: fixture.store)
         let directory = model.modelPathText
 
-        model.selectModel(.default)
+        await model.selectModel(.default)
 
         #expect(model.installDescriptor == .default)
         #expect(model.modelPathText == directory)
@@ -93,7 +93,7 @@ import Testing
     }
 
     @MainActor
-    @Test func switchingIsBlockedWhileBusy() {
+    @Test func switchingIsBlockedWhileBusy() async {
         let busyStates: [(AppModel) -> Void] = [
             { $0.runState = .running },
             { $0.loadState = .loading(.tokenizer) },
@@ -107,7 +107,7 @@ import Testing
                                   store: SelectionStoreFixture(environment: nil, stored: nil).store)
             makeBusy(model)
             #expect(!model.canChangeModel)
-            model.selectModel(.qwen36)
+            await model.selectModel(.qwen36)
             #expect(model.installDescriptor == .default)
         }
     }
@@ -120,25 +120,22 @@ import Testing
                               store: SelectionStoreFixture(environment: nil, stored: nil).store)
         model.loadState = .ready(modelDirectory: directory(for: .default), loadSeconds: 1)
 
-        model.selectModel(.qwen36)
+        let first = Task { await model.selectModel(.qwen36) }
         await client.waitForUnloadStart()
-        // The first unload still awaits its reply: a second switch must not
+        // The first switch still awaits its unload: a second one must not
         // start a concurrent unload on the decode-service pipe.
         #expect(!model.canChangeModel)
-        model.selectModel(.default)
-        #expect(model.installDescriptor == .qwen36)
-
+        await model.selectModel(.default)
         client.releaseUnloads()
-        for _ in 0..<200 where !model.canChangeModel {
-            try? await Task.sleep(nanoseconds: 5_000_000)
-        }
+        await first.value
+        #expect(model.installDescriptor == .qwen36)
         #expect(model.canChangeModel)
-        model.selectModel(.default)
+        await model.selectModel(.default)
         #expect(model.installDescriptor == .default)
     }
 
     @MainActor
-    @Test func installedModelsReflectCompleteInstallsPerDescriptor() throws {
+    @Test func installedModelsReflectCompleteInstallsPerDescriptor() async throws {
         let gemma = try makeCompleteModelInstall("selection-gemma")
         defer { try? FileManager.default.removeItem(at: gemma) }
         let missing = FileManager.default.temporaryDirectory
@@ -154,9 +151,9 @@ import Testing
         #expect(!model.isModelInstalled(.qwen36))
         #expect(!model.requiresModelInstallation)
 
-        model.selectModel(.qwen36)
+        await model.selectModel(.qwen36)
         #expect(model.requiresModelInstallation)
-        model.selectModel(.default)
+        await model.selectModel(.default)
         #expect(!model.requiresModelInstallation)
         #expect(model.modelPathText == gemma.standardizedFileURL.path)
     }
@@ -166,7 +163,7 @@ import Testing
     /// cannot show Qwen while Gemma loads. A directory chosen explicitly
     /// accepts any supported model.
     @MainActor
-    @Test func pickedDirectoryMustHoldThePickedModel() throws {
+    @Test func pickedDirectoryMustHoldThePickedModel() async throws {
         let gemma = try makeCompleteModelInstall("picked-gemma")
         defer { try? FileManager.default.removeItem(at: gemma) }
         let custom = try makeCompleteModelInstall("picked-custom")
@@ -178,14 +175,57 @@ import Testing
             modelDirectoryForDescriptor: { _ in gemma })
         #expect(model.isModelInstalled)
 
-        model.selectModel(.qwen36)
+        await model.selectModel(.qwen36)
         #expect(model.installDescriptor == .qwen36)
         #expect(model.modelPathText == gemma.standardizedFileURL.path)
         #expect(!model.isModelInstalled)
         #expect(!model.canLoadModel)
 
-        model.setModelURL(custom)
+        await model.setModelURL(custom)
         #expect(model.isModelInstalled)
+    }
+
+    /// The picked model and a location chosen for it survive a relaunch, also
+    /// after switching to another model and back.
+    @MainActor
+    @Test func pickedModelAndItsLocationSurviveARelaunch() async throws {
+        let root = AppModelLocation.canonicalURL(FileManager.default.temporaryDirectory
+            .appendingPathComponent("selection-relaunch-\(UUID().uuidString)", isDirectory: true))
+        let parent = root.appendingPathComponent("models", isDirectory: true)
+        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let data = root.appendingPathComponent("app-data", isDirectory: true)
+        let fixture = SelectionStoreFixture(environment: nil, stored: nil)
+        func launch(_ store: AppModelSelectionStore) -> AppModel {
+            AppModel(appDataDirectory: data,
+                     environment: ["TURBO_FIELDFARE_APP_DATA_PATH": data.path],
+                     client: MockLifecycleInferenceClient(),
+                     installer: MockModelInstallerClient(descriptor: .default),
+                     settingsPersistenceEnabled: true,
+                     makeInstaller: { MockModelInstallerClient(descriptor: $0) },
+                     selectionStore: store)
+        }
+        let model = launch(fixture.store)
+        await model.selectModel(.qwen36)
+        await model.selectModelLocation(parent, intent: .download)
+        let custom = parent.appendingPathComponent("qwen36.gturbo").path
+        #expect(model.modelPathText == custom)
+        #expect(!model.visionRuntimeEnabled)
+
+        let relaunched = launch(fixture.store)
+        #expect(relaunched.installDescriptor == .qwen36)
+        #expect(relaunched.modelPathText == custom)
+
+        await relaunched.selectModel(.default)
+        #expect(relaunched.modelPathText == data.appendingPathComponent("gemma4.gturbo").path)
+        #expect(relaunched.visionRuntimeEnabled)
+        await relaunched.selectModel(.qwen36)
+        #expect(relaunched.modelPathText == custom)
+
+        // The environment names another model than the one last used.
+        let overridden = launch(SelectionStoreFixture(environment: "inkling2", stored: "qwen36").store)
+        #expect(overridden.installDescriptor == .inkling2)
+        #expect(!overridden.supportsExpertPrefetch)
     }
 
     @MainActor

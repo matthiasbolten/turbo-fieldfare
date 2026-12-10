@@ -47,11 +47,36 @@ public struct AppDiagnostics: Equatable, Sendable {
     public var generatedTokens: Int
     public var stopReason: AppStopReason
     public var promptTokenCount: Int?
+    /// Prompt tokens served from the retained KV instead of prefilled again.
+    /// Nil on the single-prompt path, where nothing is retained.
+    public var cachedPromptTokens: Int?
+    /// Tokens this turn put through prefill. A derivation of the two figures
+    /// beside it (`RawCompletion` computes `promptIds.count -
+    /// cachedPromptTokens`), so comparing it against them cannot fail. Carried
+    /// for reporting, not as evidence.
+    public var computedPrefillTokens: Int?
+    /// Tokens the conversation's KV holds after this turn.
+    public var conversationTokens: Int?
+    /// What this turn added to the KV, in the model's own IDs: the
+    /// continuation-encoded prompt, then the reply the cache kept. Nil on the
+    /// single-prompt path and on any turn that never reached the KV.
+    ///
+    /// Carried as diagnostics because that is the channel the turn's terminal
+    /// event already travels on, and because these are exactly a diagnostic of
+    /// what the turn did — the difference being that this one is also the
+    /// record the conversation is stored as.
+    public var promptTokenIDs: [Int32]?
+    public var generatedTokenIDs: [Int32]?
+    /// A token the model emitted that the KV never took, left for the next turn
+    /// to replay. Stored with the conversation so a reopened one replays it too.
+    public var boundaryTokenIDs: [Int32]?
+    public var boundaryNeedsReplay: Bool?
     public var prefillSeconds: Double?
     public var timeToFirstTokenSeconds: Double?
     public var decodeSeconds: Double
     public var tokensPerSecond: Double
     public var peakMemoryBytes: UInt64?
+    public var visionTowerMappedBytes: UInt64?
     public var runtimeOptions: AppRuntimeOptions
     public var prefill: PrefillExecutionDiagnostics?
     public var runner: AppRunnerDiagnostics?
@@ -61,25 +86,53 @@ public struct AppDiagnostics: Equatable, Sendable {
         return prefillSeconds + timeToFirstTokenSeconds
     }
 
+    public var prefillTokensPerSecond: Double? {
+        guard let tokenCount = computedPrefillTokens ?? promptTokenCount,
+              tokenCount > 0,
+              let prefillSeconds,
+              prefillSeconds.isFinite,
+              prefillSeconds > 0 else {
+            return nil
+        }
+        let rate = Double(tokenCount) / prefillSeconds
+        return rate.isFinite ? rate : nil
+    }
+
     public init(generatedTokens: Int,
                 stopReason: AppStopReason,
                 promptTokenCount: Int? = nil,
+                cachedPromptTokens: Int? = nil,
+                computedPrefillTokens: Int? = nil,
+                conversationTokens: Int? = nil,
+                promptTokenIDs: [Int32]? = nil,
+                generatedTokenIDs: [Int32]? = nil,
+                boundaryTokenIDs: [Int32]? = nil,
+                boundaryNeedsReplay: Bool? = nil,
                 prefillSeconds: Double? = nil,
                 timeToFirstTokenSeconds: Double?,
                 decodeSeconds: Double,
                 tokensPerSecond: Double,
                 peakMemoryBytes: UInt64?,
+                visionTowerMappedBytes: UInt64? = nil,
                 runtimeOptions: AppRuntimeOptions,
                 prefill: PrefillExecutionDiagnostics? = nil,
                 runner: AppRunnerDiagnostics? = nil) {
         self.generatedTokens = generatedTokens
         self.stopReason = stopReason
         self.promptTokenCount = promptTokenCount
+        self.cachedPromptTokens = cachedPromptTokens
+        self.computedPrefillTokens = computedPrefillTokens
+        self.conversationTokens = conversationTokens
+        self.promptTokenIDs = promptTokenIDs
+        self.generatedTokenIDs = generatedTokenIDs
+        self.boundaryTokenIDs = boundaryTokenIDs
+        self.boundaryNeedsReplay = boundaryNeedsReplay
         self.prefillSeconds = prefillSeconds
         self.timeToFirstTokenSeconds = timeToFirstTokenSeconds
         self.decodeSeconds = decodeSeconds
         self.tokensPerSecond = tokensPerSecond
         self.peakMemoryBytes = peakMemoryBytes
+        self.visionTowerMappedBytes = visionTowerMappedBytes
         self.runtimeOptions = runtimeOptions
         self.prefill = prefill
         self.runner = runner
@@ -105,6 +158,7 @@ public struct AppTokenEvent: Equatable, Sendable {
 
 public enum AppInferenceEvent: Equatable, Sendable {
     case prefillProgress(done: Int, total: Int)
+    case memorySample
     case token(AppTokenEvent)
     case finished(AppDiagnostics)
     case cancelled(AppDiagnostics)

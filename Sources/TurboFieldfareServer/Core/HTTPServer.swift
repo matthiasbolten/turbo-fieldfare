@@ -6,7 +6,14 @@ import Synchronization
 import TurboFieldfare
 
 public actor TurboFieldfareHTTPServer {
-    public static let maximumBodyBytes = 1_048_576
+    public static let maximumBodyBytes = StreamingChatRequestBody.maximumWireBytes
+    /// Accepted sockets are unbounded otherwise, and each one costs a file
+    /// descriptor plus whatever its half-sent request has staged.
+    public static let maximumConnections = 128
+    /// How long a connection may sit without being read from before it is
+    /// closed. Generous, because it must never interrupt a slow client that is
+    /// still uploading images.
+    public static let idleTimeout = TimeAmount.seconds(120)
 
     private let group: MultiThreadedEventLoopGroup
     private let modelID: String
@@ -14,6 +21,9 @@ public actor TurboFieldfareHTTPServer {
     private let backend: any ServerInferenceBackend
     private let coordinator: ServerCoordinator
     private let heartbeatInterval: TimeAmount
+    private let visionCapability: String
+    private let attachmentRoot: URL
+    private let idleTimeout: TimeAmount
     private let childChannels = ChildChannelRegistry()
     private var channel: Channel?
     private var shutdownTask: Task<Void, any Error>?
@@ -23,6 +33,9 @@ public actor TurboFieldfareHTTPServer {
                 backend: any ServerInferenceBackend,
                 chatDialect: ChatDialect = .gemma,
                 heartbeatInterval: TimeAmount = .seconds(5),
+                visionCapability: String = "missing",
+                attachmentRoot: URL = ServerAttachmentDirectory.root,
+                idleTimeout: TimeAmount = TurboFieldfareHTTPServer.idleTimeout,
                 group: MultiThreadedEventLoopGroup = .init(numberOfThreads: 1)) {
         self.group = group
         self.modelID = modelID
@@ -30,6 +43,10 @@ public actor TurboFieldfareHTTPServer {
         self.backend = backend
         self.coordinator = ServerCoordinator(queueLimit: queueLimit)
         self.heartbeatInterval = heartbeatInterval
+        self.visionCapability = visionCapability
+        self.attachmentRoot = attachmentRoot
+        self.idleTimeout = idleTimeout
+        ServerAttachmentDirectory.sweepAbandoned(in: attachmentRoot)
     }
 
     public func start(port: Int) async throws -> Channel {
@@ -39,21 +56,34 @@ public actor TurboFieldfareHTTPServer {
         let coordinator = self.coordinator
         let heartbeatInterval = self.heartbeatInterval
         let childChannels = self.childChannels
+        let visionCapability = self.visionCapability
+        let attachmentRoot = self.attachmentRoot
+        let idleTimeout = self.idleTimeout
         let bootstrap = ServerBootstrap(group: group)
-            .serverChannelOption(ChannelOptions.backlog, value: 16)
+            // The listen queue is sized to the connection cap so a burst of
+            // connects up to the cap waits for the accept loop instead of
+            // overflowing, which macOS 27 answers with RST (issue #151).
+            .serverChannelOption(
+                ChannelOptions.backlog,
+                value: Int32(TurboFieldfareHTTPServer.maximumConnections))
             .serverChannelOption(ChannelOptions.socketOption(.so_reuseaddr), value: 1)
             .childChannelInitializer { channel in
                 childChannels.insert(channel)
-                return channel.pipeline.configureHTTPServerPipeline(
-                    withPipeliningAssistance: true,
-                    withErrorHandling: true
+                return channel.pipeline.addHandler(
+                    IdleStateHandler(readTimeout: idleTimeout)
                 ).flatMap {
+                    channel.pipeline.configureHTTPServerPipeline(
+                        withPipeliningAssistance: true,
+                        withErrorHandling: true)
+                }.flatMap {
                     channel.pipeline.addHandler(ServerHTTPHandler(
                         modelID: modelID,
                         chatDialect: chatDialect,
                         backend: backend,
                         coordinator: coordinator,
                         heartbeatInterval: heartbeatInterval,
+                        visionCapability: visionCapability,
+                        attachmentRoot: attachmentRoot,
                         childChannels: childChannels))
                 }
             }
@@ -124,9 +154,19 @@ private final class ServerHTTPHandler: ChannelInboundHandler, @unchecked Sendabl
     private let coordinator: ServerCoordinator
     private let heartbeatInterval: TimeAmount
     private let childChannels: ChildChannelRegistry
+    private let visionCapability: String
+    private let attachmentRoot: URL
+    private var bodyParser: StreamingChatRequestBody?
+    private var bodyError: (any Error)?
+    private var receivedBodyBytes = 0
+    /// Past the wire cap the drain toward `.end` is unbounded - a chunked
+    /// stream may never send one - so the request is answered immediately
+    /// and everything after it dropped until the connection closes.
+    private var discardingUntilClose = false
+    /// Requests still producing an answer. A generation reads nothing for as
+    /// long as it runs, so the idle timeout must not close under it.
+    private var inFlightRequests = 0
     private var head: HTTPRequestHead?
-    private var body = ByteBuffer()
-    private var oversized = false
     private var activeTask: Task<Void, Never>?
 
     init(modelID: String,
@@ -134,60 +174,150 @@ private final class ServerHTTPHandler: ChannelInboundHandler, @unchecked Sendabl
          backend: any ServerInferenceBackend,
          coordinator: ServerCoordinator,
          heartbeatInterval: TimeAmount,
+         visionCapability: String,
+         attachmentRoot: URL,
          childChannels: ChildChannelRegistry) {
         self.modelID = modelID
         self.chatDialect = chatDialect
         self.backend = backend
         self.coordinator = coordinator
         self.heartbeatInterval = heartbeatInterval
+        self.visionCapability = visionCapability
+        self.attachmentRoot = attachmentRoot
         self.childChannels = childChannels
+    }
+
+    static let chatCompletionsPath = "/v1/chat/completions"
+
+    static func requestPath(_ head: HTTPRequestHead) -> String {
+        head.uri.split(separator: "?", maxSplits: 1,
+                       omittingEmptySubsequences: false)
+            .first.map(String.init) ?? head.uri
+    }
+
+    static func carriesChatBody(_ head: HTTPRequestHead) -> Bool {
+        head.method == .POST
+            && requestPath(head) == chatCompletionsPath
+            && head.headers.first(name: "content-type")?
+                .lowercased().hasPrefix("application/json") == true
     }
 
     func channelRead(context: ChannelHandlerContext, data: NIOAny) {
         switch unwrapInboundIn(data) {
         case .head(let head):
+            guard !discardingUntilClose else { return }
             self.head = head
-            body.clear()
-            oversized = false
+            // The parser stages inline images to disk, so it is created only
+            // once the request is known to carry a chat body. A body sent
+            // elsewhere is counted and dropped.
+            bodyParser = Self.carriesChatBody(head)
+                ? StreamingChatRequestBody(attachmentRoot: attachmentRoot,
+                                           visionCapability: visionCapability)
+                : nil
+            bodyError = nil
+            receivedBodyBytes = 0
         case .body(var part):
-            if body.readableBytes + part.readableBytes > TurboFieldfareHTTPServer.maximumBodyBytes {
-                oversized = true
-            } else {
-                body.writeBuffer(&part)
-            }
-        case .end:
-            guard let head else { return }
-            self.head = nil
-            if oversized {
-                writeError(context, status: .payloadTooLarge,
-                           OpenAIErrorEnvelope(message: "request body is too large",
-                                               code: "request_too_large"))
+            guard !discardingUntilClose else { return }
+            receivedBodyBytes += part.readableBytes
+            if receivedBodyBytes > StreamingChatRequestBody.maximumWireBytes {
+                // A body already rejected for its own reason keeps it: telling a
+                // client its image was too large is more useful than telling it
+                // the request was, and the drain past the cap is what forces the
+                // answer now.
+                let capError = (bodyError as? ServerRequestError)
+                    ?? ServerRequestError.invalid(
+                        message: "request body is too large",
+                        param: nil, code: "request_too_large")
+                bodyError = nil
+                bodyParser = nil
+                head = nil
+                discardingUntilClose = true
+                writeError(context, status: capError.httpStatus, capError.envelope,
+                           closeAfter: true)
                 return
             }
-            route(head: head, body: body, context: context)
+            guard bodyError == nil else { return }
+            guard let parser = bodyParser else { return }
+            do { try parser.feed(&part) }
+            catch {
+                bodyError = error
+                // Rejection is already certain, so release the staged bytes now.
+                bodyParser = nil
+            }
+        case .end:
+            guard !discardingUntilClose else { return }
+            guard let head else { return }
+            self.head = nil
+            let parser = bodyParser
+            // Cleared on every path below: a retained parser pins its staged
+            // images until the connection closes.
+            bodyParser = nil
+            if let bodyError {
+                self.bodyError = nil
+                if let requestError = bodyError as? ServerRequestError {
+                    writeError(context, status: requestError.httpStatus,
+                               requestError.envelope)
+                } else {
+                    writeError(context, status: .badRequest,
+                               OpenAIErrorEnvelope(message: "malformed JSON request",
+                                                   code: "invalid_json"))
+                }
+                return
+            }
+            do {
+                let parsed = try parser?.finish()
+                    ?? ParsedChatRequestBody(json: Data(), stagedImages: [:], lease: nil)
+                route(head: head, body: parsed, context: context)
+            } catch let error as ServerRequestError {
+                writeError(context, status: error.httpStatus, error.envelope)
+            } catch {
+                writeError(context, status: .badRequest,
+                           OpenAIErrorEnvelope(message: "malformed JSON request",
+                                               code: "invalid_json"))
+            }
         }
+    }
+
+
+    func userInboundEventTriggered(context: ChannelHandlerContext, event: Any) {
+        if event is IdleStateHandler.IdleStateEvent, inFlightRequests == 0 {
+            context.close(promise: nil)
+            return
+        }
+        context.fireUserInboundEventTriggered(event)
     }
 
     func channelInactive(context: ChannelHandlerContext) {
         activeTask?.cancel()
         activeTask = nil
+        // Frees the staged images of a request abandoned mid-body.
+        bodyParser = nil
+        bodyError = nil
+        head = nil
         childChannels.remove(context.channel)
         context.fireChannelInactive()
     }
 
     private func route(head: HTTPRequestHead,
-                       body: ByteBuffer,
+                       body: ParsedChatRequestBody,
                        context: ChannelHandlerContext) {
-        switch (head.method, head.uri) {
+        let path = head.uri.split(separator: "?", maxSplits: 1,
+                                  omittingEmptySubsequences: false).first.map(String.init) ?? head.uri
+        switch (head.method, path) {
         case (.GET, "/health"):
-            writeJSON(context, status: .ok, object: ["status": "ok"])
+            writeJSON(context, status: .ok, object: [
+                "status": "ok",
+                "vision": visionCapability,
+            ])
         case (.GET, "/v1/models"):
             let response = OpenAIModelList(
                 object: "list",
                 data: [.init(id: modelID,
                              object: "model",
                              created: 0,
-                             ownedBy: "turbofieldfare")])
+                             ownedBy: "turbofieldfare",
+                             capabilities: visionCapability == "ready"
+                                ? ["text", "image"] : ["text"])])
             writeCodable(context, status: .ok, response)
         case (.POST, "/v1/chat/completions"):
             guard head.headers.first(name: "content-type")?
@@ -209,17 +339,21 @@ private final class ServerHTTPHandler: ChannelInboundHandler, @unchecked Sendabl
         }
     }
 
-    private func handleCompletion(body: ByteBuffer,
+    private func handleCompletion(body: ParsedChatRequestBody,
                                   context: ChannelHandlerContext) {
         do {
-            let bytes = body.getBytes(at: body.readerIndex, length: body.readableBytes) ?? []
-            let decoded = try JSONDecoder().decode(OpenAIChatRequest.self, from: Data(bytes))
-            let request = try OpenAIRequestValidator.validate(decoded, modelID: modelID,
-                                                              dialect: chatDialect)
+            let decoded = try JSONDecoder().decode(OpenAIChatRequest.self, from: body.json)
+            let request = try OpenAIRequestValidator.validate(
+                decoded,
+                modelID: modelID,
+                dialect: chatDialect,
+                preStagedImages: body.stagedImages,
+                attachmentLease: body.lease)
             let responseID = "chatcmpl-" + UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
             let created = Int(Date().timeIntervalSince1970)
             let contextBox = SendableContext(context)
             let streamState = StreamState()
+            let phaseState = RequestPhaseState()
             let startStream: @Sendable () -> Void = {
                 guard request.stream,
                       streamState.start(eventLoop: contextBox.value.eventLoop,
@@ -227,43 +361,77 @@ private final class ServerHTTPHandler: ChannelInboundHandler, @unchecked Sendabl
                                         ping: {
                           self.writeHeartbeat(contextBox.value)
                       }) else { return }
-                self.beginStream(contextBox.value)
-                self.writeStreamChunk(
+                let future = self.beginStream(
                     contextBox.value,
                     self.chunk(id: responseID, created: created,
                                delta: ["role": "assistant"],
                                finishReason: nil))
+                streamState.setStartFuture(future)
             }
+            let onQueued: @Sendable () -> Void = {
+                phaseState.set("queued")
+                ServerLog.queued(id: responseID)
+                startStream()
+            }
+            inFlightRequests += 1
             activeTask = childChannels.startTask {
                 defer { streamState.stop() }
-                do {
-                    let completion = try await self.coordinator.run(onQueued: startStream) {
-                        startStream()
-                        return try await self.backend.generate(request) { event in
-                            guard request.stream else { return }
-                            switch event {
-                            case .content(let text):
-                                self.writeStreamChunk(
-                                    contextBox.value,
-                                    self.chunk(id: responseID, created: created,
-                                               delta: ["content": text],
-                                               finishReason: nil))
-                            case .reasoning(let text):
-                                self.writeStreamChunk(
-                                    contextBox.value,
-                                    self.chunk(id: responseID, created: created,
-                                               delta: ["reasoning_content": text],
-                                               finishReason: nil))
-                            case .toolCall(let call):
-                                self.writeToolCall(contextBox.value,
-                                                   id: responseID,
-                                                   created: created,
-                                                   toolIndex: streamState.nextToolIndex(),
-                                                   call: call)
-                            }
-                        }
+                // Back on the event loop, where `inFlightRequests` lives. The hop
+                // also orders this after the assignment above, which is still
+                // executing in this same event-loop tick.
+                defer {
+                    contextBox.value.eventLoop.execute {
+                        self.inFlightRequests -= 1
                     }
+                }
+                let started = ContinuousClock.now
+                ServerLog.accepted(id: responseID, streaming: request.stream)
+                do {
+                    let completion = try await self.coordinator.runPreparing(
+                        onQueued: onQueued,
+                        prepare: {
+                            let prepared = try await self.backend.prepare(request)
+                            phaseState.set("prepared")
+                            ServerLog.prepared(id: responseID,
+                                               promptTokens: prepared.promptTokenCount)
+                            return prepared
+                        },
+                        operation: { prepared in
+                            try Task.checkCancellation()
+                            startStream()
+                            try await streamState.waitUntilStarted()
+                            try Task.checkCancellation()
+                            phaseState.set("generating")
+                            ServerLog.generating(id: responseID)
+                            return try await self.backend.generate(prepared) { event in
+                                guard request.stream else { return }
+                                switch event {
+                                case .content(let text):
+                                    self.writeStreamChunk(
+                                        contextBox.value,
+                                        self.chunk(id: responseID, created: created,
+                                                   delta: ["content": text],
+                                                   finishReason: nil))
+                                case .reasoning(let text):
+                                    self.writeStreamChunk(
+                                        contextBox.value,
+                                        self.chunk(id: responseID, created: created,
+                                                   delta: ["reasoning_content": text],
+                                                   finishReason: nil))
+                                case .toolCall(let call):
+                                    self.writeToolCall(contextBox.value,
+                                                       id: responseID,
+                                                       created: created,
+                                                       toolIndex: streamState.nextToolIndex(),
+                                                       call: call)
+                                }
+                            }
+                    })
+                    ServerLog.completed(id: responseID,
+                                        duration: started.duration(to: .now),
+                                        completion: completion)
                     if request.stream {
+                        streamState.stop()
                         self.finishStream(contextBox.value,
                                           id: responseID,
                                           created: created,
@@ -276,14 +444,18 @@ private final class ServerHTTPHandler: ChannelInboundHandler, @unchecked Sendabl
                                              completion: completion)
                     }
                 } catch {
+                    streamState.stop()
                     self.handleAsyncError(error,
                                           context: contextBox.value,
-                                          stream: streamState.isStarted)
+                                          id: responseID,
+                                          phase: phaseState.value,
+                                          stream: streamState.isStarted,
+                                          started: started)
                 }
             }
         } catch let error as ServerRequestError {
             writeError(context,
-                       status: error == .unknownModel ? .notFound : .badRequest,
+                       status: error.httpStatus,
                        error.envelope)
         } catch {
             writeError(context, status: .badRequest,
@@ -325,18 +497,35 @@ private final class ServerHTTPHandler: ChannelInboundHandler, @unchecked Sendabl
         writeJSON(context, status: .ok, object: object)
     }
 
-    private func beginStream(_ context: ChannelHandlerContext) {
+    private func beginStream(
+        _ context: ChannelHandlerContext,
+        _ initialChunk: [String: Any]
+    ) -> EventLoopFuture<Void> {
+        guard let data = try? JSONSerialization.data(withJSONObject: initialChunk) else {
+            return context.eventLoop.makeFailedFuture(ServerRequestError.invalid(
+                message: "stream response could not be encoded",
+                param: nil,
+                code: "internal_error"))
+        }
         var headers = HTTPHeaders()
         headers.add(name: "content-type", value: "text/event-stream")
         headers.add(name: "cache-control", value: "no-cache")
         headers.add(name: "connection", value: "keep-alive")
         let head = HTTPResponseHead(version: .http1_1, status: .ok, headers: headers)
         let contextBox = SendableContext(context)
+        let promise = context.eventLoop.makePromise(of: Void.self)
         context.eventLoop.execute {
             contextBox.value.write(self.wrapOutboundOut(.head(head)),
                 promise: nil)
-            contextBox.value.flush()
+            var buffer = contextBox.value.channel.allocator.buffer(capacity: data.count + 8)
+            buffer.writeString("data: ")
+            buffer.writeBytes(data)
+            buffer.writeString("\n\n")
+            contextBox.value.writeAndFlush(
+                self.wrapOutboundOut(.body(.byteBuffer(buffer))),
+                promise: promise)
         }
+        return promise.futureResult
     }
 
     private func writeToolCall(_ context: ChannelHandlerContext,
@@ -431,35 +620,74 @@ private final class ServerHTTPHandler: ChannelInboundHandler, @unchecked Sendabl
 
     private func handleAsyncError(_ error: Error,
                                   context: ChannelHandlerContext,
-                                  stream: Bool) {
-        if stream {
-            let contextBox = SendableContext(context)
-            context.eventLoop.execute {
-                contextBox.value.close(promise: nil)
+                                  id: String,
+                                  phase: String,
+                                  stream: Bool,
+                                  started: ContinuousClock.Instant) {
+        let primary = requestPrimaryError(error)
+        let envelope: OpenAIErrorEnvelope
+        let status: HTTPResponseStatus
+        if let requestError = primary as? ServerRequestError {
+            status = requestError.httpStatus
+            envelope = requestError.envelope
+        } else {
+            status = .internalServerError
+            envelope = OpenAIErrorEnvelope(
+                message: "generation failed; see TurboFieldfareServer stderr",
+                code: "internal_error",
+                type: "server_error")
+        }
+        if primary is CancellationError {
+            if error is RequestCompletionFailure {
+                // Cancellation classification must not erase cleanup failure.
+                ServerLog.failed(id: id, phase: phase, status: status.code, error: error)
             }
+            // Not a failure, and not silence either: without a terminal line the
+            // request's last record stayed `generating` forever, so a reader could
+            // not tell running from abandoned from crashed.
+            ServerLog.cancelled(id: id, phase: phase,
+                                duration: started.duration(to: .now))
+        } else {
+            ServerLog.failed(id: id, phase: phase, status: status.code, error: error)
+        }
+        if stream {
+            finishStreamWithError(context, envelope: envelope)
             return
         }
-        if let requestError = error as? ServerRequestError {
-            let status: HTTPResponseStatus = requestError == .queueFull ? .tooManyRequests : .badRequest
-            writeError(context, status: status, requestError.envelope)
-        } else {
-            writeError(context, status: .internalServerError,
-                       OpenAIErrorEnvelope(message: "generation failed",
-                                           code: "internal_error"))
+        writeError(context, status: status, envelope)
+    }
+
+    private func finishStreamWithError(_ context: ChannelHandlerContext,
+                                       envelope: OpenAIErrorEnvelope) {
+        guard let data = try? JSONEncoder().encode(envelope) else { return }
+        let contextBox = SendableContext(context)
+        context.eventLoop.execute {
+            guard contextBox.value.channel.isActive else { return }
+            var buffer = contextBox.value.channel.allocator.buffer(
+                capacity: data.count + 32)
+            buffer.writeString("data: ")
+            buffer.writeBytes(data)
+            buffer.writeString("\n\ndata: [DONE]\n\n")
+            contextBox.value.write(
+                self.wrapOutboundOut(.body(.byteBuffer(buffer))), promise: nil)
+            contextBox.value.writeAndFlush(
+                self.wrapOutboundOut(.end(nil)), promise: nil)
         }
     }
 
     private func writeCodable<T: Encodable>(_ context: ChannelHandlerContext,
                                             status: HTTPResponseStatus,
-                                            _ value: T) {
+                                            _ value: T,
+                                            closeAfter: Bool = false) {
         guard let data = try? JSONEncoder().encode(value) else { return }
-        writeData(context, status: status, data: data)
+        writeData(context, status: status, data: data, closeAfter: closeAfter)
     }
 
     private func writeError(_ context: ChannelHandlerContext,
                             status: HTTPResponseStatus,
-                            _ error: OpenAIErrorEnvelope) {
-        writeCodable(context, status: status, error)
+                            _ error: OpenAIErrorEnvelope,
+                            closeAfter: Bool = false) {
+        writeCodable(context, status: status, error, closeAfter: closeAfter)
     }
 
     private func writeJSON(_ context: ChannelHandlerContext,
@@ -471,19 +699,39 @@ private final class ServerHTTPHandler: ChannelInboundHandler, @unchecked Sendabl
 
     private func writeData(_ context: ChannelHandlerContext,
                            status: HTTPResponseStatus,
-                           data: Data) {
+                           data: Data,
+                           closeAfter: Bool = false) {
         let contextBox = SendableContext(context)
         context.eventLoop.execute {
             var headers = HTTPHeaders()
             headers.add(name: "content-type", value: "application/json")
             headers.add(name: "content-length", value: "\(data.count)")
+            if closeAfter {
+                headers.add(name: "connection", value: "close")
+            }
             contextBox.value.write(self.wrapOutboundOut(.head(
                 HTTPResponseHead(version: .http1_1, status: status, headers: headers))),
                 promise: nil)
             var buffer = contextBox.value.channel.allocator.buffer(capacity: data.count)
             buffer.writeBytes(data)
             contextBox.value.write(self.wrapOutboundOut(.body(.byteBuffer(buffer))), promise: nil)
-            contextBox.value.writeAndFlush(self.wrapOutboundOut(.end(nil)), promise: nil)
+            if closeAfter {
+                let promise = contextBox.value.eventLoop.makePromise(of: Void.self)
+                let channel = contextBox.value.channel
+                promise.futureResult.whenComplete { _ in
+                    // Lingering close: an immediate close RSTs away the very
+                    // response that explains the rejection while the client's
+                    // remaining bytes are still in flight. The grace is a hard
+                    // bound - a client that streams past it is cut off with its
+                    // response undelivered, which is on the client.
+                    _ = channel.eventLoop.scheduleTask(in: .seconds(2)) {
+                        channel.close(promise: nil)
+                    }
+                }
+                contextBox.value.writeAndFlush(self.wrapOutboundOut(.end(nil)), promise: promise)
+            } else {
+                contextBox.value.writeAndFlush(self.wrapOutboundOut(.end(nil)), promise: nil)
+            }
         }
     }
 
@@ -529,6 +777,27 @@ private final class ServerHTTPHandler: ChannelInboundHandler, @unchecked Sendabl
     }
 }
 
+/// The one mapping from a request rejection to its wire status. Every write
+/// site derives the status from here, so a new resource-limit code cannot
+/// return 400 at one site and 413 at another.
+private extension ServerRequestError {
+    var httpStatus: HTTPResponseStatus {
+        switch self {
+        case .unknownModel:
+            .notFound
+        case .queueFull:
+            .tooManyRequests
+        case .invalid(_, _, let code):
+            switch code {
+            case "request_too_large", "image_too_large", "too_many_images":
+                .payloadTooLarge
+            default:
+                .badRequest
+            }
+        }
+    }
+}
+
 private final class ChildChannelRegistry: Sendable {
     private struct State {
         var channels: [ObjectIdentifier: Channel] = [:]
@@ -538,9 +807,13 @@ private final class ChildChannelRegistry: Sendable {
 
     private let state = Mutex(State())
 
+    /// Registers a connection, or closes it because the server is shutting
+    /// down or already at its connection cap.
     func insert(_ channel: Channel) {
         let shouldClose = state.withLock {
-            guard !$0.shuttingDown else { return true }
+            guard !$0.shuttingDown,
+                  $0.channels.count < TurboFieldfareHTTPServer.maximumConnections
+            else { return true }
             $0.channels[ObjectIdentifier(channel)] = channel
             return false
         }
@@ -606,11 +879,22 @@ private final class SendableContext: @unchecked Sendable {
     }
 }
 
+private final class RequestPhaseState: Sendable {
+    private let state = Mutex("accepted")
+
+    var value: String { state.withLock { $0 } }
+
+    func set(_ value: String) {
+        state.withLock { $0 = value }
+    }
+}
+
 private final class StreamState: @unchecked Sendable {
     private let lock = NSLock()
     private var started = false
     private var stopped = false
     private var heartbeat: RepeatedTask?
+    private var startFuture: EventLoopFuture<Void>?
     private var toolIndex = 0
 
     var isStarted: Bool {
@@ -624,6 +908,7 @@ private final class StreamState: @unchecked Sendable {
             guard !started else { return false }
             started = true
             stopped = false
+            startFuture = nil
             heartbeat = eventLoop.scheduleRepeatedTask(
                 initialDelay: interval,
                 delay: interval) { [weak self] _ in
@@ -631,6 +916,17 @@ private final class StreamState: @unchecked Sendable {
                     ping()
                 }
             return true
+        }
+    }
+
+    func setStartFuture(_ future: EventLoopFuture<Void>) {
+        lock.withLock { startFuture = future }
+    }
+
+    func waitUntilStarted() async throws {
+        let future = lock.withLock { startFuture }
+        if let future {
+            try await future.get()
         }
     }
 

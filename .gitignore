@@ -14,6 +14,7 @@ xcuserdata/
 .DS_Store
 
 # Build artifacts
+/dist/
 *.o
 *.a
 *.dylib
@@ -41,7 +42,7 @@ Model/
 # Logs / scratch
 *.log
 benchmark-results/
-scratch/
+/scratch
 tmp/
 
 # Python
