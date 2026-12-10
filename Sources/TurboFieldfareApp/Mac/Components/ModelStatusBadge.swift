@@ -48,7 +48,7 @@ struct ModelPickerMenu: View {
                 }
             }
         } label: {
-            Text(model.installDescriptor.displayName)
+            Text(model.installDescriptor.shortName)
                 .font(.callout.weight(.semibold))
                 .lineLimit(1)
         }

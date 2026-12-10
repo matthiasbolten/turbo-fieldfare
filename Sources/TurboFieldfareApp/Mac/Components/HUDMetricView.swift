@@ -19,6 +19,8 @@ struct HUDMetricView: View {
                 .textCase(.uppercase)
                 .foregroundStyle(.secondary)
         }
+        // A clipped figure is wrong; the status text beside it can truncate.
+        .fixedSize()
         .frame(minWidth: 56)
         // One element, so the driver reads the figure by its identifier.
         .accessibilityElement(children: .combine)

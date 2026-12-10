@@ -44,17 +44,20 @@ struct ExistingModelSelectionView: View {
                 .accessibilityIdentifier(.modelReviewPicker)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .frame(height: min(CGFloat(review.candidates.count) * 94, 200))
+            .frame(height: min(CGFloat(review.candidates.count) * 94, 260))
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     if let selected {
                         VStack(alignment: .leading, spacing: 8) {
                             Text("Text model").font(.headline)
                             Text(selected.textURL.path).textSelection(.enabled)
-                            Text("Vision pack").font(.headline)
-                            Text(selected.visionURL.path).textSelection(.enabled)
+                            if selected.supportsImages {
+                                Text("Vision pack").font(.headline)
+                                Text(selected.visionURL.path).textSelection(.enabled)
+                            }
                             Text(selected.visionSummary)
-                                .foregroundStyle(selected.visionStatus == .complete ? Color.secondary : Color.orange)
+                                .foregroundStyle(selected.visionStatus == .complete || !selected.supportsImages
+                                                 ? Color.secondary : Color.orange)
                         }
                         .font(.caption)
                         .fixedSize(horizontal: false, vertical: true)

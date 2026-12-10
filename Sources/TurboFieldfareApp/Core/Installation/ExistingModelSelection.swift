@@ -7,6 +7,8 @@ public struct ExistingModelCandidate: Identifiable, Equatable, Sendable {
     public let textStatus: AppModelInstallationStatus
     public let visionURL: URL
     public let visionStatus: AppVisionPackInstallationStatus
+    /// False for a model family that has no vision pack to look for.
+    public let supportsImages: Bool
     public var canSelect: Bool { textStatus == .complete }
 
     public var textSummary: String {
@@ -18,7 +20,8 @@ public struct ExistingModelCandidate: Identifiable, Equatable, Sendable {
     }
 
     public var visionSummary: String {
-        switch visionStatus {
+        guard supportsImages else { return "Text only — image input is available for Gemma 4 only" }
+        return switch visionStatus {
         case .complete: "Image support ready"
         case .missing: "Text only — no matching vision pack found"
         case .partial(let reason): "Text only — vision pack is invalid or incompatible: \(reason)"
@@ -69,9 +72,12 @@ public enum ExistingModelSelection {
 
     public static func candidate(at textURL: URL) throws -> ExistingModelCandidate {
         let textURL = AppModelLocation.canonicalURL(textURL)
+        // An unreadable manifest keeps the pack check; its text status already says why.
+        let family = (try? ManifestReader.peekFamily(directoryURL: textURL)) ?? .gemma4
         return ExistingModelCandidate(textURL: textURL,
                                       textStatus: AppModelInstallationProbe.status(at: textURL),
                                       visionURL: try VisionPackLocation.companionURL(forTextModel: textURL),
-                                      visionStatus: AppVisionPackInstallationProbe.status(at: textURL))
+                                      visionStatus: AppVisionPackInstallationProbe.status(at: textURL),
+                                      supportsImages: family == .gemma4)
     }
 }

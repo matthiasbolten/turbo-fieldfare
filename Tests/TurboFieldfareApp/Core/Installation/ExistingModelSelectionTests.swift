@@ -66,6 +66,23 @@ import TurboFieldfare
         #expect(review.candidates.last?.canSelect == false)
     }
 
+    @MainActor @Test(arguments: [ModelFamily.gemma4, .qwen36, .inkling2, .qwen4])
+    func onlyGemmaIsOfferedAVisionPack(family: ModelFamily) throws {
+        let root = try root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let text = try fixture(in: root, name: "model")
+        let manifest = text.appendingPathComponent("manifest.json")
+        var json = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: manifest)) as? [String: Any])
+        var arch = try #require(json["arch"] as? [String: Any])
+        arch["family"] = family.rawValue
+        json["arch"] = arch
+        try JSONSerialization.data(withJSONObject: json).write(to: manifest)
+        #expect(try ManifestReader.peekFamily(directoryURL: text) == family)
+        let candidate = try #require(ExistingModelSelection.inspect(root).candidates.first)
+        #expect(candidate.supportsImages == (family == .gemma4))
+        #expect(candidate.visionSummary.contains("no matching vision pack") == (family == .gemma4))
+    }
+
     @MainActor @Test func brokenAliasDoesNotHideAValidSiblingModel() throws {
         let root = try root()
         defer { try? FileManager.default.removeItem(at: root) }

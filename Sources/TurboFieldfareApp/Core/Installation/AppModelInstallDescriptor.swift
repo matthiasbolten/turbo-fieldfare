@@ -8,6 +8,8 @@ public struct AppModelInstallDescriptor: Equatable, Sendable, Identifiable {
     /// as the basename of the installed `.gturbo` directory.
     public let id: String
     public let displayName: String
+    /// For the status strip, which shares its row with the live figures.
+    public let shortName: String
     public let repoID: String
     public let revision: String
     public let sourceIndexSHA256: String
@@ -20,6 +22,7 @@ public struct AppModelInstallDescriptor: Equatable, Sendable, Identifiable {
     /// descriptors; the shipped descriptors set it explicitly.
     public init(id: String? = nil,
                 displayName: String,
+                shortName: String? = nil,
                 repoID: String,
                 revision: String,
                 sourceIndexSHA256: String,
@@ -29,6 +32,7 @@ public struct AppModelInstallDescriptor: Equatable, Sendable, Identifiable {
                 reserveBytes: UInt64) {
         self.id = id ?? repoID.replacingOccurrences(of: "/", with: "--")
         self.displayName = displayName
+        self.shortName = shortName ?? displayName
         self.repoID = repoID
         self.revision = revision
         self.sourceIndexSHA256 = sourceIndexSHA256
@@ -45,6 +49,7 @@ public struct AppModelInstallDescriptor: Equatable, Sendable, Identifiable {
     public static let `default` = AppModelInstallDescriptor(
         id: "gemma4",
         displayName: "Gemma 4 26B-A4B IT 4-bit",
+        shortName: "Gemma 4 26B",
         repoID: "mlx-community/gemma-4-26b-a4b-it-4bit",
         revision: "0d77464eeb233a2da68ebf9d7dc4edaac7db956d",
         sourceIndexSHA256: "bf198c9f5ea6462addca1966e5dd669c407537a876e82cf06db9084c5c850b13",
@@ -66,6 +71,7 @@ public struct AppModelInstallDescriptor: Equatable, Sendable, Identifiable {
     public static let qwen36 = AppModelInstallDescriptor(
         id: "qwen36",
         displayName: "Qwen3.6 35B-A3B 4-bit",
+        shortName: "Qwen3.6 35B",
         repoID: "mlx-community/Qwen3.6-35B-A3B-4bit",
         revision: "38740b847e4cb78f352aba30aa41c76e08e6eb46",
         sourceIndexSHA256: "0b28df60e33753a14e816d3b31577ae2c93884c58430a4a6de6ae9ea483842ea",
@@ -78,6 +84,7 @@ public struct AppModelInstallDescriptor: Equatable, Sendable, Identifiable {
     public static let inkling2 = AppModelInstallDescriptor(
         id: "inkling2",
         displayName: "Inkling 2 Mini 4-bit",
+        shortName: "Inkling 2 Mini",
         repoID: "mlx-community/Inkling-2-Mini-4bit",
         revision: "9c0e2960609ba7cb40daf92c6f7bf8ed56e1dd62",
         sourceIndexSHA256: "6e2d0fbb83f4ec2488f22f521e57855375ea93b473a704da10871398f952d9f5",
@@ -90,6 +97,7 @@ public struct AppModelInstallDescriptor: Equatable, Sendable, Identifiable {
     public static let qwen4 = AppModelInstallDescriptor(
         id: "qwen4",
         displayName: "Qwen4 35B-A3B 4-bit",
+        shortName: "Qwen4 35B",
         repoID: "mlx-community/Qwen4-35B-A3B-4bit-text",
         revision: "a273992c21ffb7ce7fdfd67c360a6497d5bb364f",
         sourceIndexSHA256: "189aef351de2337359ca5f46db86de309162ced960caa1d306a557ce14d20ac2",
