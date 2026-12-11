@@ -1,0 +1,370 @@
+{
+ "reference": "mlx-lm e2b5bbd (PR #2086), mlx 0.32.5, transformers chat template of the pinned pack",
+ "add_generation_prompt": true,
+ "add_special_tokens": false,
+ "image_token": "<|unused_200054|>",
+ "image_token_id": 200054,
+ "note": "splice() casts the image rows to the dtype of the text embeddings after embed_norm (BF16 in mlx-lm) before replacing them.",
+ "cases": [
+  {
+   "name": "no-image",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Describe a fieldfare."
+    }
+   ],
+   "image_sizes_hw": [],
+   "image_tokens": [],
+   "rendered": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>Describe a fieldfare.<|end_message|>",
+   "expanded": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>Describe a fieldfare.<|end_message|>",
+   "input_ids": [
+    200002,
+    200004,
+    34182,
+    279,
+    154554,
+    150628,
+    25,
+    220,
+    15,
+    13,
+    24,
+    200010,
+    200000,
+    200004,
+    30777,
+    39891,
+    149878,
+    150646,
+    33117,
+    13,
+    200010
+   ],
+   "image_positions": []
+  },
+  {
+   "name": "one-image",
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "What is in this picture?"
+      },
+      {
+       "type": "image"
+      }
+     ]
+    }
+   ],
+   "image_sizes_hw": [
+    [
+     80,
+     120
+    ]
+   ],
+   "image_tokens": [
+    6
+   ],
+   "rendered": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>What is in this picture?<|end_message|><|message_user|><|content_image|><|unused_200054|><|end_message|>",
+   "expanded": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>What is in this picture?<|end_message|><|message_user|><|content_image|><|unused_200054|><|unused_200054|><|unused_200054|><|unused_200054|><|unused_200054|><|unused_200054|><|end_message|>",
+   "input_ids": [
+    200002,
+    200004,
+    34182,
+    279,
+    154554,
+    150628,
+    25,
+    220,
+    15,
+    13,
+    24,
+    200010,
+    200000,
+    200004,
+    1775,
+    149884,
+    149881,
+    149928,
+    156862,
+    30,
+    200010,
+    200000,
+    200005,
+    200054,
+    200054,
+    200054,
+    200054,
+    200054,
+    200054,
+    200010
+   ],
+   "image_positions": [
+    23,
+    24,
+    25,
+    26,
+    27,
+    28
+   ]
+  },
+  {
+   "name": "image-first",
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "image"
+      },
+      {
+       "type": "text",
+       "text": "And this one?"
+      }
+     ]
+    }
+   ],
+   "image_sizes_hw": [
+    [
+     41,
+     41
+    ]
+   ],
+   "image_tokens": [
+    4
+   ],
+   "rendered": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_image|><|unused_200054|><|end_message|><|message_user|><|content_text|>And this one?<|end_message|>",
+   "expanded": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_image|><|unused_200054|><|unused_200054|><|unused_200054|><|unused_200054|><|end_message|><|message_user|><|content_text|>And this one?<|end_message|>",
+   "input_ids": [
+    200002,
+    200004,
+    34182,
+    279,
+    154554,
+    150628,
+    25,
+    220,
+    15,
+    13,
+    24,
+    200010,
+    200000,
+    200005,
+    200054,
+    200054,
+    200054,
+    200054,
+    200010,
+    200000,
+    200004,
+    1790,
+    149928,
+    150011,
+    30,
+    200010
+   ],
+   "image_positions": [
+    14,
+    15,
+    16,
+    17
+   ]
+  },
+  {
+   "name": "two-images",
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "Compare"
+      },
+      {
+       "type": "image"
+      },
+      {
+       "type": "text",
+       "text": "with"
+      },
+      {
+       "type": "image"
+      },
+      {
+       "type": "text",
+       "text": "in one sentence."
+      }
+     ]
+    }
+   ],
+   "image_sizes_hw": [
+    [
+     40,
+     80
+    ],
+    [
+     120,
+     40
+    ]
+   ],
+   "image_tokens": [
+    2,
+    3
+   ],
+   "rendered": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>Compare<|end_message|><|message_user|><|content_image|><|unused_200054|><|end_message|><|message_user|><|content_text|>with<|end_message|><|message_user|><|content_image|><|unused_200054|><|end_message|><|message_user|><|content_text|>in one sentence.<|end_message|>",
+   "expanded": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>Compare<|end_message|><|message_user|><|content_image|><|unused_200054|><|unused_200054|><|end_message|><|message_user|><|content_text|>with<|end_message|><|message_user|><|content_image|><|unused_200054|><|unused_200054|><|unused_200054|><|end_message|><|message_user|><|content_text|>in one sentence.<|end_message|>",
+   "input_ids": [
+    200002,
+    200004,
+    34182,
+    279,
+    154554,
+    150628,
+    25,
+    220,
+    15,
+    13,
+    24,
+    200010,
+    200000,
+    200004,
+    107450,
+    200010,
+    200000,
+    200005,
+    200054,
+    200054,
+    200010,
+    200000,
+    200004,
+    378,
+    200010,
+    200000,
+    200005,
+    200054,
+    200054,
+    200054,
+    200010,
+    200000,
+    200004,
+    256,
+    150011,
+    156021,
+    13,
+    200010
+   ],
+   "image_positions": [
+    18,
+    19,
+    27,
+    28,
+    29
+   ]
+  },
+  {
+   "name": "follow-up",
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "image"
+      },
+      {
+       "type": "text",
+       "text": "What colour is the bird?"
+      }
+     ]
+    },
+    {
+     "role": "assistant",
+     "content": "Brown and grey."
+    },
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "And now this one:"
+      },
+      {
+       "type": "image"
+      }
+     ]
+    }
+   ],
+   "image_sizes_hw": [
+    [
+     40,
+     40
+    ],
+    [
+     80,
+     40
+    ]
+   ],
+   "image_tokens": [
+    1,
+    2
+   ],
+   "rendered": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_image|><|unused_200054|><|end_message|><|message_user|><|content_text|>What colour is the bird?<|end_message|><|message_model|><|content_text|>Brown and grey.<|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>And now this one:<|end_message|><|message_user|><|content_image|><|unused_200054|><|end_message|>",
+   "expanded": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_image|><|unused_200054|><|end_message|><|message_user|><|content_text|>What colour is the bird?<|end_message|><|message_model|><|content_text|>Brown and grey.<|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>And now this one:<|end_message|><|message_user|><|content_image|><|unused_200054|><|unused_200054|><|end_message|>",
+   "input_ids": [
+    200002,
+    200004,
+    34182,
+    279,
+    154554,
+    150628,
+    25,
+    220,
+    15,
+    13,
+    24,
+    200010,
+    200000,
+    200005,
+    200054,
+    200010,
+    200000,
+    200004,
+    1775,
+    161575,
+    149884,
+    149876,
+    158385,
+    30,
+    200010,
+    200001,
+    200004,
+    31895,
+    149880,
+    184343,
+    13,
+    200010,
+    200006,
+    200000,
+    200004,
+    1790,
+    150386,
+    149928,
+    150011,
+    25,
+    200010,
+    200000,
+    200005,
+    200054,
+    200054,
+    200010
+   ],
+   "image_positions": [
+    14,
+    43,
+    44
+   ]
+  }
+ ]
+}

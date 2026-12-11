@@ -141,6 +141,7 @@ let package = Package(
             resources: [
                 .copy("Tokenization/Fixtures"),
                 .copy("Runtime/Vision/Fixtures/images"),
+                .copy("Runtime/Vision/Fixtures/Inkling2"),
             ]
         ),
         .testTarget(

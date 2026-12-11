@@ -1,8 +1,8 @@
 # Plan: Bildeingabe für Inkling 2 Mini
 
 Stand: 2026-12-10 · Basis: Branch `qwen4-support` (`57f5084`) und
-`upstream/main` (`f24e598`, lokaler Stand vom 7.12.). Phase 0 ist umgesetzt,
-die Phasen 1–5 sind offen.
+`upstream/main` (`f24e598`, lokaler Stand vom 7.12.). Die Phasen 0 und 1
+sind umgesetzt, die Phasen 2–5 sind offen.
 Ergänzt [INKLING2_PLAN.md](INKLING2_PLAN.md), der nur Text abdeckt.
 
 ## 1. Entscheidungen
@@ -191,6 +191,72 @@ Skript `Scripts/inkling2/vision_reference.py` (mlx-lm, FP32 und BF16):
 
 **Fertig, wenn** die Skripte reproduzierbar laufen und der Abstand zwischen
 BF16 und FP32 bekannt ist. Er ist der Maßstab für Phase 2.
+
+**Stand (erledigt):** Skripte in [`Scripts/inkling2`](../Scripts/inkling2/README.md),
+Referenz mlx-lm `e2b5bbd` mit mlx 0.32.5. Goldens in
+[`Tests/…/Vision/Fixtures/Inkling2`](../Tests/TurboFieldfare/Core/Runtime/Vision/Fixtures/Inkling2/README.md),
+als Testressource in `Package.swift` eingetragen.
+
+- Toy-Tower (`toy-golden.json`, 130 KB): Breite 128, 2 Layer, 2 Köpfe, Patch 4,
+  Positionsraster 5, Merger auf 48. Zwei Raster mit 2×3 und 3×1 Blöcken, also
+  einmal gestreckte und einmal gestauchte Positionseinbettung. Werte nach
+  Einbettung, `pre_layernorm`, jedem Layer und Merger in FP32. Die Gewichte
+  sind kein Zufall aus einem Seed, sondern ein Hash aus Name und Index
+  (`hashed_tensor`, BF16-genau), damit Swift sie ohne Datei nachbauen kann.
+- Unabhängige Gegenrechnung `vision_numpy_check.py`: NumPy in FP64 nach der
+  Beschreibung in 2.2, ohne MLX und ohne GPU (die Hash-Helfer liegen in
+  `vision_hash.py`). Nicht endliche Werte gelten als Fehler. Größte relative Abweichung zum Golden
+  4,6·10⁻⁷. Vertauschte RoPE-Hälften, falsche Patch-Reihenfolge im Block oder
+  Positionsinterpolation ohne Halbpixel-Versatz fallen mit 0,1 bis 1,9 auf.
+- Vorverarbeitung (`preprocess-golden.json`): ein kleines RGBA-Bild mit
+  Alpha-Verlauf (45×30, eingecheckt, Pixel vollständig im Golden) sowie
+  `natural-alpha`, `natural-square` und `natural-grayscale` aus dem Gemma-Korpus
+  (Hashes und Stichproben). Auffüllwert nach Normierung −1,00784.
+- Prompts (`prompts-golden.json`): ohne Bild, ein Bild nach und vor dem Text,
+  zwei Bilder, Folgefrage mit zweitem Bild. Gerendert, expandiert, Token-IDs und
+  Positionen der Bild-Token. Jedes Bild steht als eigene Nachricht
+  `<|message_user|><|content_image|>…<|end_message|>`, auch mitten im Text.
+- Echter Tower auf drei Ausschnitten von `nasa-pia21216.jpg` (200×200 →
+  25 Token, 330×170 aufgefüllt → 45 Token, 640×480 → 192 Token), einmal wie
+  geladen in BF16, einmal mit FP32-Gewichten. Ergebnisse unter
+  `scratch/inkling2-vision-ref/`. Lädt nur die 422 Tower-Tensoren aus Shard 4,
+  läuft in unter 2 s.
+- Alle vier Teile laufen bitgenau reproduzierbar (zweiter Lauf, Dateien
+  identisch).
+
+Abstand BF16 (mlx-lm) zu FP32: relativer RMS-Fehler über alle Werte, dazu
+am Merger der kleinste Kosinus einer Zeile und der größte relative Fehler
+einer Zeile, `|bf16 − fp32| / |fp32|` je Bild-Token:
+
+| Ausschnitt | Layer 0 | Layer 11 | Layer 22 | Merger | Merger min. Kosinus | Merger max. Zeilenfehler |
+| --- | --- | --- | --- | --- | --- | --- |
+| 200×200 | 0,0080 | 0,0119 | 0,0251 | 0,0332 | 0,9943 | 0,107 |
+| 330×170 | 0,0076 | 0,0148 | 0,0321 | 0,0371 | 0,9956 | 0,094 |
+| 640×480 | 0,0082 | 0,0152 | 0,0359 | 0,0325 | 0,9927 | 0,121 |
+
+**Maßstab für Phase 2:** Am Merger gegen FP32 gemessen, auf denselben drei
+Ausschnitten. Jede Grenze ist etwa das Doppelte des schlechtesten Werts von
+mlx-lm über alle drei Ausschnitte, nicht je Ausschnitt. Für den 330×170-Ausschnitt
+lässt die Zeilengrenze also bis zum 2,6-Fachen seines eigenen Werts zu. Alle
+drei Grenzen gelten zugleich:
+
+- relativer RMS-Fehler ≤ 0,075,
+- kleinster Zeilenkosinus ≥ 0,985,
+- größter Zeilenfehler ≤ 0,24.
+
+Die Zeilengrenze ist nötig, weil RMS und Kosinus einen einzelnen falschen
+Token übersehen (Hinweis aus dem Codex-Review). Eine verdoppelte Zeile im
+640×480-Ausschnitt ergibt RMS 0,058 und Kosinus 0,9927 und bestünde die
+ersten beiden Grenzen; ihr Zeilenfehler ist 0,97. Schon eine um 30 %
+verlängerte Zeile fällt mit 0,30 durch. Ein einzelner Token darf damit
+absichtlich bis knapp 24 % falsch sein. Die Grenzen dienen als
+Regressionsschwelle für diese Ausschnitte und belegen keine ausreichende
+Genauigkeit für beliebige Bilder.
+
+Nach Layer 22 liegen einzelne Zeilen nur bei Kosinus 0,96 bis 0,97 und
+Zeilenfehler bis 0,27, ohne auffällige Norm. Der Merger glättet das wieder.
+Die Zwischenwerte eignen sich deshalb zur Fehlersuche, nicht als harte
+Schwelle.
 
 ### Phase 2 – Pack und Encoder
 
