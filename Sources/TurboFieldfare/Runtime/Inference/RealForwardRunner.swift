@@ -723,7 +723,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                                   onProgress: (Int) -> Void) async throws -> PrefillResult {
         try finishPendingBeforeReuse()
         try prefillChunkState.requireClean(operation: "prefillMultimodal")
-        guard cfg.family == .gemma4 else {
+        guard cfg.family == .gemma4, input.featureLayout == .gemma4 else {
             throw PrefillError.chunkedUnsupported(
                 "image input is only supported for Gemma 4")
         }

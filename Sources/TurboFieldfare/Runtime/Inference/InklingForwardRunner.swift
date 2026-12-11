@@ -402,6 +402,55 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
         return PrefillResult(newPosition: cursor, seed: .logitsWritten)
     }
 
+    /// Rows of `hidden` that a step overwrites after `embed_norm`: image
+    /// features, as mlx-lm's `splice` replaces the image tokens' embeddings.
+    struct RowSplice {
+        let chunkRow: Int
+        let rows: Int
+        let buffer: MTLBuffer
+        let offset: Int
+    }
+
+    /// Chunked prefill with FP32 rows of width `hiddenSize` in place of the
+    /// embeddings of `imageRows` (ranges relative to `tokens`). Attention stays
+    /// causal, as in the reference, so an image may span chunk boundaries.
+    func prefillSpliced(tokens: [Int32],
+                        imageRows: [(range: Range<Int>, buffer: MTLBuffer, offset: Int)],
+                        startPosition: Int,
+                        chunkTokens requested: Int,
+                        into logits: MTLBuffer,
+                        onProgress: (Int) -> Void) async throws -> PrefillResult {
+        var previous = 0
+        for image in imageRows {
+            guard !image.range.isEmpty, image.range.lowerBound >= previous,
+                  image.range.upperBound <= tokens.count,
+                  image.offset >= 0,
+                  image.buffer.length - image.offset >= image.range.count * floatRow else {
+                throw PrefillError.prefillCursorMismatch("image rows do not fit the prompt or their buffer")
+            }
+            previous = image.range.upperBound
+        }
+        let limit = max(1, min(requested, chunkTokens))
+        var done = 0
+        while done < tokens.count {
+            try Task.checkCancellation()
+            let end = min(done + limit, tokens.count)
+            let chunk = done..<end
+            let splices = imageRows.compactMap { image -> RowSplice? in
+                let overlap = image.range.clamped(to: chunk)
+                guard !overlap.isEmpty else { return nil }
+                return RowSplice(chunkRow: overlap.lowerBound - done, rows: overlap.count,
+                                 buffer: image.buffer,
+                                 offset: image.offset + (overlap.lowerBound - image.range.lowerBound) * floatRow)
+            }
+            try await step(tokens: Array(tokens[chunk]), startPosition: startPosition + done,
+                           logits: end == tokens.count ? logits : nil, splices: splices)
+            done = end
+            onProgress(done)
+        }
+        return PrefillResult(newPosition: startPosition + tokens.count, seed: .logitsWritten)
+    }
+
     /// Diagnostics: runs `tokens` through the prefill path in chunks of up
     /// to `chunkTokens` rows and hands `onChunk` the FP16 logits after every
     /// token of each chunk (one row of `vocabSize` values per token, as a
@@ -431,7 +480,7 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
     /// of the last row when `logits` is given. With `everyRow` (a scratch of
     /// one logit row) it writes the logits of every row, row after row.
     private func step(tokens: [Int32], startPosition: Int, logits: MTLBuffer?,
-                      everyRow: MTLBuffer? = nil) async throws {
+                      everyRow: MTLBuffer? = nil, splices: [RowSplice] = []) async throws {
         let rows = tokens.count
         precondition(rows >= 1 && rows <= chunkTokens)
         guard !inconsistent else { throw inconsistentError() }
@@ -467,6 +516,15 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
         }
         kernels.encodeRMSNormHalfToFloat(commandBuffer: cb, x: embHalf, gamma: view(embedNorm),
                                          out: hidden, d: D, rows: rows, eps: eps)
+        if !splices.isEmpty {
+            let blit = try blitEncoder(cb)
+            for splice in splices {
+                precondition(splice.chunkRow >= 0 && splice.chunkRow + splice.rows <= rows)
+                blit.copy(from: splice.buffer, sourceOffset: splice.offset, to: hidden,
+                          destinationOffset: splice.chunkRow * floatRow, size: splice.rows * floatRow)
+            }
+            blit.endEncoding()
+        }
         submit(cb)
 
         var blockCount = 0
@@ -1001,5 +1059,31 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
             }
         }
         if let firstError { throw firstError }
+    }
+}
+
+extension InklingForwardRunner: MultimodalPrefillRunner {
+    /// Image prompts: Inkling 2 features (FP32, `hiddenSize` wide) replace
+    /// the embeddings of their image tokens; everything else is the text
+    /// prefill. Fails closed on features of another family.
+    public func prefillMultimodal(input: MultimodalPrefillInput,
+                                  startPosition: Int,
+                                  outputMode: PrefillOutputMode,
+                                  config: PrefillRuntimeConfig,
+                                  into logits: MTLBuffer,
+                                  onProgress: (Int) -> Void) async throws -> PrefillResult {
+        guard input.featureLayout == .inkling2,
+              input.imageSpans.allSatisfy({ $0.features.hiddenSize == cfg.hiddenSize }) else {
+            throw PrefillError.chunkedUnsupported("these image features are not Inkling 2's")
+        }
+        let tokens = input.embeddingTokenIDs
+        guard !tokens.isEmpty else {
+            return PrefillResult(newPosition: startPosition, seed: .logitsWritten)
+        }
+        return try await prefillSpliced(
+            tokens: tokens,
+            imageRows: input.imageSpans.map { ($0.tokenRange, $0.features.buffer, 0) },
+            startPosition: startPosition, chunkTokens: config.chunkTokens,
+            into: logits, onProgress: onProgress)
     }
 }

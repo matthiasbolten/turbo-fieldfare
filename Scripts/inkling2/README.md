@@ -19,7 +19,8 @@ P=scratch/mlx-lm-venv/bin/python
 F=Tests/TurboFieldfare/Core/Runtime/Vision/Fixtures/Inkling2
 I=Tests/TurboFieldfare/Core/Runtime/Vision/Fixtures/images
 $P -I Scripts/inkling2/vision_reference.py toy $F
-$P -I Scripts/inkling2/vision_reference.py preprocess $F/alpha-gradient-45x30.png $I/natural-alpha.png $I/natural-square.png $I/natural-grayscale.png $F
+$P -I Scripts/inkling2/vision_reference.py alpha-images $F
+$P -I Scripts/inkling2/vision_reference.py preprocess $F/alpha-gradient-45x30.png $I/natural-alpha.png $I/natural-square.png $I/natural-grayscale.png $F/alpha-16bit-24x16.png $F/alpha-associated-24x16.tiff $F
 $P -I Scripts/inkling2/vision_reference.py prompts scratch/inkling2-mlx $F
 $P -I Scripts/inkling2/vision_reference.py tower scratch/inkling2-mlx $I/nasa-pia21216.jpg scratch/inkling2-vision-ref
 $P -I Scripts/inkling2/vision_numpy_check.py $F/toy-golden.json

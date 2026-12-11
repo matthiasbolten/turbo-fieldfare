@@ -12,6 +12,20 @@ public enum VisionImageTokenBudget {
     /// tokens, and one EOI marker.
     public static let markerTokensPerImage = 2
 
+    /// Tokens an image costs besides its image tokens. Gemma: BOI and EOI.
+    /// Inkling 2: its own section, `<|message_user|><|content_image|>` and
+    /// `<|end_message|>`.
+    public static func markerTokensPerImage(for layout: VisionFeatureLayout) -> Int {
+        switch layout {
+        case .gemma4: markerTokensPerImage
+        case .inkling2: 3
+        }
+    }
+
+    public static func maximumTokensPerImage(for layout: VisionFeatureLayout) -> Int {
+        layout.maximumTokensPerImage + markerTokensPerImage(for: layout)
+    }
+
     /// The most tokens a single image can cost, whatever its dimensions. A
     /// caller that has measured the real geometry should use it; one that has
     /// not — the app, deciding whether to accept a drop before anything is
@@ -27,8 +41,10 @@ public enum VisionImageTokenBudget {
     /// encoded before the turn produces a token.
     public static let maximumAttachmentsPerTurn = 32
 
-    public static func imageTokens(softTokenCounts: [Int]) -> Int {
-        softTokenCounts.reduce(0) { $0 + $1 + markerTokensPerImage }
+    public static func imageTokens(softTokenCounts: [Int],
+                                   layout: VisionFeatureLayout = .gemma4) -> Int {
+        let markers = markerTokensPerImage(for: layout)
+        return softTokenCounts.reduce(0) { $0 + $1 + markers }
     }
 
     /// Only the prompt is required to fit. The requested reply is deliberately
@@ -39,19 +55,22 @@ public enum VisionImageTokenBudget {
     /// path would have served.
     public static func requiredTokens(
         softTokenCounts: [Int],
-        textTokens: Int
+        textTokens: Int,
+        layout: VisionFeatureLayout = .gemma4
     ) -> Int {
-        textTokens + imageTokens(softTokenCounts: softTokenCounts)
+        textTokens + imageTokens(softTokenCounts: softTokenCounts, layout: layout)
     }
 
     public static func fits(
         softTokenCounts: [Int],
         textTokens: Int,
-        maxContext: Int
+        maxContext: Int,
+        layout: VisionFeatureLayout = .gemma4
     ) -> Bool {
         requiredTokens(
             softTokenCounts: softTokenCounts,
-            textTokens: textTokens) < maxContext
+            textTokens: textTokens,
+            layout: layout) < maxContext
     }
 
     /// How many images of unknown size can still be accepted, assuming each
@@ -60,7 +79,8 @@ public enum VisionImageTokenBudget {
     /// this only has to be a defensible ceiling rather than an exact one.
     public static func capacity(
         maxContext: Int,
-        reservedTextTokens: Int
+        reservedTextTokens: Int,
+        layout: VisionFeatureLayout = .gemma4
     ) -> Int {
         guard maxContext > 0,
               reservedTextTokens >= 0,
@@ -68,6 +88,6 @@ public enum VisionImageTokenBudget {
             return 0
         }
         let available = maxContext - reservedTextTokens
-        return min(available / maximumTokensPerImage, maximumAttachmentsPerTurn)
+        return min(available / maximumTokensPerImage(for: layout), maximumAttachmentsPerTurn)
     }
 }

@@ -19,17 +19,78 @@ public enum VisionRuntimeError: Error, CustomStringConvertible {
     }
 }
 
+/// How a model family's image features are laid out in `VisionFeatures.buffer`.
+public enum VisionFeatureLayout: Sendable, Equatable {
+    /// Gemma 4: FP16 rows of width 2816, at most 280 per image, each image
+    /// prefilled as its own bidirectional block.
+    case gemma4
+    /// Inkling 2: FP32 rows of width 2304, at most 1,024 per image (the
+    /// preprocessing limit), spliced into the ordinary causal prefill.
+    case inkling2
+
+    public var hiddenSize: Int {
+        switch self {
+        case .gemma4: VisionConfig().textHiddenSize
+        case .inkling2: InklingVisionConfig.inkling2Mini.textHiddenSize
+        }
+    }
+
+    public var bytesPerElement: Int {
+        switch self {
+        case .gemma4: MemoryLayout<Float16>.stride
+        case .inkling2: MemoryLayout<Float>.stride
+        }
+    }
+
+    public var maximumTokensPerImage: Int {
+        switch self {
+        case .gemma4: VisionConfig().maximumPooledTokens
+        case .inkling2: InklingImageGeometry.defaultMaximumTokens
+        }
+    }
+}
+
 public struct VisionFeatures: @unchecked Sendable {
     public let buffer: MTLBuffer
     public let tokenCount: Int
     public let hiddenSize: Int
     public let gpuNanoseconds: UInt64
     public let scratchBytes: Int
-    public let attentionVariant: VisionAttention.Variant
-    public let projectorPath: MPPPrefillInt4QMM.Path
+    /// Gemma's tower only.
+    public let attentionVariant: VisionAttention.Variant?
+    /// Gemma's tower only.
+    public let projectorPath: MPPPrefillInt4QMM.Path?
     public let expertResidencyTransition: VisionExpertResidencyTransition?
     public let preprocessing: VisionPreprocessingReport?
     public var wall: VisionWallBreakdown = .unmeasured
+    public let layout: VisionFeatureLayout
+
+    init(buffer: MTLBuffer, tokenCount: Int, hiddenSize: Int, gpuNanoseconds: UInt64,
+         scratchBytes: Int, attentionVariant: VisionAttention.Variant?,
+         projectorPath: MPPPrefillInt4QMM.Path?,
+         expertResidencyTransition: VisionExpertResidencyTransition?,
+         preprocessing: VisionPreprocessingReport?, wall: VisionWallBreakdown = .unmeasured,
+         layout: VisionFeatureLayout = .gemma4) {
+        self.buffer = buffer
+        self.tokenCount = tokenCount
+        self.hiddenSize = hiddenSize
+        self.gpuNanoseconds = gpuNanoseconds
+        self.scratchBytes = scratchBytes
+        self.attentionVariant = attentionVariant
+        self.projectorPath = projectorPath
+        self.expertResidencyTransition = expertResidencyTransition
+        self.preprocessing = preprocessing
+        self.wall = wall
+        self.layout = layout
+    }
+
+    /// Features of the Inkling 2 tower.
+    public init(inkling output: InklingVisionOutput) {
+        self.init(buffer: output.buffer, tokenCount: output.tokenCount,
+                  hiddenSize: output.hiddenSize, gpuNanoseconds: output.gpuNanoseconds,
+                  scratchBytes: 0, attentionVariant: nil, projectorPath: nil,
+                  expertResidencyTransition: nil, preprocessing: nil, layout: .inkling2)
+    }
 }
 
 /// Splits tower wall time into the buckets that decide whether GPU-time work or

@@ -1,0 +1,124 @@
+import Foundation
+
+/// The prompt of an Inkling 2 conversation with images, as mlx-lm builds it:
+/// the chat template renders each image as its own user section holding one
+/// `<|unused_200054|>`, and the processor repeats that token once per image
+/// token. Image rows replace the embeddings of exactly those tokens.
+public enum InklingMultimodalPromptRenderer {
+    public static let imageTokenID = Int32(200_054)
+    public static var placeholder: String { InklingChatTemplate.imagePlaceholder }
+
+    public struct Tokens: Sendable, Equatable {
+        /// The rendered template, one placeholder per image.
+        public let rendered: String
+        public let tokenIDs: [Int32]
+        /// One range of `imageTokenID`s per image, in prompt order.
+        public let imageRanges: [Range<Int>]
+        public let imageOrder: [UUID]
+    }
+
+    /// Renders and tokenizes `messages`; `imageTokenCounts` gives each
+    /// image's token count (`InklingImageGeometry.tokenCount`).
+    public static func tokens(messages: [MultimodalMessage],
+                              imageTokenCounts: [UUID: Int],
+                              tokenizer: GFTokenizer,
+                              tools: [GFTokenizer.FunctionDefinition] = [],
+                              reasoningEffort: ReasoningEffort = .default) throws -> Tokens {
+        guard tokenizer.dialect == .inkling else {
+            throw GFTokenizerError.invalidChatTemplate("the Inkling image prompt needs the Inkling tokenizer")
+        }
+        let (rendered, order) = try renderTemplate(messages: messages, imageTokenCounts: imageTokenCounts,
+                                                   tools: tools, reasoningEffort: reasoningEffort)
+        let template = tokenizer.encode(rendered, addBOS: false)
+        guard template.filter({ $0 == imageTokenID }).count == order.count else {
+            throw MultimodalPromptRendererError.placeholderMismatch
+        }
+        var ids: [Int32] = []
+        var ranges: [Range<Int>] = []
+        var next = 0
+        for token in template {
+            guard token == imageTokenID else {
+                ids.append(token)
+                continue
+            }
+            let count = imageTokenCounts[order[next]]!
+            ranges.append(ids.count..<(ids.count + count))
+            ids.append(contentsOf: repeatElement(imageTokenID, count: count))
+            next += 1
+        }
+        return Tokens(rendered: rendered, tokenIDs: ids, imageRanges: ranges, imageOrder: order)
+    }
+
+    /// The template text with one placeholder per image, and the images in
+    /// prompt order.
+    static func renderTemplate(messages: [MultimodalMessage], imageTokenCounts: [UUID: Int],
+                               tools: [GFTokenizer.FunctionDefinition],
+                               reasoningEffort: ReasoningEffort) throws -> (String, [UUID]) {
+        guard !messages.isEmpty else { throw MultimodalPromptRendererError.emptyMessages }
+        var order: [UUID] = []
+        let converted = try messages.map { message -> GFTokenizer.Message in
+            var parts: [String] = []
+            for part in message.content {
+                switch part {
+                case .text(let text):
+                    // Typed text must never turn into an image token.
+                    guard !text.contains(placeholder) else {
+                        throw MultimodalPromptRendererError.reservedImageMarker
+                    }
+                    parts.append(text)
+                case .image(let id):
+                    guard message.role == .user else {
+                        throw MultimodalPromptRendererError.imageOutsideUserMessage
+                    }
+                    guard let count = imageTokenCounts[id], count > 0 else {
+                        throw MultimodalPromptRendererError.missingImage(id)
+                    }
+                    order.append(id)
+                    parts.append(placeholder)
+                }
+            }
+            guard !parts.isEmpty || !message.toolCalls.isEmpty else {
+                throw MultimodalPromptRendererError.emptyContent
+            }
+            // Content renders as the template's array content: one section per
+            // part, an empty text part included, even beside tool calls. String
+            // content renders the same except that an empty string beside tool
+            // calls has no section; callers pass that as no parts at all.
+            return GFTokenizer.Message(
+                role: message.role, content: parts.joined(),
+                toolCalls: message.toolCalls, toolCallID: message.toolCallID, name: message.name,
+                textParts: parts.isEmpty ? nil : parts)
+        }
+        guard Set(order).count == order.count else {
+            throw MultimodalPromptRendererError.placeholderMismatch
+        }
+        if let unused = imageTokenCounts.keys.first(where: { !order.contains($0) }) {
+            throw MultimodalPromptRendererError.unexpectedImage(unused)
+        }
+
+        let rendered = try InklingChatTemplate.render(messages: converted, tools: tools,
+                                                      reasoningEffort: reasoningEffort, imageParts: true)
+        return (rendered, order)
+    }
+
+    /// The prefill input: the image tokens keep their id in both streams (it
+    /// is a valid embedding row), and each span carries its tower output.
+    public static func render(messages: [MultimodalMessage],
+                              featuresByID: [UUID: VisionFeatures],
+                              tokenizer: GFTokenizer,
+                              tools: [GFTokenizer.FunctionDefinition] = [],
+                              reasoningEffort: ReasoningEffort = .default) throws -> MultimodalPrefillInput {
+        guard featuresByID.values.allSatisfy({ $0.layout == .inkling2 }) else {
+            throw MultimodalPrefillInputError.featureShapeMismatch
+        }
+        let tokens = try tokens(messages: messages,
+                                imageTokenCounts: featuresByID.mapValues(\.tokenCount),
+                                tokenizer: tokenizer, tools: tools, reasoningEffort: reasoningEffort)
+        return try MultimodalPrefillInput(
+            effectiveTokenIDs: tokens.tokenIDs,
+            embeddingTokenIDs: tokens.tokenIDs,
+            imageSpans: zip(tokens.imageRanges, tokens.imageOrder).map {
+                MultimodalImageSpan(tokenRange: $0, features: featuresByID[$1]!)
+            })
+    }
+}

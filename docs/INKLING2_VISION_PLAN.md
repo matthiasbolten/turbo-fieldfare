@@ -1,13 +1,13 @@
 # Plan: Bildeingabe für Inkling 2 Mini
 
 Stand: 2026-12-10 · Basis: Branch `qwen4-support` (`57f5084`) und
-`upstream/main` (`f24e598`, lokaler Stand vom 7.12.). Die Phasen 0 bis 2
-sind umgesetzt, die Phasen 3–5 sind offen.
+`upstream/main` (`f24e598`, lokaler Stand vom 7.12.). Die Phasen 0 bis 3
+sind umgesetzt, die Phasen 4 und 5 sind offen.
 Ergänzt [INKLING2_PLAN.md](INKLING2_PLAN.md), der nur Text abdeckt.
 
 ## 1. Entscheidungen
 
-Vorschläge; die mit **(offen)** markierten brauchen eine Bestätigung.
+Alle Punkte sind bestätigt (zuletzt die Bildgröße am 11.12.).
 
 | Thema | Vorschlag |
 | --- | --- |
@@ -16,7 +16,7 @@ Vorschläge; die mit **(offen)** markierten brauchen eine Bestätigung.
 | Gewichte | Eigenes Begleit-Pack `inkling2.vision.gturbo` neben dem Textmodell, wie bei Gemma. Das installierte Textpaket bleibt unverändert |
 | Quelle | Gleiche gepinnte Revision wie das Textmodell (`mlx-community/Inkling-2-Mini-4bit`, `9c0e2960…`) |
 | Tower | Eigener Encoder `InklingVisionEncoder` statt Verzweigungen in `VisionRuntime` |
-| Bildgröße | Standardgrenze 1.024 Bild-Token pro Bild, größere Bilder werden verkleinert **(offen, siehe 2.4)** |
+| Bildgröße | Standardgrenze 1.024 Bild-Token pro Bild, größere Bilder werden verkleinert (entschieden 11.12., siehe 2.4) |
 | Hardware | M2 oder neuer, wie beim Gemma-Tower (`supportsFamily(.apple8)`) |
 | Git | Nur lokal: Branch `upstream-merge`, danach `inkling2-vision`; kein Push |
 
@@ -92,9 +92,10 @@ wächst quadratisch. Dazu kommt der Prefill: Der letzte lange Lauf brauchte
 55,3 s für 3.252 Token (M3 Max, 30.11., einschließlich der SHA-256-Prüfung beim
 ersten Zugriff). Damit kosten 1.024 Bild-Token grob 17 s.
 
-Deshalb die Grenze von 1.024 Token. Sie weicht von der Referenz ab, aber nur bei
-Bildern darüber. Der Wert ist eine Annahme und wird in Phase 5 an Screenshots
-mit kleiner Schrift überprüft.
+Deshalb die Grenze von 1.024 Token (entschieden am 11.12.). Sie weicht von der
+Referenz ab, aber nur bei Bildern darüber: Die verkleinern wir, statt sie
+abzulehnen. Der Wert ist eine Annahme und wird in Phase 5 an Screenshots mit
+kleiner Schrift überprüft.
 
 ### 2.5 Was aus Upstream nutzbar ist
 
@@ -381,12 +382,86 @@ mlx-lm in BF16.
   übereinstimmt, auch wenn ein Bild über eine Chunk-Grenze geht,
 - Prompts ohne Bild bitgleiche Logits wie vorher liefern.
 
+**Stand (erledigt):**
+
+- **Vorverarbeitung** `InklingImagePreprocessor` und `InklingImageGeometry`
+  (`Runtime/Vision/Inkling`):
+  - Gedreht und zusammengesetzt wird selbst; ImageIO liefert nur die Pixel.
+    Grund: ImageIO gibt Vorschaubilder mit vormultipliziertem Alpha heraus,
+    aus dem sich die geraden 8-Bit-Farben der Referenz nicht zurückgewinnen
+    lassen. Deshalb wird das volle Bild in Streifen auf eine
+    FP32-Fläche gezeichnet, die geraden Werte exakt zurückgerechnet, die
+    EXIF-Ausrichtung angewandt und mit der Ganzzahlformel der Referenz aufs
+    Schachbrett gesetzt.
+  - Zurückgerechnet wird wie Pillows `convert("RGBA")`: geteilt wird durch
+    das ungerundete Alpha. 16-Bit-Kanäle behalten ihr oberes Byte, Farbe und
+    Alpha getrennt. Vormultiplizierte 8-Bit-Quellen (TIFF mit assoziiertem
+    Alpha) werden abgeschnitten geteilt, `min(255, c·255 / a)`.
+  - Eine bewusste Abweichung: 16-Bit-Graustufen behalten ebenfalls ihr oberes
+    Byte. Pillow begrenzt sie stattdessen auf 255, wodurch solche Bilder fast
+    ganz weiß würden.
+  - Über 1.024 Bild-Tokens wird das Bild verkleinert. Die Größe bestimmt eine
+    Bisektion: das größte Seitenverhältnis-treue Maß, dessen Block-Raster
+    passt. Ein 4000×3000-Foto wird so 1441×1080, also 37×27 = 999 Tokens.
+  - Tests gegen `preprocess-golden.json`: Die zusammengesetzten RGB-Bytes und
+    die normierten Pixel sind für alle sechs Bilder SHA-256-gleich, auch für
+    die mit Transparenz, ein 16-Bit-PNG mit Zwischenwerten im Alpha, ein TIFF
+    mit vormultipliziertem Alpha und das Graustufenbild. Alle acht
+    EXIF-Ausrichtungen liefern dieselben Pixel wie ImageIOs eigene Drehung.
+- **Prompt:** `InklingChatTemplate` rendert mit `imageParts` jedes Bild als
+  eigenen Abschnitt. `InklingMultimodalPromptRenderer` erweitert den
+  Platzhalter auf die Token-Zahl des Bildes.
+  - Für alle sechs Fälle in `prompts-golden.json` ist der Text byte-gleich,
+    mit dem echten Tokenizer auch die Token-IDs und Bildpositionen. Der
+    sechste Fall enthält Tool-Aufrufe: Ein leerer Textteil neben einem Aufruf
+    behält seinen Abschnitt, ein leerer String nicht.
+  - Inhalt wird als Array-Inhalt des Templates gerendert. Ein leerer String
+    neben Tool-Aufrufen muss deshalb als Inhalt ohne Teile ankommen.
+  - Getippte Platzhalter, Bilder außerhalb von Nutzer-Nachrichten, fehlende,
+    doppelte und überzählige Bilder werden abgelehnt.
+- **Features je Familie:** `VisionFeatureLayout` legt Breite, Datentyp und
+  Token-Grenze fest: Gemma 2816 in FP16 und 280 Tokens, Inkling 2304 in FP32
+  und 1.024 Tokens. Danach richten sich `MultimodalPrefillInput` und
+  `VisionImageTokenBudget`; ein Inkling-Bild kostet 3 Tokens zusätzlich.
+  Gemmas Runner lehnt Inkling-Features ab und umgekehrt.
+- **Prefill:** `InklingForwardRunner` erfüllt `MultimodalPrefillRunner`.
+  - Die Bildzeilen werden im selben Command Buffer nach `embed_norm` per Blit
+    in `hidden` kopiert. Die Attention bleibt kausal, und ein Bild darf über
+    eine Chunk-Grenze gehen.
+  - Anders als die Referenz runden wir die Bildzeilen nicht auf BF16. Sie
+    bleiben FP32 wie die Text-Embeddings des Runners.
+- **Tests am Toy-Modell** (`InklingRunnerImageTests`):
+  - Mit eingesetzten Zeilen stimmen Prefill und folgender Decode mit der
+    CPU-Referenz überein, bei Chunk-Größe 3 (das Bild liegt über zwei Chunks)
+    und 7.
+  - Ohne Bild sind die Logits bitgleich mit dem Text-Prefill.
+  - Fremde Features werden abgelehnt.
+  - Gegenprobe: Mit falschem Zeilen-Offset schlägt der Chunk-3-Fall fehl.
+- **Echtes Modell** (`InklingImageSmokeTests`, nur mit
+  `TURBO_FIELDFARE_INKLING_IMAGE_SMOKE=1`): `natural-square.png`, ein
+  Ausschnitt einer Marsoberfläche.
+  - Beschreibung von Inkling: „A reddish-brown, rocky terrain is
+    crisscrossed by raised ridges and winding canyon-like channels, giving it
+    a rugged, topographic appearance.“ In den Überlegungen nennt es das
+    Gelände „Mars-like“.
+  - 289 Bild-Tokens, Prompt 313 Tokens. Tower 326 ms, Prefill 12,1 s im
+    Debug-Build. Das ist keine Leistungsmessung.
+- **Codex-Review:** drei kleine Befunde, alle behoben und mit Gegenprobe
+  getestet: Alpha von 16-Bit-Bildern, vormultiplizierte TIFFs, der leere
+  Assistenten-Textteil neben Tool-Aufrufen.
+- **Offen für Phase 4:** CLI, Server und App rufen den neuen Weg noch nicht
+  auf. Gespeicherte Gespräche (Bild-Replay), der Prompt-Cache mit
+  Bild-Hashes und die Freigabe des Expert-Caches vor dem Encoder fehlen
+  ebenfalls noch.
+
 ### Phase 4 – CLI, Server und App
 
 - **CLI:** `--image` (mehrfach) und Bilder in `--messages-file`, dazu
   `--vision-output` für `--model inkling2` im Installer.
 - **Server:** `image_url` als Data-URL, Prüfung der Token-Zahl vor dem
-  Dekodieren, `capabilities` je geladenem Modell.
+  Dekodieren, `capabilities` je geladenem Modell. Ein leerer String als
+  Inhalt einer Assistenten-Nachricht mit Tool-Aufrufen wird für Inkling zu
+  Inhalt ohne Teile; heute macht der Server daraus einen leeren Textteil.
 - **Prompt-Cache:** Für Inkling gilt ein Präfix als gleich, wenn Token-IDs und
   Bild-Hashes übereinstimmen. Die IDs allein reichen nicht, weil gleich große
   Bilder dieselben Token ergeben. So kostet eine Folgefrage weder Encoder noch
@@ -450,7 +525,9 @@ Weitere Vorarbeit für Qwen ist nicht Teil dieses Plans.
 
 ## 6. Offene Entscheidungen
 
-1. Vollständiger Upstream-Merge (empfohlen) oder nur der Vision-Commit?
-2. Standardgrenze von 1.024 Bild-Token, oder Bilder wie in der Referenz nie
-   verkleinern und zu große ablehnen?
-3. Gemma für den Regressionstest nach dem Merge installieren (~14 GB)?
+Keine. Entschieden sind:
+
+1. Vollständiger Upstream-Merge statt nur des Vision-Commits (Phase 0, `8e0938d`).
+2. Standardgrenze von 1.024 Bild-Token; größere Bilder werden verkleinert, nicht
+   abgelehnt (11.12.).
+3. Gemma ist für den Regressionstest installiert, Textmodell und Bild-Pack.

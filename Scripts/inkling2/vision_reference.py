@@ -9,8 +9,13 @@ Usage (run with -I from the repository root):
       hidden states after the embedding, `pre_layernorm`, every layer and the
       merger, computed in float32. Small enough to track.
 
+  python -I vision_reference.py alpha-images <out_dir>
+      Two 24x16 images for Pillow's alpha conversion: alpha-16bit-24x16.png
+      (16-bit RGBA, fractional alpha) and alpha-associated-24x16.tiff (8-bit
+      RGB with premultiplied alpha). Written byte for byte, without Pillow.
+
   python -I vision_reference.py preprocess <images...> <out_dir>
-      The processor's padding, normalisation and alpha compositing for PNG
+      The processor's padding, normalisation and alpha compositing for image
       files. Writes preprocess-golden.json with the token count, the composited
       RGB bytes as SHA-256 and the float32 pixel tensor as SHA-256.
 
@@ -30,7 +35,9 @@ import hashlib
 import json
 import math
 import os
+import struct
 import sys
+import zlib
 
 import mlx.core as mx
 import numpy as np
@@ -177,6 +184,68 @@ def toy(out: str) -> None:
     print(f"toy: {len(sums)} tensors, cases {[c['name'] for c in cases]}")
 
 
+# ----------------------------------------------------------- alpha-images ---
+
+def alpha_images(out: str) -> None:
+    w, h = 24, 16
+    y, x = np.mgrid[:h, :w]
+    # 16-bit RGBA PNG. Fractional alpha everywhere, a transparent and an
+    # opaque column, and (65535, 32768, 12345, 642) top left.
+    r = (x * 2851 + y * 977 + 65535 * (x == 0)) % 65536
+    g = (x * 1543 + y * 4099 + 32768) % 65536
+    b = (x * 12345 + y * 257) % 65536
+    a = ((x * 31 + y * 7) * 911 + 642) % 65536
+    a[:, -1], a[:, -2] = 65535, 0
+    r[0, 0], g[0, 0], b[0, 0], a[0, 0] = 65535, 32768, 12345, 642
+    pixels = np.stack([r, g, b, a], -1).astype(">u2")
+    raw = b"".join(b"\x00" + pixels[i].tobytes() for i in range(h))
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return (struct.pack(">I", len(data)) + kind + data
+                + struct.pack(">I", zlib.crc32(kind + data)))
+
+    png = (b"\x89PNG\r\n\x1a\n"
+           + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 16, 6, 0, 0, 0))
+           + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b""))
+
+    # Uncompressed little-endian TIFF, ExtraSamples = 1 (associated alpha):
+    # colour <= alpha, (200, 26, 9, 52) top left.
+    a8 = ((x * 11 + y * 5) * 3 + 2) % 256
+    a8[:, -1], a8[:, -2] = 255, 0
+
+    def premultiplied(seed: int) -> np.ndarray:
+        return (((x * seed + y * 13) % 256) * a8) // 255
+
+    stored = np.stack([premultiplied(7), premultiplied(29), premultiplied(53), a8],
+                      -1).astype(np.uint8)
+    stored[0, 0] = (200, 26, 9, 52)
+    data = stored.tobytes()
+    # (tag, type, value); type 3 is SHORT, 4 is LONG.
+    tags = [(256, 3, w), (257, 3, h), (258, 3, None), (259, 3, 1), (262, 3, 2),
+            (273, 4, None), (277, 3, 4), (278, 3, h), (279, 4, len(data)),
+            (284, 3, 1), (338, 3, 1)]
+    bits_at = 8 + 2 + 12 * len(tags) + 4
+    data_at = bits_at + 8
+    ifd = struct.pack("<H", len(tags))
+    for tag, kind, value in tags:
+        if tag == 258:
+            ifd += struct.pack("<HHII", tag, kind, 4, bits_at)
+        elif tag == 273:
+            ifd += struct.pack("<HHII", tag, kind, 1, data_at)
+        elif kind == 3:
+            ifd += struct.pack("<HHIHH", tag, kind, 1, value, 0)
+        else:
+            ifd += struct.pack("<HHII", tag, kind, 1, value)
+    ifd += struct.pack("<I", 0)
+    tiff = b"II*\x00" + struct.pack("<I", 8) + ifd + struct.pack("<4H", 8, 8, 8, 8) + data
+
+    os.makedirs(out, exist_ok=True)
+    for name, content in [("alpha-16bit-24x16.png", png), ("alpha-associated-24x16.tiff", tiff)]:
+        with open(f"{out}/{name}", "wb") as f:
+            f.write(content)
+    print("alpha-images: alpha-16bit-24x16.png alpha-associated-24x16.tiff")
+
+
 # ------------------------------------------------------------- preprocess ---
 
 def preprocess(paths: list[str], out: str) -> None:
@@ -252,6 +321,21 @@ PROMPT_CASES = [
         {"role": "assistant", "content": "Brown and grey."},
         {"role": "user", "content": [text("And now this one:"), IMAGE]}],
      [(40, 40), (80, 40)]),
+    # An empty text part beside a tool call keeps its section; an empty
+    # string does not.
+    ("tool-history", [
+        {"role": "user", "content": [IMAGE, text("Which bird is this? Look it up.")]},
+        {"role": "assistant", "content": [text("")], "tool_calls": [
+            {"id": "call_1", "type": "function",
+             "function": {"name": "lookup", "arguments": {"species": "fieldfare"}}}]},
+        {"role": "tool", "tool_call_id": "call_1", "name": "lookup",
+         "content": "Turdus pilaris, a thrush."},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "call_2", "type": "function",
+             "function": {"name": "lookup", "arguments": {"species": "redwing"}}}]},
+        {"role": "tool", "tool_call_id": "call_2", "name": "lookup", "content": "Turdus iliacus."},
+        {"role": "user", "content": "Which one is it?"}],
+     [(40, 40)]),
 ]
 
 
@@ -389,6 +473,8 @@ if __name__ == "__main__":
     check_splice()
     if command == "toy":
         toy(*rest)
+    elif command == "alpha-images":
+        alpha_images(*rest)
     elif command == "preprocess":
         preprocess(rest[:-1], rest[-1])
     elif command == "prompts":

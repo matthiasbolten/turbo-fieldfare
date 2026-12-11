@@ -285,10 +285,11 @@ final class InklingReference {
         }
     }
 
-    func step(token: Int, position: Int) -> [Float] {
+    /// `embedding` replaces the normalized token embedding (an image row).
+    func step(token: Int, position: Int, embedding: [Float]? = nil) -> [Float] {
         let embed = w.matrices["embed"]!
         let row = (0..<T.d).map { h16(embed.values[token * T.d + $0]) }
-        var hidden = rms(row, gamma: w.vectors["embed_norm"]!, eps: Float(T.eps))
+        var hidden = embedding ?? rms(row, gamma: w.vectors["embed_norm"]!, eps: Float(T.eps))
         var blocks: [[Float]] = []
         var preludeHidden = hidden, preludeBlocks = 0
         var messages: [[[Float]]] = []   // [core layer][4][D]

@@ -89,15 +89,25 @@ public enum ReasoningEffort: Sendable, Equatable {
 }
 
 /// Swift rendering of the pinned Inkling 2 `chat_template.jinja` for text,
-/// tool declarations, historical tool calls and tool results (no images).
+/// tool declarations, historical tool calls, tool results and, with
+/// `imageParts`, images in user messages.
 /// The template ends right after the last message: it has no generation
 /// prompt, and the model opens its own `<|message_model|>` turn.
 enum InklingChatTemplate {
     typealias Marks = InklingSpecialTokens
 
+    /// The image token as text (`IMAGE_TOKEN` of the reference processor).
+    static let imagePlaceholder = "<|unused_200054|>"
+
+    /// With `imageParts`, a user text part that is exactly `imagePlaceholder`
+    /// renders as the template's image section
+    /// `<|message_user|><|content_image|><|unused_200054|><|end_message|>`.
+    /// Only the multimodal renderer sets it, after refusing text that
+    /// contains the placeholder, so typed text never becomes an image.
     static func render(messages: [GFTokenizer.Message],
                        tools: [GFTokenizer.FunctionDefinition],
-                       reasoningEffort: ReasoningEffort) throws -> String {
+                       reasoningEffort: ReasoningEffort,
+                       imageParts: Bool = false) throws -> String {
         var out = ""
         if !tools.isEmpty {
             let specs: [JSONValue] = tools.map { tool in
@@ -126,19 +136,20 @@ enum InklingChatTemplate {
                 out += effort
                 effortEmitted = true
             }
-            out += try renderMessage(message, history: messages)
+            out += try renderMessage(message, history: messages, imageParts: imageParts)
         }
         if !effortEmitted { out += effort }
         return out
     }
 
     private static func renderMessage(_ message: GFTokenizer.Message,
-                                      history: [GFTokenizer.Message]) throws -> String {
+                                      history: [GFTokenizer.Message],
+                                      imageParts: Bool) throws -> String {
         switch message.role {
         case .system, .developer:
             return try textSections(header: Marks.messageSystemMark, message)
         case .user:
-            return try textSections(header: Marks.messageUserMark, message)
+            return try textSections(header: Marks.messageUserMark, message, imageParts: imageParts)
         case .tool:
             var header = Marks.messageToolMark
             if let name = message.name, !name.isEmpty {
@@ -159,9 +170,14 @@ enum InklingChatTemplate {
 
     /// `header<|content_text|>text<|end_message|>` once per text part (array
     /// content) or once for string content.
-    private static func textSections(header: String, _ message: GFTokenizer.Message) throws -> String {
+    private static func textSections(header: String, _ message: GFTokenizer.Message,
+                                     imageParts: Bool = false) throws -> String {
         if let parts = message.textParts {
-            return parts.map { header + Marks.contentTextMark + $0 + Marks.endMessageMark }.joined()
+            return parts.map { part in
+                let kind = imageParts && part == imagePlaceholder
+                    ? Marks.contentImageMark : Marks.contentTextMark
+                return header + kind + part + Marks.endMessageMark
+            }.joined()
         }
         guard let content = message.content else {
             throw GFTokenizerError.invalidChatTemplate("\(message.role.rawValue) messages require content")

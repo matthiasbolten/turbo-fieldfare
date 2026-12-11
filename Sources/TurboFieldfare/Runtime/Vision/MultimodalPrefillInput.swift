@@ -22,6 +22,8 @@ public struct MultimodalPrefillInput: Sendable {
     public let imageSpans: [MultimodalImageSpan]
 
     public var imageTokenRange: Range<Int> { imageSpans[0].tokenRange }
+    /// The family of every span's features.
+    public var featureLayout: VisionFeatureLayout { imageSpans[0].features.layout }
     public var imageFeatures: VisionFeatures { imageSpans[0].features }
 
     /// The same input with `tokens` placed in front of it, spans shifted to
@@ -96,20 +98,21 @@ public struct MultimodalPrefillInput: Sendable {
         guard !imageSpans.isEmpty else {
             throw MultimodalPrefillInputError.invalidImageTokenRange
         }
+        // One family per prompt: the runner reads every span the same way.
+        let layout = imageSpans[0].features.layout
         var previousUpperBound = 0
         for span in imageSpans {
             let range = span.tokenRange
             guard !range.isEmpty,
                   range.lowerBound >= previousUpperBound,
                   range.upperBound <= embeddingTokenIDs.count,
-                  range.count <= VisionConfig().maximumPooledTokens else {
+                  range.count <= layout.maximumTokensPerImage else {
                 throw MultimodalPrefillInputError.invalidImageTokenRange
             }
-            let featureBytes = range.count
-                * VisionConfig().textHiddenSize
-                * MemoryLayout<Float16>.stride
-            guard span.features.tokenCount == range.count,
-                  span.features.hiddenSize == VisionConfig().textHiddenSize,
+            let featureBytes = range.count * layout.hiddenSize * layout.bytesPerElement
+            guard span.features.layout == layout,
+                  span.features.tokenCount == range.count,
+                  span.features.hiddenSize == layout.hiddenSize,
                   span.features.buffer.length >= featureBytes else {
                 throw MultimodalPrefillInputError.featureShapeMismatch
             }

@@ -914,6 +914,10 @@ public actor ServerModelSession: ServerInferenceBackend {
             .invalid(
                 message: "multimodal messages must not be empty",
                 param: "messages", code: "invalid_message")
+        case .imageOutsideUserMessage:
+            .invalid(
+                message: "images are only supported in user messages",
+                param: "messages", code: "invalid_message")
         case .missingImage, .unexpectedImage:
             nil
         }

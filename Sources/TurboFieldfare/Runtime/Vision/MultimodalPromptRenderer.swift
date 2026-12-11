@@ -46,6 +46,8 @@ public enum MultimodalPromptRendererError: Error, Equatable {
     case missingImage(UUID)
     case unexpectedImage(UUID)
     case placeholderMismatch
+    /// An image in a message other than a user message.
+    case imageOutsideUserMessage
 }
 
 public enum MultimodalPromptRenderer {

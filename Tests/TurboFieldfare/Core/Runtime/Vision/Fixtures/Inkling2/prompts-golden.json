@@ -365,6 +365,214 @@
     43,
     44
    ]
+  },
+  {
+   "name": "tool-history",
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "image"
+      },
+      {
+       "type": "text",
+       "text": "Which bird is this? Look it up."
+      }
+     ]
+    },
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": ""
+      }
+     ],
+     "tool_calls": [
+      {
+       "id": "call_1",
+       "type": "function",
+       "function": {
+        "name": "lookup",
+        "arguments": {
+         "species": "fieldfare"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_1",
+     "name": "lookup",
+     "content": "Turdus pilaris, a thrush."
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "call_2",
+       "type": "function",
+       "function": {
+        "name": "lookup",
+        "arguments": {
+         "species": "redwing"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_2",
+     "name": "lookup",
+     "content": "Turdus iliacus."
+    },
+    {
+     "role": "user",
+     "content": "Which one is it?"
+    }
+   ],
+   "image_sizes_hw": [
+    [
+     40,
+     40
+    ]
+   ],
+   "image_tokens": [
+    1
+   ],
+   "rendered": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_image|><|unused_200054|><|end_message|><|message_user|><|content_text|>Which bird is this? Look it up.<|end_message|><|message_model|><|content_text|><|end_message|><|message_model|>lookup<|content_invoke_tool_json|>{\"name\":\"lookup\",\"args\":{\"species\":\"fieldfare\"}}<|end_message|><|content_model_end_sampling|><|message_tool|>lookup<|content_text|>Turdus pilaris, a thrush.<|end_message|><|message_model|>lookup<|content_invoke_tool_json|>{\"name\":\"lookup\",\"args\":{\"species\":\"redwing\"}}<|end_message|><|content_model_end_sampling|><|message_tool|>lookup<|content_text|>Turdus iliacus.<|end_message|><|message_user|><|content_text|>Which one is it?<|end_message|>",
+   "expanded": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_image|><|unused_200054|><|end_message|><|message_user|><|content_text|>Which bird is this? Look it up.<|end_message|><|message_model|><|content_text|><|end_message|><|message_model|>lookup<|content_invoke_tool_json|>{\"name\":\"lookup\",\"args\":{\"species\":\"fieldfare\"}}<|end_message|><|content_model_end_sampling|><|message_tool|>lookup<|content_text|>Turdus pilaris, a thrush.<|end_message|><|message_model|>lookup<|content_invoke_tool_json|>{\"name\":\"lookup\",\"args\":{\"species\":\"redwing\"}}<|end_message|><|content_model_end_sampling|><|message_tool|>lookup<|content_text|>Turdus iliacus.<|end_message|><|message_user|><|content_text|>Which one is it?<|end_message|>",
+   "input_ids": [
+    200002,
+    200004,
+    34182,
+    279,
+    154554,
+    150628,
+    25,
+    220,
+    15,
+    13,
+    24,
+    200010,
+    200000,
+    200005,
+    200054,
+    200010,
+    200000,
+    200004,
+    30970,
+    158385,
+    149884,
+    149928,
+    30,
+    161708,
+    149921,
+    150069,
+    13,
+    200010,
+    200001,
+    200004,
+    200010,
+    200001,
+    104024,
+    200049,
+    90,
+    1,
+    930,
+    1,
+    25,
+    1,
+    104024,
+    1,
+    11,
+    1,
+    70747,
+    1,
+    25,
+    90,
+    1,
+    73171,
+    1,
+    25,
+    1,
+    1761,
+    33117,
+    1,
+    92,
+    92,
+    200010,
+    200006,
+    200003,
+    104024,
+    200004,
+    51,
+    3799,
+    350,
+    154701,
+    35547,
+    11,
+    149878,
+    220,
+    31406,
+    2124,
+    13,
+    200010,
+    200001,
+    104024,
+    200049,
+    90,
+    1,
+    930,
+    1,
+    25,
+    1,
+    104024,
+    1,
+    11,
+    1,
+    70747,
+    1,
+    25,
+    90,
+    1,
+    73171,
+    1,
+    25,
+    1,
+    1662,
+    4912,
+    1,
+    92,
+    92,
+    200010,
+    200006,
+    200003,
+    104024,
+    200004,
+    51,
+    3799,
+    350,
+    155438,
+    34973,
+    13,
+    200010,
+    200000,
+    200004,
+    30970,
+    150011,
+    149884,
+    149921,
+    30,
+    200010
+   ],
+   "image_positions": [
+    14
+   ]
   }
  ]
 }
