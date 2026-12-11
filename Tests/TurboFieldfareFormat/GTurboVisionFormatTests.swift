@@ -79,6 +79,42 @@ private enum VisionFormatFixture {
         }
     }
 
+    @Test func acceptsTheInklingKindAndRejectsUnknownKinds() throws {
+        let original = VisionFormatFixture.manifest()
+        func manifest(kind: String) -> GTurboVisionManifestV1 {
+            GTurboVisionManifestV1(
+                artifactKind: kind, modelID: original.modelID,
+                sourceRevision: original.sourceRevision,
+                sourceIndexSha256: original.sourceIndexSha256,
+                processorConfigSha256: original.processorConfigSha256,
+                compatibleTextSourceSnapshotHash: original.compatibleTextSourceSnapshotHash,
+                compatibleTextManifestSha256: original.compatibleTextManifestSha256,
+                files: original.files, tensors: original.tensors)
+        }
+        let inkling = manifest(kind: GTurboVisionFormatV1.inkling2ArtifactKind)
+        #expect(try GTurboVisionManifestCodec.decode(
+            try GTurboVisionManifestCodec.encode(inkling)) == inkling)
+        #expect(throws: GTurboFormatError.self) {
+            try GTurboVisionManifestCodec.encode(manifest(kind: "qwen4_vision_companion"))
+        }
+        let r = VisionFormatFixture.receipt()
+        func receipt(kind: String) -> GTurboVisionReceiptV1 {
+            GTurboVisionReceiptV1(
+                artifactKind: kind, manifestSha256: r.manifestSha256,
+                companionDirectoryPath: r.companionDirectoryPath,
+                compatibleTextManifestSha256: r.compatibleTextManifestSha256,
+                sourceRepoID: r.sourceRepoID, sourceRevision: r.sourceRevision,
+                verificationTimestamp: r.verificationTimestamp, toolVersion: r.toolVersion,
+                files: r.files)
+        }
+        let inklingReceipt = receipt(kind: GTurboVisionFormatV1.inkling2ArtifactKind)
+        #expect(try GTurboVisionReceiptCodec.decode(
+            try GTurboVisionReceiptCodec.encode(inklingReceipt)) == inklingReceipt)
+        #expect(throws: GTurboFormatError.self) {
+            try GTurboVisionReceiptCodec.encode(receipt(kind: "qwen4_vision_companion"))
+        }
+    }
+
     @Test func rejectsReorderedRegions() {
         let original = VisionFormatFixture.manifest().tensors
         let changed = [

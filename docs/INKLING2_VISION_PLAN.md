@@ -1,8 +1,8 @@
 # Plan: Bildeingabe für Inkling 2 Mini
 
 Stand: 2026-12-10 · Basis: Branch `qwen4-support` (`57f5084`) und
-`upstream/main` (`f24e598`, lokaler Stand vom 7.12.). Die Phasen 0 und 1
-sind umgesetzt, die Phasen 2–5 sind offen.
+`upstream/main` (`f24e598`, lokaler Stand vom 7.12.). Die Phasen 0 bis 2
+sind umgesetzt, die Phasen 3–5 sind offen.
 Ergänzt [INKLING2_PLAN.md](INKLING2_PLAN.md), der nur Text abdeckt.
 
 ## 1. Entscheidungen
@@ -289,6 +289,74 @@ Attention-Matrix wird nie angelegt.
 **Fertig, wenn** der Toy-Tower in jedem Layer mit der Referenz übereinstimmt und
 der echte Tower am Merger höchstens doppelt so weit von FP32 abweicht wie
 mlx-lm in BF16.
+
+**Stand (erledigt):**
+
+- **Genauigkeit:** Der Residualstrom bleibt in FP32. BF16 sind nur die
+  Eingänge der Matrixmultiplikationen, wie die Gewichte. LayerNorm, Bias,
+  RoPE, Softmax und GELU rechnen in FP32. mlx-lm rundet dagegen jede
+  Zwischenstufe auf BF16.
+- **Kernels** in `Metal/Vision/inkling_vision.metal`, als eigene Bibliothek mit
+  `MTLMathMode.safe`. Die gemeinsame Shader-Bibliothek und die Gemma-Kernels
+  bleiben unverändert.
+  - Patchbildung, Einbettung mit interpolierter Positionstabelle, LayerNorm,
+    Q/K/V-Bias mit 2D-RoPE, Residual mit `lambda`, Bias mit GELU.
+  - Attention mit Online-Softmax in Kacheln zu 32 Schlüsseln, Head-Dimension
+    64, beliebige Länge; die Score-Matrix wird nie angelegt.
+  - BF16-GEMM mit FP32-Ausgabe: die Kachelung von Gemmas
+    `mpp_vision_linear_bf16`, nur ohne Rundung beim Speichern.
+  - `erf` nach N. Juffa (absoluter Fehler 2·10⁻⁸). Gegen Double geprüft: Die
+    GELU weicht höchstens um 4 ulp des Ergebnisses plus 4 ulp von `1 + erf`
+    mal |x|/2 ab; Letzteres ist die Auslöschung, die jede FP32-GELU hat.
+- **Encoder** `InklingVisionEncoder` (`Runtime/Vision/Inkling`) liefert FP32 mit
+  Breite 2304, eine Zeile je 2×2-Block. Die Puffer richten sich nach der
+  Patch-Zahl. Noch wartet jeder Layer auf die GPU; Pipelining wie bei Gemma
+  ist bewusst nicht Teil dieser Phase.
+- **Tests** (`InklingVisionEncoderTests`): jeder Kernel gegen eine
+  CPU-Rechnung in Double, dazu der Toy-Tower gegen den Golden aus Phase 1 in
+  jedem Zustand. Rel. RMS-Fehler nach Einbettung und `pre_layernorm`
+  höchstens 6·10⁻⁸, nach den Layern 1,3–1,9·10⁻³, am Merger 3,0–3,2·10⁻³;
+  das ist die BF16-Rundung der GEMM-Eingänge. Eingebaute Fehler (Zeile und
+  Spalte in RoPE vertauscht, Interpolation ohne Halbpixel-Versatz) lassen
+  jeweils den Kernel-Test und den Toy-Test fehlschlagen.
+- **Echter Tower** (`InklingVisionRealTowerTests`, läuft nur mit
+  `scratch/inkling2-mlx` und `scratch/inkling2-vision-ref`): Er liegt in jedem
+  Zwischenstand näher an FP32 als mlx-lm in BF16 und hält die drei Grenzen
+  deutlich ein.
+
+| Ausschnitt | Merger rel. RMS | min. Kosinus | max. Zeilenfehler | mlx-lm BF16 zum Vergleich |
+| --- | --- | --- | --- | --- |
+| 200×200 | 0,0130 | 0,99968 | 0,025 | 0,0332 / 0,99433 / 0,107 |
+| 330×170 | 0,0156 | 0,99872 | 0,051 | 0,0371 / 0,99562 / 0,094 |
+| 640×480 | 0,0195 | 0,99631 | 0,086 | 0,0325 / 0,99269 / 0,121 |
+
+  GPU-Zeit mit Warten nach jedem Layer: 51, 42 und 182 ms (M3 Max). Das ist
+  keine Leistungsmessung.
+- **Pack:** zweiter `artifactKind` `inkling2_vision_companion`. Das Gemma-Format
+  ist bytegleich, und das installierte Gemma-Pack verifiziert weiter.
+  - Der Planner erwartet je Familie Tensorzahl, Bytes und Reihenfolge. Für
+    Inkling sind das 422 BF16-Tensoren mit 636.512.256 Bytes, in der Reihenfolge
+    Einbettung, `pre_layernorm`, Layer 0–22, Merger.
+  - `processor_config.json` (948 Bytes, kanonisches JSON) entsteht aus
+    `vision_config` und den Konstanten der Referenz. Weicht ein Feld von der
+    gepinnten Revision ab, bricht die Installation ab.
+  - Die Familie entscheidet das Textmodell: `VisionCompanionKind` liest
+    `arch.family`. Für Qwen gibt es eine klare Fehlermeldung.
+  - Neu ist `--vision-source <Verzeichnis>` für eine lokale Kopie der
+    gepinnten Revision. Daraus ist `scratch/inkling2.vision.gturbo` entstanden
+    (640.385.024 Bytes, in unter 1 s), und `--verify-vision-install` bestätigt
+    es.
+- **Fail-closed:** Store und Verifier prüfen den `artifactKind` gegen die
+  Textfamilie und gegen den Beleg. Gemmas Laufzeit lehnt das Inkling-Pack mit
+  `wrongModelFamily` ab, `InklingVisionPack` lehnt Gemmas Textmodell und
+  Gemmas Pack ab. Die Pack-Gewichte liefern bitgleich dasselbe Ergebnis wie
+  der Checkpoint (`InklingVisionPackTests`).
+- **Offen:**
+  - Die Installation per Download ist für Inkling angepasst, aber nicht
+    gelaufen, weil sie den Shard erneut laden würde.
+  - Der Installer-Client der App bietet weiterhin nur Gemma an (Phase 4).
+  - Der Encoder ist noch nicht an Vorverarbeitung und Prefill angeschlossen
+    (Phase 3).
 
 ### Phase 3 – Vorverarbeitung, Template und Prefill
 

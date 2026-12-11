@@ -3,6 +3,12 @@ import Foundation
 package enum GTurboVisionFormatV1 {
     package static let magic = "GTURBO-VISION"
     package static let artifactKind = "gemma4_vision_companion"
+    /// The Inkling 2 tower. Same layout and checks; the kind keeps a pack
+    /// from being opened by the other family's runtime.
+    package static let inkling2ArtifactKind = "inkling2_vision_companion"
+    package static let supportedArtifactKinds: Set<String> = [
+        artifactKind, inkling2ArtifactKind,
+    ]
     package static let versionMajor = 1
     package static let versionMinor = 0
     package static let alignmentBytes: UInt64 = 16_384
@@ -180,7 +186,7 @@ package enum GTurboVisionManifestCodec {
 package enum GTurboVisionStructuralValidator {
     package static func validate(_ manifest: GTurboVisionManifestV1) throws {
         guard manifest.magic == GTurboVisionFormatV1.magic,
-              manifest.artifactKind == GTurboVisionFormatV1.artifactKind else {
+              GTurboVisionFormatV1.supportedArtifactKinds.contains(manifest.artifactKind) else {
             throw GTurboFormatError.invalid(field: "vision.manifest.identity",
                                              reason: "unsupported artifact")
         }
@@ -368,7 +374,7 @@ package enum GTurboVisionReceiptCodec {
 
     private static func validate(_ receipt: GTurboVisionReceiptV1) throws {
         guard receipt.schemaVersion == 1,
-              receipt.artifactKind == GTurboVisionFormatV1.artifactKind,
+              GTurboVisionFormatV1.supportedArtifactKinds.contains(receipt.artifactKind),
               !receipt.companionDirectoryPath.isEmpty,
               !receipt.sourceRepoID.isEmpty, !receipt.sourceRevision.isEmpty,
               !receipt.verificationTimestamp.isEmpty, !receipt.toolVersion.isEmpty else {

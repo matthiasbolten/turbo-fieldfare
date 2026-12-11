@@ -11,6 +11,9 @@ Usage:
   TurboFieldfareRepack --verify-install --input-gturbo <model.gturbo>
   TurboFieldfareRepack --vision-output <model.vision.gturbo>
                        --text-model <model.gturbo> [--overwrite] [--resume]
+  TurboFieldfareRepack --vision-output <model.vision.gturbo>
+                       --text-model <model.gturbo>
+                       --vision-source <local checkpoint directory> [--overwrite]
   TurboFieldfareRepack --verify-vision-install
                        --vision-output <model.vision.gturbo>
                        --text-model <model.gturbo>
@@ -31,9 +34,11 @@ authentication. A cancelled or interrupted download can be continued with
 checkpoint metadata and reports download size, installed size, expert
 formats, and free space without writing a model.
 
-The optional image companion pack (Gemma 4 only) installs beside an existing
-text model and is bound to it. Without the pack the text runtime is unchanged;
-image input is simply unavailable.
+The optional image companion pack (Gemma 4 and Inkling 2) installs beside an
+existing text model and is bound to it; the text model decides which
+checkpoint it comes from. --vision-source builds it from a local copy of that
+pinned checkpoint instead of downloading. Without the pack the text runtime is
+unchanged; image input is simply unavailable.
 """
 
 private struct Arguments {
@@ -47,6 +52,7 @@ private struct Arguments {
     var inputGTurbo: String?
     var visionOutput: String?
     var textModel: String?
+    var visionSource: String?
     var verifyVisionInstall = false
     var activateVisionInstall = false
     var removeVisionInstall = false
@@ -105,6 +111,12 @@ private struct Arguments {
                     throw ParseError.missingValue(flag)
                 }
                 parsed.textModel = values[index + 1]
+                index += 2
+            case "--vision-source":
+                guard index + 1 < values.count else {
+                    throw ParseError.missingValue(flag)
+                }
+                parsed.visionSource = values[index + 1]
                 index += 2
             case "--output", "--input-gturbo":
                 guard index + 1 < values.count else {
@@ -165,9 +177,15 @@ private struct Arguments {
                     throw ParseError.missingRequired("--text-model")
                 }
             }
+            guard parsed.visionSource == nil || (visionModes == 0 && !parsed.discardPartial
+                                                 && !parsed.resume) else {
+                throw ParseError.invalidMode(
+                    "--vision-source only builds a pack; it takes --vision-output, "
+                        + "--text-model and --overwrite")
+            }
             return parsed
         }
-        guard parsed.textModel == nil else {
+        guard parsed.textModel == nil, parsed.visionSource == nil else {
             throw ParseError.invalidMode("--text-model requires --vision-output")
         }
         guard !(parsed.resume && parsed.discardPartial) else {
@@ -259,6 +277,41 @@ private func runVisionInstall(_ arguments: Arguments) async -> Int32? {
     }
 
     guard let textModel = arguments.textModel else { return 2 }
+    // A family without image support is refused here. An unreadable text
+    // model is left to the install steps below, which report missing install
+    // state first and check the text model again themselves.
+    var kind = VisionCompanionKind.gemma4
+    do {
+        let family = try VisionCompanionKind.textFamily(directory: textModel)
+        guard let supported = VisionCompanionKind.forTextFamily(family) else {
+            printError("vision install failed: "
+                       + "\(VisionCompanionKind.unsupported(directory: textModel, family: family))")
+            return 1
+        }
+        kind = supported
+    } catch {
+        if arguments.visionSource != nil {
+            printError("vision install failed: \(error)")
+            return 1
+        }
+    }
+
+    if let source = arguments.visionSource {
+        do {
+            let result = try VisionPackWriter.write(options: VisionPackWriteOptions(
+                inputDirectory: source, textModelDirectory: textModel,
+                outputDirectory: visionOutput, sourceRevision: kind.source.revision,
+                overwrite: arguments.overwrite))
+            print("Installed image pack \(visionOutput) from \(source)")
+            print("Text model: \(textModel)")
+            print("\(result.tensorCount) tensors, \(result.weightsFileSize) bytes, "
+                  + "manifest sha256 \(result.manifestSha256)")
+            return 0
+        } catch {
+            printError("vision install failed: \(error)")
+            return 1
+        }
+    }
 
     if arguments.verifyVisionInstall {
         do {
@@ -282,8 +335,8 @@ private func runVisionInstall(_ arguments: Arguments) async -> Int32? {
             try RemoteVisionPackInstaller.activatePrepared(
                 outputDirectory: visionOutput,
                 textModelDirectory: textModel,
-                repoID: SupportedModelSource.gemma4.repoID,
-                requestedRevision: SupportedModelSource.gemma4.revision)
+                repoID: kind.source.repoID,
+                requestedRevision: kind.source.revision)
             print("Activated image pack \(visionOutput)")
             return 0
         } catch {
@@ -293,8 +346,8 @@ private func runVisionInstall(_ arguments: Arguments) async -> Int32? {
     }
 
     let options = RemoteVisionPackInstallOptions(
-        repoID: SupportedModelSource.gemma4.repoID,
-        revision: SupportedModelSource.gemma4.revision,
+        repoID: kind.source.repoID,
+        revision: kind.source.revision,
         textModelDirectory: textModel,
         outputDirectory: visionOutput,
         token: ProcessInfo.processInfo.environment["HF_TOKEN"],

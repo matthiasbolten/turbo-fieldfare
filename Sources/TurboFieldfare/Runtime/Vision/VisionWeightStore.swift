@@ -12,6 +12,7 @@ public enum VisionPackError: Error, Equatable, CustomStringConvertible, Sendable
     case invalidDirectoryEntries(String)
     case fileSizeMismatch(file: String, expected: UInt64, actual: UInt64)
     case regionExceedsDevice(name: String, bytes: UInt64, maximum: UInt64)
+    case wrongModelFamily(expected: String, actual: String)
 
     public var description: String {
         switch self {
@@ -31,6 +32,8 @@ public enum VisionPackError: Error, Equatable, CustomStringConvertible, Sendable
             "\(file) size \(actual) does not match manifest size \(expected)"
         case let .regionExceedsDevice(name, bytes, maximum):
             "vision tensor \(name) region \(bytes) exceeds Metal maximum \(maximum)"
+        case let .wrongModelFamily(expected, actual):
+            "vision companion is \(actual), but this model needs \(expected)"
         }
     }
 }
@@ -57,7 +60,8 @@ final class VisionWeightStore {
     static func open(
         directoryURL: URL,
         compatibleTextSourceSnapshotHash: String,
-        compatibleTextManifestSha256: String
+        compatibleTextManifestSha256: String,
+        artifactKind: String = GTurboVisionFormatV1.artifactKind
     ) throws -> VisionWeightStore {
         // "Metadata is invalid" for a pack that was never installed sends the
         // reader looking for corruption. Absence is its own answer.
@@ -91,6 +95,15 @@ final class VisionWeightStore {
             receipt = try GTurboVisionReceiptCodec.decode(receiptData)
         } catch {
             throw VisionPackError.invalidMetadata("\(error)")
+        }
+        // Each family's runtime opens only its own packs; the hashes below
+        // already bind the pack to one text model, this names the mismatch.
+        guard manifest.artifactKind == artifactKind,
+              receipt.artifactKind == artifactKind else {
+            throw VisionPackError.wrongModelFamily(
+                expected: artifactKind,
+                actual: manifest.artifactKind == artifactKind
+                    ? receipt.artifactKind : manifest.artifactKind)
         }
         guard manifest.compatibleTextSourceSnapshotHash
                 == compatibleTextSourceSnapshotHash,

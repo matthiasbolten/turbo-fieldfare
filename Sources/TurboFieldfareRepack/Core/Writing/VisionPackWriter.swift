@@ -35,18 +35,23 @@ public enum VisionPackWriter {
         audit: RepackAudit = RepackAudit()
     ) throws -> VisionPackWriteResult {
         let meta = try IndexLoader.load(snapshotDir: options.inputDirectory)
-        guard let modelID = SourceFingerprint.modelID(forIndexSha256: meta.indexSha256Hex),
-              modelID == "mlx-community/gemma-4-26b-a4b-it-4bit" else {
+        // The text model decides the family; the source must be that
+        // family's pinned checkpoint.
+        let kind = try VisionCompanionKind.forTextModel(directory: options.textModelDirectory)
+        guard SourceFingerprint.modelID(forIndexSha256: meta.indexSha256Hex)
+                == kind.source.modelID else {
             throw RepackError.sourceFingerprintRejected(
                 path: meta.indexPath, sha256: meta.indexSha256Hex)
         }
+        let modelID = kind.source.repoID
 
         var headers: [Safetensors.Header] = []
         for filename in meta.shardFilenames {
             let path = (options.inputDirectory as NSString).appendingPathComponent(filename)
             headers.append(try Safetensors.parseHeader(path: path))
         }
-        let plan = try RepackPlanner.planVisionCompanion(meta: meta, shardHeaders: headers)
+        let plan = try RepackPlanner.planVisionCompanion(
+            meta: meta, shardHeaders: headers, kind: kind)
 
         let textManifestPath = (options.textModelDirectory as NSString)
             .appendingPathComponent(GTurboVisionFormatV1.manifestFile)
@@ -60,12 +65,18 @@ public enum VisionPackWriter {
         }
         let textManifestSHA = Sha256Stream.hash(data: textManifestData)
 
-        let processorSource = (options.inputDirectory as NSString)
-            .appendingPathComponent(GTurboVisionFormatV1.processorFile)
-        let processorData = try Posix.readBoundedData(
-            processorSource,
-            maximumBytes: GTurboVisionFormatV1.metadataMaxBytes,
-            followCallerSymlink: true)
+        let processorData: Data
+        switch kind {
+        case .gemma4:
+            let processorSource = (options.inputDirectory as NSString)
+                .appendingPathComponent(GTurboVisionFormatV1.processorFile)
+            processorData = try Posix.readBoundedData(
+                processorSource,
+                maximumBytes: GTurboVisionFormatV1.metadataMaxBytes,
+                followCallerSymlink: true)
+        case .inkling2:
+            processorData = try InklingVisionProcessorConfig.data(sourceConfigPath: meta.configPath)
+        }
         let processorSHA = Sha256Stream.hash(data: processorData)
 
         let installLock = try InstallLock.acquire(
@@ -76,6 +87,16 @@ public enum VisionPackWriter {
             isDirectory: true)
         let partial = installLock.paths.partialDirectory
         let fm = FileManager.default
+        // An interrupted download keeps its progress in `.partial` plus the
+        // sibling checkpoint. Replacing only the directory would orphan the
+        // checkpoint and break every later download, so that state is left
+        // for the user to resume or discard explicitly.
+        guard !fm.fileExists(atPath: installLock.paths.checkpointFile) else {
+            throw RepackError.configurationInvalid(
+                detail: "an interrupted download of \(installLock.paths.finalDirectory) "
+                    + "exists; resume it with --resume or remove it with "
+                    + "--discard-partial before building from a local source")
+        }
         if fm.fileExists(atPath: partial) {
             guard options.overwrite else {
                 throw RepackError.configurationInvalid(
@@ -144,6 +165,7 @@ public enum VisionPackWriter {
                     })
             }
             let manifest = GTurboVisionManifestV1(
+                artifactKind: kind.artifactKind,
                 modelID: modelID,
                 sourceRevision: options.sourceRevision,
                 sourceIndexSha256: meta.indexSha256Hex,
@@ -163,6 +185,7 @@ public enum VisionPackWriter {
                     size: UInt64(manifestData.count), sha256: manifestSHA)
             ]) { _, new in new }
             let receipt = GTurboVisionReceiptV1(
+                artifactKind: kind.artifactKind,
                 manifestSha256: manifestSHA,
                 companionDirectoryPath: finalURL.path,
                 compatibleTextManifestSha256: textManifestSHA,

@@ -312,6 +312,12 @@ public final class RemoteVisionPackInstaller {
     ) async throws -> RemoteVisionPackInstallResult {
         try Task.checkCancellation()
         let textBinding = try readTextBinding()
+        let kind = try VisionCompanionKind.forTextModel(directory: options.textModelDirectory)
+        guard kind.source.repoID == options.repoID else {
+            throw RepackError.configurationInvalid(
+                detail: "the text model needs the image pack from \(kind.source.repoID), "
+                    + "not \(options.repoID)")
+        }
         let saved = options.resume
             ? try RemoteInstallCheckpoint.load(from: paths.checkpointFile)
             : nil
@@ -342,14 +348,15 @@ public final class RemoteVisionPackInstaller {
             metadataDirectory: paths.metadataDirectory,
             audit: audit)
         guard SourceFingerprint.modelID(forIndexSha256: snapshot.metadata.indexSha256Hex)
-                == options.repoID else {
+                == kind.source.modelID else {
             throw RepackError.sourceFingerprintRejected(
                 path: snapshot.metadata.indexPath,
                 sha256: snapshot.metadata.indexSha256Hex)
         }
         let visionPlan = try RepackPlanner.planVisionCompanion(
             meta: snapshot.metadata,
-            shardHeaders: snapshot.shardHeaders)
+            shardHeaders: snapshot.shardHeaders,
+            kind: kind)
         let rangePlan = try RangeCopyPlanner.plan(
             visionPackPlan: visionPlan,
             outputDirectory: paths.partialDirectory,
@@ -415,21 +422,31 @@ public final class RemoteVisionPackInstaller {
         }
 
         let pinned = remote.pinned(commit: snapshot.resolvedCommit)
-        let processorInfo = try await pinned.resolveFileInfo(
-            filename: GTurboVisionFormatV1.processorFile,
-            audit: audit)
-        guard processorInfo.resolvedCommit == snapshot.resolvedCommit else {
-            throw RepackError.remoteProtocolInvalid(
-                detail: "processor config commit differs from model commit")
-        }
         let processorPath = (paths.partialDirectory as NSString)
             .appendingPathComponent(GTurboVisionFormatV1.processorFile)
-        try await pinned.fetchSmallFile(
-            filename: GTurboVisionFormatV1.processorFile,
-            info: processorInfo,
-            capBytes: GTurboVisionFormatV1.metadataMaxBytes,
-            outputPath: processorPath,
-            audit: audit)
+        switch kind {
+        case .gemma4:
+            let processorInfo = try await pinned.resolveFileInfo(
+                filename: GTurboVisionFormatV1.processorFile,
+                audit: audit)
+            guard processorInfo.resolvedCommit == snapshot.resolvedCommit else {
+                throw RepackError.remoteProtocolInvalid(
+                    detail: "processor config commit differs from model commit")
+            }
+            try await pinned.fetchSmallFile(
+                filename: GTurboVisionFormatV1.processorFile,
+                info: processorInfo,
+                capBytes: GTurboVisionFormatV1.metadataMaxBytes,
+                outputPath: processorPath,
+                audit: audit)
+        case .inkling2:
+            // The checkpoint has no processor file; it is derived from the
+            // downloaded config.json, which the source fingerprint pins.
+            try Posix.atomicWrite(
+                try InklingVisionProcessorConfig.data(
+                    sourceConfigPath: snapshot.metadata.configPath),
+                to: processorPath, durableIn: paths.partialDirectory)
+        }
 
         let provider = HTTPRangeSourceByteProvider(
             remote: pinned,
@@ -477,6 +494,7 @@ public final class RemoteVisionPackInstaller {
         progress(.finalizing)
         try Task.checkCancellation()
         try writeMetadata(
+            kind: kind,
             plan: visionPlan,
             sourceIndexSha256: snapshot.metadata.indexSha256Hex,
             sourceRevision: snapshot.resolvedCommit,
@@ -566,6 +584,7 @@ public final class RemoteVisionPackInstaller {
     }
 
     private func writeMetadata(
+        kind: VisionCompanionKind,
         plan: VisionPackPlan,
         sourceIndexSha256: String,
         sourceRevision: String,
@@ -599,6 +618,7 @@ public final class RemoteVisionPackInstaller {
                 })
         }
         let manifest = GTurboVisionManifestV1(
+            artifactKind: kind.artifactKind,
             modelID: options.repoID,
             sourceRevision: sourceRevision,
             sourceIndexSha256: sourceIndexSha256,
@@ -614,6 +634,7 @@ public final class RemoteVisionPackInstaller {
                 size: UInt64(manifestData.count), sha256: manifestSHA)
         ]) { _, new in new }
         let receipt = GTurboVisionReceiptV1(
+            artifactKind: kind.artifactKind,
             manifestSha256: manifestSHA,
             companionDirectoryPath: paths.finalDirectory,
             compatibleTextManifestSha256: textBinding.manifestSha256,

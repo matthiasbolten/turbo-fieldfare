@@ -154,6 +154,7 @@ public final class MetalContext: @unchecked Sendable {
         "fused": "Metal/Fusions",
         "gdn": "Metal/GDN",
         "inkling": "Metal/Inkling",
+        "inkling_vision": "Metal/Vision",
         "logit": "Metal/Sampling",
         "moe": "Metal/MoE",
         "prefill": "Metal/Prefill",

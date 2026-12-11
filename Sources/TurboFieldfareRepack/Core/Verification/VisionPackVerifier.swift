@@ -73,6 +73,13 @@ public enum VisionPackVerifier {
             throw RepackError.installStateIncompatible(
                 detail: "vision companion belongs to a different text checkpoint")
         }
+        guard let kind = VisionCompanionKind.forTextFamily(textManifest.arch.family),
+              manifest.artifactKind == kind.artifactKind,
+              receipt.artifactKind == manifest.artifactKind else {
+            throw RepackError.installStateIncompatible(
+                detail: "vision companion is \(manifest.artifactKind), which does not "
+                    + "fit the \(textManifest.arch.family ?? "gemma4") text model")
+        }
         let textManifestSHA = hash(textManifestData)
         guard manifest.compatibleTextManifestSha256.lowercased() == textManifestSHA,
               receipt.compatibleTextManifestSha256.lowercased() == textManifestSHA else {

@@ -218,7 +218,8 @@ enum RepackPlanner {
 
     static func planVisionCompanion(
         meta: IndexLoader.SourceMetadata,
-        shardHeaders: [Safetensors.Header]
+        shardHeaders: [Safetensors.Header],
+        kind: VisionCompanionKind = .gemma4
     ) throws -> VisionPackPlan {
         guard meta.baseBits == 4, meta.baseGroupSize == 64,
               meta.baseMode.lowercased() == "affine" else {
@@ -226,20 +227,23 @@ enum RepackPlanner {
                 detail: "vision companion requires MLX affine 4-bit group-64 source metadata")
         }
 
-        let tensors = shardHeaders.flatMap(\.tensors).filter {
-            isMultimodalTensorName($0.name)
-        }
-        guard tensors.count == 358 else {
+        let expected = visionExpectation(kind)
+        let tensors = shardHeaders.flatMap(\.tensors).filter { expected.selects($0.name) }
+        guard tensors.count == expected.count else {
             throw RepackError.configurationInvalid(
-                detail: "expected 358 vision tensors, found \(tensors.count)")
+                detail: "expected \(expected.count) vision tensors, found \(tensors.count)")
         }
         let sourceBytes = tensors.reduce(UInt64(0)) { $0 + $1.sizeBytes }
-        guard sourceBytes == 1_140_925_536 else {
+        guard sourceBytes == expected.bytes else {
             throw RepackError.configurationInvalid(
-                detail: "expected 1140925536 vision bytes, found \(sourceBytes)")
+                detail: "expected \(expected.bytes) vision bytes, found \(sourceBytes)")
+        }
+        if kind == .inkling2, let other = tensors.first(where: { $0.dtype != .bf16 }) {
+            throw RepackError.configurationInvalid(
+                detail: "Inkling vision tensor \(other.name) is not BF16")
         }
 
-        let ordered = tensors.sorted { visionExecutionKey($0.name) < visionExecutionKey($1.name) }
+        let ordered = tensors.sorted { expected.key($0.name) < expected.key($1.name) }
         var offset: UInt64 = 0
         var entries: [VisionPackPlan.Entry] = []
         entries.reserveCapacity(ordered.count)
@@ -272,6 +276,40 @@ enum RepackPlanner {
         return VisionPackPlan(entries: entries,
                               weightsFileSize: offset,
                               sourcePayloadBytes: sourceBytes)
+    }
+
+    private struct VisionExpectation {
+        let selects: (String) -> Bool
+        let count: Int
+        let bytes: UInt64
+        let key: (String) -> String
+    }
+
+    private static func visionExpectation(_ kind: VisionCompanionKind) -> VisionExpectation {
+        switch kind {
+        case .gemma4:
+            return VisionExpectation(selects: isMultimodalTensorName, count: 358,
+                                     bytes: 1_140_925_536, key: visionExecutionKey)
+        case .inkling2:
+            // mlx-community/Inkling-2-Mini-4bit: the whole tower in BF16, in
+            // the last shard. Order: embeddings, pre-norm, layers, merger.
+            return VisionExpectation(
+                selects: { $0.hasPrefix(inklingVisionPrefix) }, count: 422,
+                bytes: 636_512_256, key: inklingVisionExecutionKey)
+        }
+    }
+
+    static let inklingVisionPrefix = "model.vision_tower."
+
+    private static func inklingVisionExecutionKey(_ name: String) -> String {
+        let local = String(name.dropFirst(inklingVisionPrefix.count))
+        if local.hasPrefix("embeddings.") { return "0000/\(local)" }
+        if local.hasPrefix("pre_layernorm.") { return "0500/\(local)" }
+        if local.hasPrefix("layers."), let layer = Int(local.split(separator: ".")[1]) {
+            return String(format: "1000/%03d/%@", layer, local)
+        }
+        if local.hasPrefix("merger.") { return "2000/\(local)" }
+        return "9999/\(local)"
     }
 
     private static func visionExecutionKey(_ name: String) -> String {
