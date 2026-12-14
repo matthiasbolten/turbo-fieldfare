@@ -498,7 +498,12 @@ server takes `reasoning_effort` and returns the thinking as
 As in the chat template, later turns see the earlier answers but not their
 thinking. The app and the server save the model state at the end of each
 prompt and return to it for the next turn, so only the previous answer and
-the new message are processed again.
+the new message are processed again. The saved state takes about 4 MB; once a
+turn writes past the sliding-window rows it still needs (a prompt near 1,000
+tokens or a long answer), up to about 170 MiB more stays allocated until the
+model is unloaded or a server request fails after generation starts. In the
+app the context gauge counts the thinking while a turn runs and drops back to
+prompt and answer once it ends.
 
 The forward pass is validated against a CPU reference on a small synthetic
 model. On the production checkpoint, teacher-forced logits on four prompts

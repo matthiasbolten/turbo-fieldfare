@@ -1,6 +1,6 @@
 # Inkling 2: Prompt-Cache über einen Zustands-Schnappschuss
 
-Stand: 14.12.2026. Die Phasen 1–4 sind umgesetzt, Phase 5 ist offen.
+Stand: 14.12.2026. Die Phasen 1–5 sind umgesetzt. Offen ist nur ein Bild-Chat in der App selbst (siehe Phase 5).
 
 ## Problem
 
@@ -332,6 +332,70 @@ Fortschrittstests laufen 33 Tests durch.
   - App: Live-Folgefrage und Neu-Einspielen eines gespeicherten Chats.
   - Gemma und Qwen: unverändert (`Scripts/test.sh`, je ein kurzer
     Server-Lauf).
+
+**Stand (erledigt, 14.12.):**
+
+Alle Läufe auf `5120548` plus den Doku-Änderungen dieser Phase,
+Release-Build, M3 Max 48 GB, macOS 26.7.3, Swift 6.4.2. Immer nur ein
+Modellprozess; vor jedem Start Vorabprüfungen nach AGENTS.md.
+
+- **Doku:**
+  - README: Speicherbedarf des Schnappschusses (etwa 4 MB, bis zu etwa
+    170 MiB mehr nach einer Ring-Kopie) und die Kontextanzeige der App.
+  - `OPENAI_SERVER.md`: Die Reuse-Beschreibung stand schon seit Phase 3
+    drin; neu ist, dass `--prompt-cache-mode off` keinen Zustand sichert.
+  - `SYSTEM_DESIGN.md`: Die Puffer des Schnappschusses stehen jetzt beim
+    Inkling-Abschnitt, nicht in den Ressourcentabellen (die gelten für
+    Gemma). Der Absatz „App conversations“ sagte noch „Conversations are
+    not saved“; er beschreibt jetzt den gespeicherten Verlauf und den
+    Rücksprung bei Inkling.
+  - Codex-Review (14.12.): ein kleiner Befund, behoben. Der Server gibt die
+    Puffer nur frei, wenn eine Anfrage nach dem Start der Generierung
+    scheitert oder abbricht (`completionStarted`). Ein Fehler davor, etwa
+    beim Kodieren eines Bildes, lässt den KV unberührt und behält den
+    Schnappschuss. README, `SYSTEM_DESIGN.md` und `OPENAI_SERVER.md` sagen
+    das jetzt so.
+- **Testsuite** (`Scripts/test.sh`, alle Ziele): 2.234 Tests; nur die
+  drei bekannten Fehler in `TurboFieldfareMacPresentationTests`, die vom
+  Gebietsschema de_DE kommen (Tausendertrennzeichen).
+- **Server**, drei Runden Text, `temperature 0`, sonst Standardwerte
+  (`--max-context 16384`, Prompt-Cache an):
+
+  | Modell | `cached` | Prefill der Folgerunden |
+  | --- | --- | --- |
+  | Gemma 4 | 0, 33, 65 | 0,29 s, 0,28 s |
+  | Qwen 3.6 | 0, 32, 64 | 0,67 s, 0,54 s |
+  | Qwen4 (`low`, `reasoning_content` zurückgeschickt) | 0, 76, 265 | 0,52 s, 0,54 s |
+  | Inkling (`low`) | 0, 27, 49 | 0,58 s, 0,64 s |
+  | Inkling, `--prompt-cache-mode off` | 0, 0, 0 | 1,04 s, 1,16 s |
+
+  Gemma und beide Qwen verhalten sich wie vorher. Inkling meldet
+  `prompt cache restore snapshot` ab der zweiten Runde. Mit und ohne
+  Cache sind alle drei Antworten, die Zahl der erzeugten Tokens und die
+  Länge des Denkteils gleich. Die Bild-Läufe am Server stammen aus
+  Phase 3; der Server-Code hat sich seitdem nicht geändert.
+- **App** (`Scripts/build_app.sh`, eigener Datenordner über
+  `TURBO_FIELDFARE_APP_DATA_PATH`, Inkling über
+  `TURBO_FIELDFARE_MODEL_PATH`, Standardwerte: 8K, Temperatur 0,2):
+  - **Live, drei Runden:** Die Runden erzeugten 99, 103 und 77 Tokens. Im
+    Verlauf stehen als Antwort nur 7, 10 und 9 Tokens: die kanonische
+    Antwort ohne Denkteil. `cachedTokens` der Nutzer-Runden ist 0, 27
+    und 49, das Prompt 27, 49 und 75.
+  - **Anzeige:** Die Kontextanzeige fällt nach jeder Runde auf Prompt plus
+    Antwort zurück (34, dann 59 von 8,2K). Der Speicher im HUD lag bei
+    2,71 GB.
+  - **Neu-Einspielen:** New Chat, dann den gespeicherten Chat in der
+    Seitenleiste öffnen (84 Tokens = 75 + 9) und fortsetzen. Die vierte
+    Runde füllt den Datensatz vor und setzt darauf fort (`cachedTokens`
+    84, Prompt 99). Die fünfte springt wieder auf den Schnappschuss
+    zurück (`cachedTokens` 99, Prompt 125, Anzeige 138).
+  - Alle Antworten waren sachlich passend (Frankreich, Paris, Seine,
+    Ärmelkanal, Calais).
+- **Nicht geprüft:** ein Bild-Chat in der App selbst. Der Dateidialog
+  läuft in einem eigenen Prozess und ließ sich im Hintergrund nicht
+  bedienen; Einfügen hätte die Zwischenablage überschrieben. Bilder in
+  `MultimodalConversation` decken die Modelltests aus Phase 4 ab, am
+  Server die Läufe aus Phase 3.
 
 ## Risiken und offene Punkte
 

@@ -522,7 +522,10 @@ turns prefill only new text and images. An epoch and turn index keep the app and
 decode service in sync. The app rejects turns that exceed the context window
 instead of trimming history. **New Chat** clears the transcript, KV cache, and
 images; reload and unload keep the transcript but start fresh model context.
-Conversations are not saved.
+Chats are saved locally as the token record of each turn; continuing a saved
+chat replays that record. With Inkling 2 Mini the record holds the answers
+without their thinking, and each turn returns to the state saved at the end
+of the previous prompt (see [Images: Inkling 2 Mini](#inkling-2-mini)).
 
 ## Read next
 
@@ -603,6 +606,13 @@ therefore saves its state at the end of each prompt
   reaches `max(0, P - window + 1) + capacity`. It is copied only right before
   such a step, so short conversations never copy it.
 - The global caches are append-only past P and need no copy.
+
+The saved state costs about 4 MB for the conv states and, once a ring is
+copied, about 170 MiB for the sliding-window rings. These buffers are not in
+the resource tables above. They stay allocated for the next turn and are
+freed when a server request fails or is cancelled after generation starts,
+when `MultimodalConversation.close()` runs, or with the runner when the app
+unloads the model. **New Chat** keeps them for the next conversation.
 
 The next request restores that state when it starts with the previous prompt,
 token for token, and its images there have the same content hashes. It then

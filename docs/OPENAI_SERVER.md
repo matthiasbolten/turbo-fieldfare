@@ -272,7 +272,9 @@ of P tokens, that happens once the answer and the next prefill reach the
 row at `max(0, P - 1,023) + 1,087`. That is 64 tokens past the prompt once
 P is 1,023 or more, and row 1,087 for shorter prompts. Short conversations
 never copy. The memory stays allocated for reuse in later turns and is
-freed when a request fails or the client disconnects mid-generation.
+freed when a request fails or the client disconnects after generation
+starts; a request that fails earlier, such as while encoding an image, keeps
+it. With `--prompt-cache-mode off` the server saves no state.
 
 Thinking tokens count toward `max_completion_tokens`, so allow room for them
 at higher efforts.
