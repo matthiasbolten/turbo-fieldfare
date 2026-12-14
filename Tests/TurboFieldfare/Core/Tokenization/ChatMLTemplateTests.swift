@@ -155,3 +155,12 @@ struct ChatMLTemplateTests {
                 "expected enable_thinking=false generation prompt, got suffix: \(suffix)")
     }
 }
+
+extension ChatMLTemplateTests {
+    /// Only Inkling's template drops what the model generated; the other
+    /// dialects keep the turn as generated and resume on it.
+    @Test("No rendered assistant turn outside Inkling")
+    func noRenderedAssistantTurn() {
+        #expect(tok.encodeAssistantTurn(content: "Paris.") == nil)
+    }
+}

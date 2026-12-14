@@ -45,10 +45,12 @@ struct InklingMultimodalContinuationTests {
         let openingTokens = try InklingMultimodalPromptRenderer.continuation(
             parts: [.image, .text("Describe it.")], imageTokenCounts: [5], tokenizer: tok,
             openingConversation: true, reasoningEffort: .default)
-        // What the model writes and the KV keeps; the end-sampling token that
-        // closes it is the uncommitted boundary the continuation starts with.
-        let generated = tok.encode(
-            "<|message_model|><|content_text|>\(answer)<|end_message|>", addBOS: false)
+        // The answer as a conversation records it after returning to its
+        // prompt snapshot; the end-sampling token that closes it is where the
+        // continuation starts.
+        let generated = try #require(tok.encodeAssistantTurn(content: answer))
+        #expect(generated == tok.encode(
+            "<|message_model|><|content_text|>\(answer)<|end_message|>", addBOS: false))
         let follow = try InklingMultimodalPromptRenderer.continuation(
             parts: parts, imageTokenCounts: followCounts, tokenizer: tok,
             openingConversation: false, reasoningEffort: .default)

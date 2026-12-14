@@ -848,6 +848,24 @@ public struct GFTokenizer: @unchecked Sendable {
         }
     }
 
+    /// An assistant turn as the chat template renders it in history, up to
+    /// the end-of-turn token that a continuation starts with. Inkling only:
+    /// its template keeps just the answer text and drops the thinking the
+    /// model wrote. The other dialects return nil, because their turns stay
+    /// in the context as generated.
+    ///
+    /// `encodeChat([u])` + this + `encodeTextContinuation(v)` is exactly
+    /// `encodeChat([u, a, v])`. A conversation that returns to its prompt
+    /// snapshot prefills these tokens instead of the generated ones, so the
+    /// model sees the same context as a fresh render of the transcript.
+    func encodeAssistantTurn(content: String) -> [Int32]? {
+        guard dialect == .inkling else { return nil }
+        return encode(
+            InklingSpecialTokens.messageModelMark + InklingSpecialTokens.contentTextMark
+                + content + InklingSpecialTokens.endMessageMark,
+            addBOS: false)
+    }
+
     /// What an assistant turn cut off mid-section (max tokens, Stop) needs
     /// before its end-of-turn token: `<|end_message|>` for an open Inkling
     /// section, `</think>` for an open Qwen thought. Gemma needs nothing.

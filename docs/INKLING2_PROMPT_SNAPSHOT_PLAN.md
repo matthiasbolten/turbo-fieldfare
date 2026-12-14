@@ -1,6 +1,6 @@
 # Inkling 2: Prompt-Cache über einen Zustands-Schnappschuss
 
-Stand: 14.12.2026. Die Phasen 1–3 sind umgesetzt, die Phasen 4 und 5 sind offen.
+Stand: 14.12.2026. Die Phasen 1–4 sind umgesetzt, Phase 5 ist offen.
 
 ## Problem
 
@@ -259,6 +259,60 @@ Fortschrittstests laufen 33 Tests durch.
   Kontextnutzung zeigt die Tokens ohne früheres Denken.
 - Der Speicher des Decode-Service im HUD enthält die Bytes des
   Schnappschusses.
+
+**Stand (erledigt, 14.12.):**
+
+- **Tokenizer:** `GFTokenizer.encodeAssistantTurn(content:)` gibt für
+  Inkling `<|message_model|><|content_text|>…<|end_message|>` zurück, für
+  alle anderen Dialekte nil. Das Ende-Token gehört wie bisher zur folgenden
+  Fortsetzung. Ein Test vergleicht Prompt plus Runde plus Fortsetzung mit dem
+  vollen Rendern, für vier Antworten und drei Denkstufen. Der bestehende
+  Bild-Fortsetzungstest nutzt die Funktion jetzt auch.
+- **`MultimodalConversation`:**
+  - Nutzt Schnappschüsse, wenn der Dialekt Inkling ist und der Runner
+    `PromptStateSnapshotting` kann.
+  - Nach jeder Runde gilt `kvTokenIDs` = Prompt + kanonische Antwort, und
+    der Schnappschuss wird gehalten. Der Turn-Datensatz (`generatedTokenIDs`)
+    ist die kanonische Antwort, also gilt die Historie wie bisher als
+    Summe der Datensätze.
+  - Die nächste Runde startet mit `.restore`, `cachedTokens` ist das
+    vorige Prompt. Bilder bekommen die kanonische Antwort vorangestellt.
+  - Stop-String-Kürzung und Grenz-Token entfallen auf diesem Weg.
+  - Ein Fehler nach dem Start setzt den Runner zurück, verwirft den
+    Schnappschuss und spielt den Datensatz neu ein, wie bisher. Bei einer
+    Runde mit Rücksprung gilt das für jeden Fehler, auch wenn der Cursor
+    stehen blieb (Befund aus dem Codex-Review). Sonst blieb ein halb
+    kopierter Zustand oder ein Schnappschuss, den der Runner nicht mehr
+    hat, stehen, und jede Wiederholung scheiterte gleich.
+  - `reset`, `restore(lineage:)` und `close` verwerfen den Schnappschuss;
+    `close` gibt auch seine Puffer frei.
+  - Ältere Historie mit Denkteil bleibt gültig: Nach dem Einspielen passt
+    das KV genau, die erste Runde setzt normal fort, danach greift der
+    Schnappschuss.
+- **Anzeige:** Die Kontextanzeige fällt nach jeder Runde auf Prompt plus
+  Antwort zurück, weil das Denken nicht mehr zum Kontext gehört. Während
+  der Runde zählt sie wie bisher mit. Der Speicher im HUD ist der
+  Prozess-Footprint und enthält die Puffer ohne eigenen Code.
+- **Modelltests**
+  (`TURBO_FIELDFARE_INKLING_CONVERSATION_SMOKE=1`, Debug-Build):
+  - **Text**, drei Runden und eine vierte:
+    - Der Kontext jeder Runde ist das frische Rendern des Transkripts.
+    - `cached` = 0, 27, 51, 78.
+    - Die Runden erzeugten 126, 92 und 93 Tokens, im Kontext blieben 37,
+      64 und 82.
+    - Ein aus dem Datensatz neu eingespielter Chat gibt dieselbe vierte
+      Antwort, Token für Token.
+  - **Verlorener Schnappschuss** (Runner von außen zurückgesetzt): Die
+    Runde scheitert einmal. Die Konversation bleibt nutzbar, die Runde
+    bleibt vorgemerkt, und die Wiederholung spielt den Datensatz neu ein
+    (`cached` = 0, Kontext = volles Rendern).
+  - **Bilder**, Bild, Folgefrage, zweites Bild:
+    - `cached` = 0, 315, 377, der Kontext ist jeweils das volle Rendern.
+    - Die dritte Antwort ist gleich der eines einzigen Prefills des ganzen
+      Transkripts von leerem KV (660 Tokens).
+- **Nicht geprüft:** ein Lauf in der App selbst. Der App- und
+  Decode-Service-Code ist unverändert, er reicht Datensatz und Zahlen
+  durch. Das gehört zu Phase 5.
 
 ### Phase 5: Doku und Messung
 

@@ -250,3 +250,28 @@ struct InklingTemplateTests {
         #expect(bridge.last == 200_010)
     }
 }
+
+extension InklingTemplateTests {
+    /// A conversation that returns to its prompt snapshot prefills the
+    /// previous answer as these tokens. They have to be exactly what a full
+    /// render of the transcript puts there, or the live chat and a fresh
+    /// render (history replay, the server) would show the model different
+    /// contexts.
+    @Test("The rendered assistant turn bridges two prompts", arguments: [
+        "Paris.", "", "  spaced \n answer\n", "Zürich – 東京 🚀",
+    ])
+    func assistantTurnBridgesTwoPrompts(answer: String) throws {
+        for effort in [ReasoningEffort.default, .low, .level(0.5)] {
+            let first = [Message(role: .user, content: "Capital of France?")]
+            let opening = try tok.encodeChat(first, reasoningEffort: effort)
+            let turn = try #require(tok.encodeAssistantTurn(content: answer))
+            let follow = tok.encodeTextContinuation(userContent: "And of Italy?",
+                                                    reasoningEffort: effort)
+            let full = try tok.encodeChat(
+                first + [Message(role: .assistant, content: answer),
+                         Message(role: .user, content: "And of Italy?")],
+                reasoningEffort: effort)
+            #expect(opening + turn + follow == full)
+        }
+    }
+}

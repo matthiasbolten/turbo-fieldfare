@@ -607,7 +607,17 @@ therefore saves its state at the end of each prompt
 The next request restores that state when it starts with the previous prompt,
 token for token, and its images there have the same content hashes. It then
 prefills only the canonical assistant turn and the new message, encoding only
-the images after the previous prompt. The plan, costs and measurements are in
+the images after the previous prompt.
+
+The app's `MultimodalConversation` does the same. Its record of a turn is the
+template's rendering: the prompt, then the answer text as
+`GFTokenizer.encodeAssistantTurn` encodes it, without the thinking. The next
+turn restores the snapshot and prefills that answer along with the new
+message. The live chat, a replay from history and the server therefore give
+the model the same context. A replayed conversation's KV is exactly its
+record, so its first turn resumes on it as before. A turn that fails after
+the KV moved resets the runner and replays the record. The plan, costs and
+measurements are in
 [INKLING2_PROMPT_SNAPSHOT_PLAN.md](INKLING2_PROMPT_SNAPSHOT_PLAN.md).
 
 Both residency policies apply unchanged: under load on demand the routed

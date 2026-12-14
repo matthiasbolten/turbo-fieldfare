@@ -230,7 +230,9 @@ enum MultimodalConversationKVRecovery {
 public struct MultimodalTurnResult: Sendable {
     public let text: String
     public let promptTokens: Int
-    /// Tokens served from the retained KV rather than prefilled again.
+    /// Tokens served from the retained KV rather than prefilled again. On
+    /// Inkling, the previous turn's prompt: the turn returns to its snapshot
+    /// and prefills the previous answer along with its own message.
     public let cachedTokens: Int
     /// Tokens this turn put through prefill. `RawCompletion` computes it as
     /// `promptIds.count - cachedPromptTokens`, so it is a derivation of the two
@@ -267,6 +269,11 @@ public struct MultimodalTurnResult: Sendable {
     /// order reproduces the KV exactly. Re-tokenising the transcript's text
     /// cannot: the pinned template strips historical thought spans and trims
     /// content, so the record has to be the IDs.
+    ///
+    /// Inkling is the exception. Its turns return to a prompt snapshot, so
+    /// this is the answer as the template renders it in history, without the
+    /// thinking, and the concatenation is what the next turn's context holds
+    /// rather than what the KV holds now.
     public let generatedTokenIDs: [Int32]
     public let uncommittedBoundaryTokenIDs: [Int32]
     public let boundaryNeedsReplay: Bool
@@ -321,6 +328,23 @@ public actor MultimodalConversation {
     /// plain embeddings and answer as though the images had never been sent.
     /// Inkling's features are at most 9.4 MB per image.
     private var kvImageSpans: [MultimodalImageSpan] = []
+    /// Inkling only: the runner's state at the end of the last turn's prompt.
+    ///
+    /// Inkling's template drops the thinking of earlier turns, so its KV after
+    /// a turn holds tokens a fresh render of the transcript does not. With a
+    /// snapshot, `kvTokenIDs` records the turn as the template renders it
+    /// (prompt plus the answer text, see `encodeAssistantTurn`), and the next
+    /// turn returns the runner to the end of the prompt and prefills the
+    /// answer from there. The live chat, a replay from history and the server
+    /// then give the model the same context. Nil whenever the runner's KV is
+    /// exactly `kvTokenIDs` (after a replay or restore) or has to be rebuilt.
+    private var promptSnapshot: RawPromptSnapshot?
+
+    /// Whether turns return to a prompt snapshot instead of resuming on the
+    /// generated tokens: Inkling, whose runner can save its state.
+    private var usesPromptSnapshots: Bool {
+        tokenizer.dialect == .inkling && runner is any PromptStateSnapshotting
+    }
 
     /// Recurrent state (gated DeltaNet, Inkling's short convolutions) cannot
     /// drop its newest tokens; those models replay instead.
@@ -446,6 +470,7 @@ public actor MultimodalConversation {
         runner.reset()
         kvTokenIDs.removeAll(keepingCapacity: true)
         kvImageSpans.removeAll()
+        promptSnapshot = nil
         pending = nil
         lineageBroken = false
         uncommittedBoundary = []
@@ -464,6 +489,10 @@ public actor MultimodalConversation {
         // using it.
         await waitForGeneration()
         runner.reset()
+        // The snapshot's copies (up to ~170 MiB on Inkling) outlive a reset
+        // for the next turn's reuse; a closed conversation has none.
+        (runner as? any PromptStateSnapshotting)?.discardPromptSnapshot()
+        promptSnapshot = nil
         kvTokenIDs.removeAll(keepingCapacity: false)
         kvImageSpans.removeAll()
         pending = nil
@@ -531,7 +560,11 @@ public actor MultimodalConversation {
         }
 
         let replaying = kvNeedsReplay
-        let cached = replaying ? 0 : kvTokenIDs.count
+        // Returning to the snapshot keeps the prompt it was taken at and
+        // prefills the rest of `kvTokenIDs`: the previous answer as the
+        // template renders it.
+        let snapshot = replaying ? nil : promptSnapshot
+        let cached = replaying ? 0 : (snapshot?.state.position ?? kvTokenIDs.count)
         let turn = try await encodeTurn(parts: parts, images: images,
                                         reasoningEffort: reasoningEffort,
                                         checkCancellation: checkCancellation)
@@ -576,7 +609,8 @@ public actor MultimodalConversation {
         } else if replaying, let turnInput {
             multimodalInput = try turnInput.prepending(kvTokenIDs)
         } else {
-            multimodalInput = turnInput
+            // Empty unless the turn returns to a snapshot.
+            multimodalInput = try turnInput?.prepending(Array(kvTokenIDs.dropFirst(cached)))
         }
         if multimodalInput != nil,
            let coerced = effectivePrefill.coercedForImagePrompt() {
@@ -609,7 +643,9 @@ public actor MultimodalConversation {
             context: context,
             scratch: scratch,
             prefillConfig: effectivePrefill,
-            start: cached == 0 ? .reset : .resume(cachedPromptTokens: cached),
+            start: cached == 0 ? .reset
+                : snapshot.map { .restore($0) } ?? .resume(cachedPromptTokens: cached),
+            capturePromptSnapshot: usesPromptSnapshots,
                 // Cancellation mid-decode ends the turn at a token boundary
                 // and returns the partial result; throwing here instead would
                 // condemn the lineage for a KV that is perfectly resumable.
@@ -635,6 +671,13 @@ public actor MultimodalConversation {
                 }
         } catch let generationError {
             if runner.continuationPosition != positionBefore { kvAdvanced = true }
+            // A turn that returns to a snapshot cannot tell from the cursor
+            // whether the runner's state is still good: a restore that fails
+            // midway leaves it half copied with the cursor unmoved, and a
+            // snapshot the runner no longer holds would fail every retry.
+            // Rebuilding from the record is right in every case; a failure
+            // that touched nothing only costs one replay.
+            if snapshot != nil { kvAdvanced = true }
             // A failure that moved the KV used to condemn the lineage outright,
             // but the same rewind the stop-string path uses can usually put the
             // cursor back at the turn start: a cancellation caught between
@@ -644,6 +687,7 @@ public actor MultimodalConversation {
             // the SWA ring slack fails, and only then is the lineage unusable.
             if kvAdvanced, !canRewind {
                 runner.reset()
+                promptSnapshot = nil
                 kvNeedsReplay = !kvTokenIDs.isEmpty
             } else if kvAdvanced {
                 do {
@@ -678,6 +722,32 @@ public actor MultimodalConversation {
                     features: $0.features)
             }
         }
+        if let captured = result.promptSnapshot,
+           let answer = tokenizer.encodeAssistantTurn(content: text) {
+            // The record is the template's rendering, not the KV: the prompt
+            // and the answer text. The generated tokens behind the snapshot,
+            // thinking included, are never resumed on, so neither the
+            // stop-string trim nor a boundary replay applies to them.
+            promptSnapshot = captured
+            kvTokenIDs = promptIDs + answer
+            uncommittedBoundary = []
+            boundaryNeedsReplay = false
+            return MultimodalTurnResult(
+                text: text,
+                promptTokens: promptIDs.count,
+                cachedTokens: cached,
+                computedPrefillTokens: result.computedPrefillTokens,
+                kvTokens: kvTokenIDs.count,
+                completionTokens: result.newTokens,
+                reason: result.reason,
+                prefillSeconds: result.prefillSeconds,
+                decodeSeconds: result.decodeSeconds,
+                promptTokenIDs: boundary + turn.effectiveTokenIDs,
+                generatedTokenIDs: answer,
+                uncommittedBoundaryTokenIDs: [],
+                boundaryNeedsReplay: false)
+        }
+        promptSnapshot = nil
         kvTokenIDs = result.kvBackedTokenIDs
         // A stop-string match discards the text of the tokens that formed it,
         // but all except the final one were already committed to the KV. Left
@@ -865,6 +935,7 @@ public actor MultimodalConversation {
         }
 
         kvTokenIDs = lineage.tokenIDs
+        promptSnapshot = nil
         kvImageSpans = canRewind ? [] : spans
         uncommittedBoundary = lineage.uncommittedBoundary
         boundaryNeedsReplay = lineage.boundaryNeedsReplay

@@ -495,6 +495,10 @@ in the inspector and streams the thinking into a collapsible section above
 the answer; the CLI writes it to stderr and keeps stdout for the answer; the
 server takes `reasoning_effort` and returns the thinking as
 `reasoning_content`. The server serves Inkling as `inkling-2-mini`.
+As in the chat template, later turns see the earlier answers but not their
+thinking. The app and the server save the model state at the end of each
+prompt and return to it for the next turn, so only the previous answer and
+the new message are processed again.
 
 The forward pass is validated against a CPU reference on a small synthetic
 model. On the production checkpoint, teacher-forced logits on four prompts
