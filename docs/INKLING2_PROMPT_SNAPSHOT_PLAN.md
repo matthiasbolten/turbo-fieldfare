@@ -1,6 +1,6 @@
 # Inkling 2: Prompt-Cache über einen Zustands-Schnappschuss
 
-Stand: 14.12.2026. Phase 1 ist umgesetzt, die Phasen 2–5 sind offen.
+Stand: 14.12.2026. Die Phasen 1 und 2 sind umgesetzt, die Phasen 3–5 sind offen.
 
 ## Problem
 
@@ -60,13 +60,14 @@ Inkling hat 48 Layer-Durchläufe: Prelude 0–5, Kern 6–17 dreimal, Coda
 
 Der Ring muss nur gesichert werden, wenn ein Schritt eine Zeile
 überschreibt, die der Zustand an P noch braucht. Position p landet im Slot
-`p % capacity`. Nötig sind die Positionen ab max(0, P − 1.024). Die erste
-schädliche Schreibposition ist also max(0, P − 1.024) + capacity. Ab P ≥ 1.024
-ist das P + 63, bei kürzeren Prompts erst Position 1.087. Der Runner kopiert
+`p % capacity`. Eine Abfrage an q liest die Positionen q − 1.023 … q. Nötig
+sind also die Positionen ab max(0, P − 1.023). Die erste schädliche
+Schreibposition ist max(0, P − 1.023) + capacity. Ab P ≥ 1.023 ist das
+P + 64, bei kürzeren Prompts erst Position 1.087. Der Runner kopiert
 die Ringe deshalb erst unmittelbar vor dem ersten Schritt, der diese Grenze
 erreicht. Bis dahin sind die nötigen Zeilen noch unversehrt. Kurze Chats
 kopieren nie. Lange Chats kopieren einmal je Runde, sobald die Antwort mehr
-als 63 Tokens hat. Die Kopie ist ein Blit der ganzen Puffer, weil die Zeilen
+als 64 Tokens hat. Die Kopie ist ein Blit der ganzen Puffer, weil die Zeilen
 eines Slots im kopfweisen Layout nicht zusammenhängen. Bei `maxContext` <
 1.087 reicht der Ring über den ganzen Kontext, und es wird nie kopiert.
 
@@ -78,7 +79,9 @@ eines Slots im kopfweisen Layout nicht zusammenhängen. Bei `maxContext` <
   `ContinuableLogitProducer` in `LogitProducer.swift`):
   - `capturePromptSnapshot() throws -> PromptStateSnapshot`: kopiert die
     Conv-Zustände und merkt sich P, die Grenze für die Ringe und eine
-    fortlaufende Kennung. Ein neuer Schnappschuss ersetzt den alten.
+    Kennung, die im ganzen Prozess eindeutig ist. Ein Runner nimmt also nie
+    den Schnappschuss eines anderen an. Ein neuer Schnappschuss ersetzt den
+    alten.
   - `restorePromptSnapshot(_:) throws`: kopiert zurück, die Ringe nur, wenn
     sie gesichert wurden, und setzt `position = P`. Wirft, wenn der
     Schnappschuss nicht der aktuelle ist, der Runner inkonsistent ist oder
@@ -99,8 +102,11 @@ eines Slots im kopfweisen Layout nicht zusammenhängen. Bei `maxContext` <
 - Prompt von 7 Tokens, Schnappschuss, 1–8 Tokens Umweg, zurückspringen und
   eine Fortsetzung vorfüllen. Die Logits entsprechen der CPU-Referenz für
   Prompt plus Fortsetzung.
-- Geprüft für Chunk 3 und 7, jeweils mit und ohne Ring-Kopie. Ob kopiert
-  wurde, ist ausdrücklich geprüft.
+- Geprüft für Chunk 3 und 7, jeweils mit und ohne Ring-Kopie, auch genau an
+  der Grenze: Bei Chunk 3 kopieren 3 Umweg-Tokens nicht, 4 schon; bei Chunk 7
+  kopieren 7 nicht, 8 schon. Ob kopiert wurde, ist ausdrücklich geprüft.
+- Zwei Runner mit gleich langen Prompts nehmen den Schnappschuss des
+  jeweils anderen nicht an.
 - Danach eine zweite Runde mit anderem Umweg und anderer Fortsetzung zum
   selben Schnappschuss.
 - Ein älterer Schnappschuss, einer nach `reset()` oder nach
@@ -108,20 +114,48 @@ eines Slots im kopfweisen Layout nicht zusammenhängen. Bei `maxContext` <
   werfen.
 - Alle Tests laufen durch, ebenso `InklingRunnerTests` und
   `InklingRunnerImageTests`.
+- Codex-Review (14.12.): Die Kennung zählte zuerst je Runner und war damit
+  zwischen Runnern verwechselbar. Außerdem rechnete die Grenze ab P − 1.024
+  und kopierte so einen Token früher als nötig. Beides ist behoben. Weitere
+  Zustände, die über Tokens hinweg leben, hat das Review nicht gefunden.
 - Nicht eigens getestet ist das Zurückspringen nach einem fehlgeschlagenen
   Schritt. Es nutzt dieselbe Prüfung auf Inkonsistenz wie jeder andere
   Schritt, die `failedStepBlocksContinuationUntilReset` abdeckt.
 
 ### Phase 2: RawCompletion
 
-- `RawCompletionStart` bekommt den Fall `.restore(cachedPromptTokens:)`. Er
-  ruft `restorePromptSnapshot(_:)` auf und prüft, dass P gleich
-  `cachedPromptTokens` ist. Danach läuft alles wie bei `.resume`.
-- Neuer Parameter `capturePromptSnapshot: Bool`. Ist er gesetzt und kann der
-  Producer Schnappschüsse, wird nach `runRawPrefillBody` und vor dem ersten
-  Decode-Schritt gesichert. `RawDecodeResult` meldet die gesicherte Position.
-- Ausstehende spekulative Arbeit (`finishRequest`) ist vorher abgeschlossen.
-  Das ist heute schon so, der Test prüft es aber ausdrücklich.
+- `RawCompletionStart` bekommt den Fall `.restore(RawPromptSnapshot)`.
+  `RawPromptSnapshot` enthält den Schnappschuss des Producers und die
+  Token-IDs des Prompts, an dessen Ende er genommen wurde.
+- Vor jedem Eingriff in den Producer wird geprüft:
+  - Das neue Prompt beginnt mit diesen IDs und ist länger.
+  - Der Producer kann Schnappschüsse.
+- Danach ruft der Fall `restorePromptSnapshot(_:)` und
+  `prepareForContinuation` auf und füllt nur den Rest vor.
+- Bilder lassen sich an den IDs nicht unterscheiden, weil der Platzhalter
+  bei jedem Bild derselbe ist. Ein Aufrufer mit Bild-Prompts vergleicht die
+  Bilder deshalb selbst, wie der Server über die Hashes.
+- `runRawCompletion(..., capturePromptSnapshot:)`: Ist der Parameter
+  gesetzt, sichert die Schleife nach dem Prefill und vor dem ersten
+  Decode-Schritt. Sie prüft, dass der Schnappschuss genau am Prompt-Ende
+  liegt, und meldet ihn in `RawDecodeResult.promptSnapshot`. Ein Producer
+  ohne Schnappschüsse läuft wie bisher und meldet `nil`.
+
+**Stand (erledigt, 14.12.):** umgesetzt wie oben. Neue Tests in
+`RawCompletionLoopTests+Snapshot.swift` mit einem protokollierenden
+Producer:
+
+- Reihenfolge `reset`, Prefill, Sichern, dann Decode.
+- Folgerunde mit `restore`, `prepare`, Prefill nur des neuen Teils und neuem
+  Sichern, mit den passenden `cachedPromptTokens`.
+- Ein ersetzter Schnappschuss wird abgelehnt.
+- Ein Prompt mit anderem Präfix, ohne neue Tokens oder kürzer wird
+  abgelehnt, ebenso ein Producer ohne Schnappschüsse. In allen diesen Fällen
+  bleibt der Producer unberührt.
+- Ein Producer ohne Schnappschüsse liefert `nil`.
+
+Zusammen mit `RawCompletionLoopTests`, den Runner-Tests und den
+Fortschrittstests laufen 33 Tests durch.
 
 ### Phase 3: Server
 

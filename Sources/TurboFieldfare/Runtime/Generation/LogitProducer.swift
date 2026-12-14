@@ -1,4 +1,5 @@
 import Metal
+import Synchronization
 
 /// Produces next-token logits for the `Generator`. The production
 /// implementation is `RealForwardRunner`; tests use scripted logits so decode
@@ -18,9 +19,19 @@ public protocol ContinuableLogitProducer: LogitProducer {
 /// A saved producer state at one position, valid only for the producer that
 /// took it and only until that producer takes another, resets, or fails.
 public struct PromptStateSnapshot: Hashable, Sendable {
+    /// Unique in the process, not per producer, so a producer can never take
+    /// another one's snapshot for its own.
     let id: UInt64
     /// Tokens the state holds; a restore returns the producer here.
     public let position: Int
+
+    private static let lastID = Atomic<UInt64>(0)
+
+    /// A snapshot with an id no other snapshot in the process has.
+    init(position: Int) {
+        id = Self.lastID.add(1, ordering: .relaxed).newValue
+        self.position = position
+    }
 }
 
 /// Producers whose state cannot drop its newest tokens, but which can save it

@@ -94,7 +94,6 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
         var ringsCopied: Bool
     }
     private var saved: SavedPrompt?
-    private var snapshotSerial: UInt64 = 0
     /// Snapshot storage, kept across snapshots until `discardPromptSnapshot()`.
     private var savedConvStates: [[MTLBuffer]] = []
     private var savedRings: [Int: (k: MTLBuffer, v: MTLBuffer)] = [:]
@@ -1131,13 +1130,12 @@ extension InklingForwardRunner: PromptStateSnapshotting {
         blit.endEncoding()
         submit(cb)
         try drain()
-        // The first position a restored step reads from a ring is the window
-        // before the snapshot; a write lands on the slot of the position one
-        // capacity earlier.
-        let lowestNeeded = max(0, position - cfg.slidingWindow)
+        // A query at q reads the keys of q - window + 1 ... q, so the first
+        // restored step needs the window before the snapshot less one. A write
+        // lands on the slot of the position one capacity earlier.
+        let lowestNeeded = max(0, position - cfg.slidingWindow + 1)
         let ringSafeEnd = localVisits.map { lowestNeeded + capacities[$0] }.min() ?? .max
-        snapshotSerial &+= 1
-        let snapshot = PromptStateSnapshot(id: snapshotSerial, position: position)
+        let snapshot = PromptStateSnapshot(position: position)
         saved = SavedPrompt(snapshot: snapshot, ringSafeEnd: ringSafeEnd, ringsCopied: false)
         return snapshot
     }

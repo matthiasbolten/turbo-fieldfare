@@ -15,23 +15,47 @@ public enum RawDecodeProgress: Sendable {
     case reasoning(String)
 }
 
+/// The producer state saved at the end of a prompt, with the prompt it holds.
+/// Token ids alone cannot tell images apart: a caller restoring an image
+/// prompt has to compare the images itself.
+public struct RawPromptSnapshot: Sendable, Equatable {
+    public let state: PromptStateSnapshot
+    public let promptTokenIDs: [Int32]
+}
+
 public enum RawCompletionStart: Sendable, Equatable {
     case reset
     case resume(cachedPromptTokens: Int)
+    /// Returns the producer to the end of an earlier prompt, which the new
+    /// prompt has to start with, and prefills only the rest.
+    case restore(RawPromptSnapshot)
 
-    /// How many of `promptCount` tokens the producer's KV already holds.
-    func cachedPromptTokens(promptCount: Int, producer: any LogitProducer) throws -> Int {
+    /// How many of `promptIds` the producer's KV already holds.
+    func cachedPromptTokens(promptIds: [Int32], producer: any LogitProducer) throws -> Int {
         switch self {
         case .reset:
             return 0
         case .resume(let count):
-            guard count > 0, count < promptCount else {
+            guard count > 0, count < promptIds.count else {
                 throw GeneratorError.invalidContinuation(
                     "cached prompt token count must be greater than zero and less than the effective prompt")
             }
             guard producer is any ContinuableLogitProducer else {
                 throw GeneratorError.invalidContinuation(
                     "producer does not support continuation")
+            }
+            return count
+        case .restore(let snapshot):
+            let count = snapshot.state.position
+            guard count > 0, count < promptIds.count,
+                  snapshot.promptTokenIDs.count == count,
+                  promptIds.prefix(count).elementsEqual(snapshot.promptTokenIDs) else {
+                throw GeneratorError.invalidContinuation(
+                    "the prompt does not continue the snapshot's prompt")
+            }
+            guard producer is any PromptStateSnapshotting else {
+                throw GeneratorError.invalidContinuation(
+                    "producer cannot restore a prompt snapshot")
             }
             return count
         }
@@ -100,7 +124,7 @@ private func runRawPrefillBody(
     onProgress: (RawDecodeProgress) -> Void
 ) async throws -> RawPrefillOutcome {
     let cachedPromptTokens = try start.cachedPromptTokens(
-        promptCount: promptIds.count, producer: producer)
+        promptIds: promptIds, producer: producer)
     let computedPrefillTokens = promptIds.count - cachedPromptTokens
     if let multimodalInput {
         // Under resume the multimodal input is the tail that still has to be
@@ -143,6 +167,10 @@ private func runRawPrefillBody(
     case .resume:
         let continuable = producer as! any ContinuableLogitProducer
         try continuable.prepareForContinuation(expectedPosition: cachedPromptTokens)
+    case .restore(let snapshot):
+        let snapshotting = producer as! any PromptStateSnapshotting
+        try snapshotting.restorePromptSnapshot(snapshot.state)
+        try snapshotting.prepareForContinuation(expectedPosition: cachedPromptTokens)
     }
     let prefillStart = Date()
     var position = cachedPromptTokens
@@ -223,6 +251,9 @@ public struct RawDecodeResult: Sendable {
     public let kvBackedTokenIDs: [Int32]
     public let uncommittedBoundaryTokenIDs: [Int32]
     public let withheldTrailingKVTokens: Int
+    /// Set when the caller asked for one and the producer can save its state:
+    /// the state at the end of `promptIds`, before any generated token.
+    public let promptSnapshot: RawPromptSnapshot?
 
     public init(prefillTokens: Int,
                 cachedPromptTokens: Int,
@@ -234,7 +265,8 @@ public struct RawDecodeResult: Sendable {
                 kvPosition: Int,
                 kvBackedTokenIDs: [Int32],
                 uncommittedBoundaryTokenIDs: [Int32],
-                withheldTrailingKVTokens: Int = 0) {
+                withheldTrailingKVTokens: Int = 0,
+                promptSnapshot: RawPromptSnapshot? = nil) {
         self.prefillTokens = prefillTokens
         self.cachedPromptTokens = cachedPromptTokens
         self.computedPrefillTokens = computedPrefillTokens
@@ -246,6 +278,7 @@ public struct RawDecodeResult: Sendable {
         self.kvBackedTokenIDs = kvBackedTokenIDs
         self.uncommittedBoundaryTokenIDs = uncommittedBoundaryTokenIDs
         self.withheldTrailingKVTokens = withheldTrailingKVTokens
+        self.promptSnapshot = promptSnapshot
     }
 }
 
@@ -313,6 +346,7 @@ public func runRawCompletion(producer: any LogitProducer,
                              scratch: RawCompletionScratch,
                              prefillConfig: PrefillRuntimeConfig = .defaultChunked,
                              start: RawCompletionStart = .reset,
+                             capturePromptSnapshot: Bool = false,
                              shouldStop: () -> Bool = { false },
                              onProgress: (RawDecodeProgress) -> Void) async throws -> RawDecodeResult {
     try await withFinishedInferenceRequest(producer: producer) {
@@ -320,6 +354,7 @@ public func runRawCompletion(producer: any LogitProducer,
             producer: producer, tokenizer: tokenizer, promptIds: promptIds,
             multimodalInput: multimodalInput, config: config, context: context,
             scratch: scratch, prefillConfig: prefillConfig, start: start,
+            capturePromptSnapshot: capturePromptSnapshot,
             shouldStop: shouldStop, onProgress: onProgress)
     }
 }
@@ -333,6 +368,7 @@ private func runRawCompletionBody(producer: any LogitProducer,
                                   scratch: RawCompletionScratch,
                                   prefillConfig: PrefillRuntimeConfig,
                                   start: RawCompletionStart,
+                                  capturePromptSnapshot: Bool,
                                   shouldStop: () -> Bool,
                                   onProgress: (RawDecodeProgress) -> Void) async throws -> RawDecodeResult {
     try config.validate()
@@ -350,7 +386,7 @@ private func runRawCompletionBody(producer: any LogitProducer,
     // is still refused before the context-overflow check, which is the order
     // callers have always seen.
     let cachedPromptTokens = try start.cachedPromptTokens(
-        promptCount: promptIds.count, producer: producer)
+        promptIds: promptIds, producer: producer)
 
     // Inkling and Qwen4 turns interleave thinking with answer text (Inkling
     // also tool-call JSON); only answer text reaches the detokenizer and the stop-string matcher.
@@ -387,6 +423,18 @@ private func runRawCompletionBody(producer: any LogitProducer,
     var history = prefill.history
     var position = prefill.position
     let prefillSeed = prefill.seed
+
+    // Saved before the first decode step writes past the prompt. Producers
+    // that cannot save their state return no snapshot; they continue as before.
+    var promptSnapshot: RawPromptSnapshot?
+    if capturePromptSnapshot, let snapshotting = producer as? any PromptStateSnapshotting {
+        let state = try snapshotting.capturePromptSnapshot()
+        guard state.position == promptIds.count, position == promptIds.count else {
+            throw GeneratorError.invalidContinuation(
+                "the prompt snapshot is at \(state.position), the prompt ends at \(promptIds.count)")
+        }
+        promptSnapshot = RawPromptSnapshot(state: state, promptTokenIDs: promptIds)
+    }
 
     let decodeStart = Date()
     let prefillSeconds = prefill.prefillSeconds
@@ -470,7 +518,8 @@ private func runRawCompletionBody(producer: any LogitProducer,
                            kvBackedTokenIDs: history,
                            uncommittedBoundaryTokenIDs: uncommittedBoundaryTokenIDs,
                            withheldTrailingKVTokens: reason == .stopString
-                               ? trailingInvisibleTokens : 0)
+                               ? trailingInvisibleTokens : 0,
+                           promptSnapshot: promptSnapshot)
 }
 
 /// Samples one token. The output slot is poisoned first and the command
