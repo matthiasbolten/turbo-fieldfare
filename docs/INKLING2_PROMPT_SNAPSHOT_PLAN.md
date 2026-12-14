@@ -1,6 +1,6 @@
 # Inkling 2: Prompt-Cache über einen Zustands-Schnappschuss
 
-Stand: 14.12.2026. Die Phasen 1–5 sind umgesetzt. Offen ist nur ein Bild-Chat in der App selbst (siehe Phase 5).
+Stand: 14.12.2026. Die Phasen 1–5 sind umgesetzt.
 
 ## Problem
 
@@ -391,11 +391,25 @@ Modellprozess; vor jedem Start Vorabprüfungen nach AGENTS.md.
     zurück (`cachedTokens` 99, Prompt 125, Anzeige 138).
   - Alle Antworten waren sachlich passend (Frankreich, Paris, Seine,
     Ärmelkanal, Calais).
-- **Nicht geprüft:** ein Bild-Chat in der App selbst. Der Dateidialog
-  läuft in einem eigenen Prozess und ließ sich im Hintergrund nicht
-  bedienen; Einfügen hätte die Zwischenablage überschrieben. Bilder in
-  `MultimodalConversation` decken die Modelltests aus Phase 4 ab, am
-  Server die Läufe aus Phase 3.
+- **App, Bild-Chat** (gleicher Build, neuer Datenordner): Die Bilder kamen
+  über den Dateidialog „Add images“; den bediente ich mit voller
+  Bildschirmkontrolle, weil er in einem eigenen Prozess läuft.
+  - **Bild 1** (Marsoberfläche, 641×641): `cachedTokens` 0, Prompt 318.
+    853 Tokens erzeugt, 62 im Verlauf, die Beschreibung passt. Prompt plus
+    Antwort überschreiten Zeile 1.087, der Ring wurde also kopiert. Der
+    Speicher im HUD stieg von 2,71 GB (Text-Chat ohne Kopie) auf 2,9 GB.
+  - **Folgefrage ohne Bild:** `cachedTokens` 318, Prompt 393, Antwort
+    „Mars.“. Der Rücksprung klappt also auch nach einer Ring-Kopie, und
+    das Bild wird nicht neu kodiert.
+  - **Bild 2** (roter Kreis, blaues Quadrat, „ZEBRA 4827“): `cachedTokens`
+    393, Prompt 810. Nur das neue Bild wird kodiert. Die Antwort liest den
+    Text und grenzt das Bild richtig vom ersten ab.
+  - **Anzeige:** 380, 398 und 867 von 8,2K, also jeweils Prompt plus
+    kanonische Antwort. Der Speicher lag am Ende bei 3,11 GB.
+  - **Neu-Einspielen:** New Chat, dann den gespeicherten Chat öffnen und
+    nach dem ersten Bild fragen. Der Datensatz wird mit beiden Bildern
+    neu vorgefüllt (Statuszeile „Prefill 0/867“), `cachedTokens` 867,
+    Prompt 896. Die Antwort bezieht sich auf das erste Bild.
 
 ## Risiken und offene Punkte
 
