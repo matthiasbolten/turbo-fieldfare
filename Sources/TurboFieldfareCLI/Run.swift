@@ -40,6 +40,11 @@ enum PromptInput {
         if case .multimodal = self { return true }
         return false
     }
+
+    var isRaw: Bool {
+        if case .raw = self { return true }
+        return false
+    }
 }
 
 public struct RunResult: Equatable, Sendable {
@@ -68,8 +73,8 @@ public func run(args: Args,
         }
         let tokenizer = try await GFTokenizer.load(forModelDirectory: modelURL)
         let architecture = try ArchConfig.forModelDirectory(modelURL)
-        guard !input.hasImages || architecture.family == .gemma4 else {
-            return errored(stderr, "image input is only available for Gemma 4, "
+        guard !input.hasImages || architecture.family.supportsImageInput else {
+            return errored(stderr, "image input is only available for Gemma 4 and Inkling 2, "
                            + "not \(architecture.family.rawValue)", 2)
         }
         guard args.maxContext <= architecture.maxPositionEmbeddings else {
@@ -83,22 +88,22 @@ public func run(args: Args,
         var promptIds: [Int32]
         var multimodalMessages: [MultimodalMessage]?
         var imageURLs: [UUID: URL] = [:]
+        var effort = ReasoningEffort.default
+        let levels = ReasoningEffort.levelNames(for: tokenizer.dialect)
+        if let value = args.reasoningEffort, !levels.isEmpty, !input.isRaw {
+            guard let parsed = ReasoningEffort(parsing: value, dialect: tokenizer.dialect) else {
+                let numbers = tokenizer.dialect == .inkling ? ", or 0...0.99" : ""
+                return errored(stderr, "--reasoning-effort \(value) is not a level of this model; "
+                               + "use " + levels.joined(separator: ", ") + numbers, 2)
+            }
+            effort = parsed
+        }
         switch input {
         case .raw(let text):
             multimodalMessages = nil
             promptIds = tokenizer.encode(text, addBOS: true)
         case .messages(let messages):
             multimodalMessages = nil
-            var effort = ReasoningEffort.default
-            let levels = ReasoningEffort.levelNames(for: tokenizer.dialect)
-            if let value = args.reasoningEffort, !levels.isEmpty {
-                guard let parsed = ReasoningEffort(parsing: value, dialect: tokenizer.dialect) else {
-                    let numbers = tokenizer.dialect == .inkling ? ", or 0...0.99" : ""
-                    return errored(stderr, "--reasoning-effort \(value) is not a level of this model; "
-                                   + "use " + levels.joined(separator: ", ") + numbers, 2)
-                }
-                effort = parsed
-            }
             promptIds = try tokenizer.encodeChat(messages, reasoningEffort: effort)
         case .multimodal(let messages, let images):
             multimodalMessages = messages
@@ -137,7 +142,8 @@ public func run(args: Args,
         var effectiveArgs = args
         if args.resolvesPrefillChunkAuto {
             let promptTokens = input.hasImages
-                ? try estimatedPromptTokens(input: input, tokenizer: tokenizer, device: device)
+                ? try estimatedPromptTokens(input: input, tokenizer: tokenizer, device: device,
+                                            family: architecture.family)
                 : promptIds.count
             effectiveArgs.prefillChunkTokens =
                 PrefillRuntimeConfig.autoChunkTokens(promptTokens: promptTokens)
@@ -187,14 +193,23 @@ public func run(args: Args,
             // The device from the guard above, not a fresh `MetalContext`:
             // building one compiles every shader module, and planning never
             // touches the GPU.
-            let preprocessor = Gemma4ImagePreprocessor(device: device, config: VisionConfig())
+            let layout = architecture.family.visionFeatureLayout ?? .gemma4
+            let gemmaPreprocessor = layout == .gemma4
+                ? Gemma4ImagePreprocessor(device: device, config: VisionConfig()) : nil
+            let inklingPreprocessor = layout == .inkling2
+                ? InklingImagePreprocessor(device: device) : nil
             var projected = 0
             for id in ordered {
                 guard let url = imageURLs[id] else { continue }
-                let plan = try preprocessor.plan(fileURL: url)
-                imagePlans[id] = plan
-                projected += plan.geometry.softTokenCount
-                    + VisionImageTokenBudget.markerTokensPerImage
+                if let gemmaPreprocessor {
+                    let plan = try gemmaPreprocessor.plan(fileURL: url)
+                    imagePlans[id] = plan
+                    projected += plan.geometry.softTokenCount
+                } else if let inklingPreprocessor {
+                    // Headers only; images above the limit are scaled down.
+                    projected += try inklingPreprocessor.geometry(fileURL: url).tokenCount
+                }
+                projected += VisionImageTokenBudget.markerTokensPerImage(for: layout)
             }
             // The text counts too. The tokenizer is already loaded, so this is
             // free and it closes the common case: a prompt whose text overflows
@@ -235,7 +250,7 @@ public func run(args: Args,
                                                logitSoftcap: Float(model.config.finalLogitSoftcap))
         let multimodalInput: MultimodalPrefillInput?
         if let multimodalMessages {
-            let vision = try VisionRuntime.open(
+            let vision = try openVisionTower(
                 textModelURL: modelURL,
                 context: context,
                 visionPackURL: args.visionPack.map { URL(fileURLWithPath: $0) })
@@ -245,8 +260,8 @@ public func run(args: Args,
             for id in orderedImageIDs(messages: multimodalMessages, images: imageURLs) {
                 guard let url = imageURLs[id] else { continue }
                 try Task.checkCancellation()
-                if let plan = imagePlans[id] {
-                    features[id] = try vision.encodeImage(
+                if let plan = imagePlans[id], let gemma = vision as? VisionRuntime {
+                    features[id] = try gemma.encodeImage(
                         plan: plan,
                         languageModel: model,
                         residencyPolicy: args.visionResidency,
@@ -266,10 +281,11 @@ public func run(args: Args,
                 stderr.write(Data(
                     "[vision images=\(imageURLs.count) encode=\(String(format: "%.3f", seconds))s]\n".utf8))
             }
-            let rendered = try MultimodalPromptRenderer.render(
+            let rendered = try MultimodalPrompt.render(
                 messages: multimodalMessages,
                 featuresByID: features,
-                tokenizer: tokenizer)
+                tokenizer: tokenizer,
+                reasoningEffort: effort)
             promptIds = rendered.effectiveTokenIDs
             multimodalInput = rendered
             guard promptIds.count < args.maxContext else {
@@ -489,7 +505,8 @@ func orderedImageIDs(messages: [MultimodalMessage],
 func estimatedPromptTokens(
     input: PromptInput,
     tokenizer: GFTokenizer,
-    device: MTLDevice
+    device: MTLDevice,
+    family: ModelFamily = .gemma4
 ) throws -> Int {
     switch input {
     case .raw(let text):
@@ -506,16 +523,20 @@ func estimatedPromptTokens(
                 }
             }
         }
-        let preprocessor = Gemma4ImagePreprocessor(
-            device: device, config: VisionConfig())
+        let layout = family.visionFeatureLayout ?? .gemma4
         for url in images.values {
             // Not `try?`: an image that cannot be planned would count as zero
             // soft tokens, so `auto` would size the chunk for the text alone and
             // put the multimodal prompt back on the many-chunk path this flag
             // exists to avoid. An unplannable image fails the run anyway, and
             // failing here says why, before the load.
-            total += try preprocessor.plan(fileURL: url).geometry.softTokenCount
-            total += VisionImageTokenBudget.markerTokensPerImage
+            if layout == .inkling2 {
+                total += try InklingImagePreprocessor(device: device).geometry(fileURL: url).tokenCount
+            } else {
+                total += try Gemma4ImagePreprocessor(device: device, config: VisionConfig())
+                    .plan(fileURL: url).geometry.softTokenCount
+            }
+            total += VisionImageTokenBudget.markerTokensPerImage(for: layout)
         }
         return total
     }

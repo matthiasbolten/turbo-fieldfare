@@ -68,6 +68,27 @@ public struct AppModelInstallDescriptor: Equatable, Sendable, Identifiable {
         rangeStagingBytes: UInt64(RemoteChunkPolicy.defaultBytes),
         reserveBytes: 1_073_741_824)
 
+    /// The Inkling 2 image pack: the tower's BF16 tensors of the pinned
+    /// checkpoint, kept as they are.
+    public static let inklingVisionCompanion = AppModelInstallDescriptor(
+        displayName: "Inkling 2 Image Support",
+        repoID: "mlx-community/Inkling-2-Mini-4bit",
+        revision: "9c0e2960609ba7cb40daf92c6f7bf8ed56e1dd62",
+        sourceIndexSHA256: "6e2d0fbb83f4ec2488f22f521e57855375ea93b473a704da10871398f952d9f5",
+        approximateDownloadBytes: 640_385_024,
+        installedBytes: 640_385_024 + 4_194_304,
+        rangeStagingBytes: UInt64(RemoteChunkPolicy.defaultBytes),
+        reserveBytes: 1_073_741_824)
+
+    /// The image pack of a family, if it has one.
+    public static func visionCompanion(for family: ModelFamily) -> AppModelInstallDescriptor? {
+        switch family {
+        case .gemma4: return .visionCompanion
+        case .inkling2: return .inklingVisionCompanion
+        case .qwen36, .qwen4: return nil
+        }
+    }
+
     public static let qwen36 = AppModelInstallDescriptor(
         id: "qwen36",
         displayName: "Qwen3.6 35B-A3B 4-bit",

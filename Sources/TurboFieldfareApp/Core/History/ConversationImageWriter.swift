@@ -60,16 +60,30 @@ public struct ConversationImageWriter: Sendable {
     ///
     /// One preprocess, not two: the stored bytes are the ones this call
     /// patchified, so there is no second decode to disagree with the first.
+    /// `family` decides the preprocessing, so the stored copy is the input
+    /// that family's tower reads.
     public func write(
         attachment: StagedImage,
-        into imagesDirectory: URL
+        into imagesDirectory: URL,
+        family: ModelFamily = .gemma4
     ) throws -> ConversationImageRecord {
-        let preprocessor = Gemma4ImagePreprocessor(device: device)
-        let plan = try preprocessor.plan(fileURL: attachment.fileURL)
-        let output = try preprocessor.preprocess(plan, capturingModelInput: true)
-        guard let modelInput = output.modelInput else {
-            throw ConversationImageWriterError.modelInputUnavailable(
-                name: attachment.displayName)
+        let modelInput: VisionModelInputPixels
+        let softTokens: Int
+        if family == .inkling2 {
+            let image = try InklingImagePreprocessor(device: device)
+                .preprocess(fileURL: attachment.fileURL)
+            modelInput = image.modelInput
+            softTokens = image.geometry.tokenCount
+        } else {
+            let preprocessor = Gemma4ImagePreprocessor(device: device)
+            let plan = try preprocessor.plan(fileURL: attachment.fileURL)
+            let output = try preprocessor.preprocess(plan, capturingModelInput: true)
+            guard let captured = output.modelInput else {
+                throw ConversationImageWriterError.modelInputUnavailable(
+                    name: attachment.displayName)
+            }
+            modelInput = captured
+            softTokens = output.pixels.geometry.softTokenCount
         }
 
         try FileManager.default.createDirectory(
@@ -96,7 +110,7 @@ public struct ConversationImageWriter: Sendable {
             modelInputDigest: modelInput.digest,
             width: modelInput.width,
             height: modelInput.height,
-            softTokens: output.pixels.geometry.softTokenCount)
+            softTokens: softTokens)
     }
 
     static func writeAtomically(to url: URL, encode: (URL) throws -> Void) throws {

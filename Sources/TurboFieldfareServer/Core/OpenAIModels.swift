@@ -847,7 +847,7 @@ public enum OpenAIRequestValidator {
                             throw invalid("image_url is supported only in user messages",
                                           "messages", "unsupported_content")
                         }
-                        guard dialect == .gemma else {
+                        guard dialect == .gemma || dialect == .inkling else {
                             throw invalid("the loaded model does not support images",
                                           "messages", "vision_unavailable")
                         }
@@ -949,6 +949,16 @@ public enum OpenAIRequestValidator {
                                                 ? try message.reasoningText() : nil))
             if orderedContent.isEmpty, let content {
                 orderedContent = [.text(content)]
+            }
+            // Inkling's template drops an empty string beside tool calls but
+            // keeps an empty text part; an empty array renders no section at
+            // all. Its image renderer takes both of the former as no parts.
+            if dialect == .inkling, !calls.isEmpty {
+                switch message.content {
+                case .text(let text)? where text.isEmpty: orderedContent = []
+                case .parts(let parts)? where parts.isEmpty: orderedContent = []
+                default: break
+                }
             }
             multimodal.append(MultimodalMessage(
                 role: role,

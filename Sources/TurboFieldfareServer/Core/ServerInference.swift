@@ -411,7 +411,7 @@ enum ServerRequestImages {
     struct Planned {
         let url: URL
         let softTokenCount: Int
-        let plan: VisionImagePlan?
+        let plan: VisionTowerPlan?
     }
 
     /// How many of a request's images keep their plan open at once.
@@ -433,7 +433,7 @@ enum ServerRequestImages {
     /// the images ahead of it.
     static func plans(
         for urls: [URL],
-        with preprocessor: Gemma4ImagePreprocessor,
+        with planner: any VisionImagePlanning,
         maximumOpenPlans: Int = ServerRequestImages.maximumOpenPlans,
         checkCancellation: () throws -> Void = {}
     ) throws -> [Planned] {
@@ -443,10 +443,10 @@ enum ServerRequestImages {
             // Planning a JPEG walks its whole scan, so an abandoned request
             // stops at the next image rather than reading all of them first.
             try checkCancellation()
-            let plan = try preprocessor.plan(fileURL: url)
+            let plan = try planner.towerPlan(fileURL: url)
             planned.append(Planned(
                 url: url,
-                softTokenCount: plan.geometry.softTokenCount,
+                softTokenCount: plan.tokenCount,
                 plan: planned.count < maximumOpenPlans ? plan : nil))
         }
         return planned
@@ -455,7 +455,7 @@ enum ServerRequestImages {
     /// What an image's encode reads through.
     enum Source {
         /// The plan the image's count was taken from, still open.
-        case plan(VisionImagePlan)
+        case plan(VisionTowerPlan)
         /// The file again, for an image the open bound released.
         case reopened(URL)
     }
@@ -487,14 +487,14 @@ enum ServerRequestImages {
     /// tower has run on the ones ahead of it.
     static func plannedEntries(
         _ imageFiles: [UUID: URL],
-        with preprocessor: Gemma4ImagePreprocessor,
+        with planner: any VisionImagePlanning,
         maximumOpenPlans: Int = ServerRequestImages.maximumOpenPlans,
         checkCancellation: () throws -> Void = {}
     ) throws -> [(id: UUID, image: Planned)] {
         let entries = Array(imageFiles)
         let planned = try plans(
             for: entries.map { $0.value },
-            with: preprocessor,
+            with: planner,
             maximumOpenPlans: maximumOpenPlans,
             checkCancellation: checkCancellation)
         return zip(entries, planned).map { (id: $0.key, image: $1) }
@@ -511,6 +511,16 @@ enum ServerRequestImages {
         return ServerRequestError.invalid(
             message: "image could not be read: \(error)",
             param: "messages", code: "invalid_image")
+    }
+
+    /// An encode can still fail on the file itself: Inkling plans from headers
+    /// alone and only verifies the stream when it decodes. Those failures are
+    /// the caller's; a failed allocation, the tower, or the GPU stay the
+    /// server's own.
+    static func requestError(forEncodeFailure error: any Error) -> any Error {
+        guard let imageError = error as? VisionImageError else { return error }
+        if case .allocationFailed = imageError { return error }
+        return requestError(forUnreadable: imageError)
     }
 }
 
@@ -539,7 +549,7 @@ public actor ServerModelSession: ServerInferenceBackend {
     private let promptCacheDomain: ServerPromptCacheDomain
     private var promptCache = ServerPromptCache()
     public nonisolated let visionCapability: String
-    private let visionRuntime: VisionRuntime?
+    private let visionRuntime: (any VisionTower)?
     private let visionResidencyPolicy: VisionResidencyPolicy
 
     /// What the cached KV was actually produced by. Six configuration fields
@@ -613,7 +623,7 @@ public actor ServerModelSession: ServerInferenceBackend {
             kvStorage: PrefillKVStorageMode.fp16.rawValue,
             fp16RingEnabled: runtime.fp16RingEnabled,
             templateSHA256: templateDigest)
-        let visionRuntime: VisionRuntime?
+        let visionRuntime: (any VisionTower)?
         let visionCapability: String
         // An explicit pack path is an operator's statement that the pack is
         // there; a typo must fail loudly at startup, not serve text with vision
@@ -627,12 +637,13 @@ public actor ServerModelSession: ServerInferenceBackend {
         // text-serving load must fail.
         let resolvedVisionPackURL = visionPackURL
             ?? (try? VisionPackLocation.companionURL(forTextModel: modelDirectory))
-        if model.config.family != .gemma4 {
-            // Only Gemma 4 has an image tower. A pack named on the command line
-            // must fail loudly here too.
+        if !model.config.family.supportsImageInput {
+            // Only Gemma 4 and Inkling 2 have an image tower. A pack named on
+            // the command line must fail loudly here too.
             guard visionPackURL == nil else {
                 throw VisionRuntimeError.invalidInput(
-                    "image input is only available for Gemma 4, not \(model.config.family.rawValue)")
+                    "image input is only available for Gemma 4 and Inkling 2, "
+                        + "not \(model.config.family.rawValue)")
             }
             visionRuntime = nil
             visionCapability = "unsupported"
@@ -644,7 +655,7 @@ public actor ServerModelSession: ServerInferenceBackend {
         } else if let resolvedVisionPackURL,
            FileManager.default.fileExists(atPath: resolvedVisionPackURL.path) {
             do {
-                visionRuntime = try VisionRuntime.open(
+                visionRuntime = try openVisionTower(
                     textModelURL: modelDirectory,
                     context: context,
                     visionPackURL: resolvedVisionPackURL)
@@ -702,7 +713,7 @@ public actor ServerModelSession: ServerInferenceBackend {
                  maxContext: Int,
                  promptCacheMode: ServerPromptCacheMode,
                  promptCacheDomain: ServerPromptCacheDomain,
-                 visionRuntime: VisionRuntime?,
+                 visionRuntime: (any VisionTower)?,
                  visionCapability: String,
                  visionResidencyPolicy: VisionResidencyPolicy) {
         self.context = context
@@ -739,27 +750,27 @@ public actor ServerModelSession: ServerInferenceBackend {
             promptIDs: request.multimodalMessages == nil ? try renderPrompt(request) : nil)
     }
 
-    private func imagePreprocessor(_ visionRuntime: VisionRuntime) -> Gemma4ImagePreprocessor {
-        Gemma4ImagePreprocessor(device: context.device, config: visionRuntime.config)
-    }
-
     /// The encode side of a planned image, bound to this session's runtime.
     private func encodeTurnImage(
-        _ image: ServerRequestImages.Planned, visionRuntime: VisionRuntime
+        _ image: ServerRequestImages.Planned, visionRuntime: any VisionTower
     ) throws -> VisionFeatures {
-        switch ServerRequestImages.source(for: image) {
-        case .plan(let plan):
-            return try visionRuntime.encodeImage(
-                plan: plan,
-                languageModel: model,
-                residencyPolicy: visionResidencyPolicy,
-                checkCancellation: { try Task.checkCancellation() })
-        case .reopened(let url):
-            return try visionRuntime.encodeImage(
-                at: url,
-                languageModel: model,
-                residencyPolicy: visionResidencyPolicy,
-                checkCancellation: { try Task.checkCancellation() })
+        do {
+            switch ServerRequestImages.source(for: image) {
+            case .plan(let plan):
+                return try visionRuntime.encode(
+                    plan,
+                    languageModel: model,
+                    residencyPolicy: visionResidencyPolicy,
+                    checkCancellation: { try Task.checkCancellation() })
+            case .reopened(let url):
+                return try visionRuntime.encodeImage(
+                    at: url,
+                    languageModel: model,
+                    residencyPolicy: visionResidencyPolicy,
+                    checkCancellation: { try Task.checkCancellation() })
+            }
+        } catch {
+            throw ServerRequestImages.requestError(forEncodeFailure: error)
         }
     }
 
@@ -773,13 +784,11 @@ public actor ServerModelSession: ServerInferenceBackend {
                 message: "image support is unavailable",
                 param: "messages", code: "vision_unavailable")
         }
-        let preprocessor = imagePreprocessor(visionRuntime)
         var counts: [Int] = []
         counts.reserveCapacity(request.imageFiles.count)
         for url in request.imageFiles.values {
             do {
-                let geometry = try preprocessor.admissionGeometry(fileURL: url)
-                counts.append(geometry.softTokenCount)
+                counts.append(try visionRuntime.admissionTokenCount(fileURL: url))
             } catch {
                 throw ServerRequestImages.requestError(forUnreadable: error)
             }
@@ -793,15 +802,18 @@ public actor ServerModelSession: ServerInferenceBackend {
         _ request: ValidatedChatRequest, softTokens: [Int]
     ) throws {
         let textTokens = try renderPrompt(request).count
+        let layout = visionRuntime?.featureLayout ?? .gemma4
         guard ServerImageTokenBudget.fits(
             softTokenCounts: softTokens,
             textTokens: textTokens,
-            maxContext: maxContext) else {
+            maxContext: maxContext,
+            layout: layout) else {
             throw ServerImageTokenBudget.rejection(
                 imageCount: request.imageFiles.count,
                 softTokenCounts: softTokens,
                 textTokens: textTokens,
-                maxContext: maxContext)
+                maxContext: maxContext,
+                layout: layout)
         }
     }
 
@@ -834,10 +846,11 @@ public actor ServerModelSession: ServerInferenceBackend {
         }
         let images = try ServerRequestImages.plans(
             for: urls,
-            with: imagePreprocessor(visionRuntime),
+            with: visionRuntime,
             checkCancellation: { try Task.checkCancellation() })
         let bridge = try tokenizer.encodeMultimodalUserContinuation(
-            textAndImages: parts, imageTokenCounts: images.map(\.softTokenCount))
+            textAndImages: parts, imageTokenCounts: images.map(\.softTokenCount),
+            reasoningEffort: request.reasoningEffort)
         var spans: [MultimodalImageSpan] = []
         for (range, image) in zip(bridge.imageTokenRanges, images) {
             try Task.checkCancellation()
@@ -853,6 +866,74 @@ public actor ServerModelSession: ServerInferenceBackend {
             effectiveTokenIDs: bridge.effectiveTokenIDs,
             embeddingTokenIDs: bridge.embeddingTokenIDs,
             imageSpans: spans)
+    }
+
+    /// Every image planned and the Inkling prompt laid out with their token
+    /// counts; nothing is encoded yet.
+    private func inklingImageLayout(
+        _ request: ValidatedChatRequest
+    ) throws -> InklingImagePromptLayout {
+        guard let messages = request.multimodalMessages, let visionRuntime else {
+            throw ServerRequestError.invalid(
+                message: "image support is unavailable",
+                param: "messages", code: "vision_unavailable")
+        }
+        let planned: [(id: UUID, image: ServerRequestImages.Planned)]
+        do {
+            planned = try ServerRequestImages.plannedEntries(
+                request.imageFiles,
+                with: visionRuntime,
+                checkCancellation: { try Task.checkCancellation() })
+        } catch {
+            throw ServerRequestImages.requestError(forUnreadable: error)
+        }
+        let images = Dictionary(uniqueKeysWithValues: planned.map { ($0.id, $0.image) })
+        do {
+            let tokens = try InklingMultimodalPromptRenderer.tokens(
+                messages: messages,
+                imageTokenCounts: images.mapValues(\.softTokenCount),
+                tokenizer: tokenizer,
+                tools: request.tools,
+                reasoningEffort: request.reasoningEffort)
+            return InklingImagePromptLayout(tokens: tokens, images: images)
+        } catch let error as MultimodalPromptRendererError {
+            throw Self.clientError(for: error) ?? error
+        }
+    }
+
+    /// The prefill input for the prompt after `cachedTokens`: the images that
+    /// start there are encoded and placed; those before it are already in the
+    /// KV. Nil when no image is left to place.
+    private func encodeInklingImages(
+        _ layout: InklingImagePromptLayout, after cachedTokens: Int
+    ) throws -> MultimodalPrefillInput? {
+        guard let visionRuntime else {
+            throw ServerRequestError.invalid(
+                message: "image support is unavailable",
+                param: "messages", code: "vision_unavailable")
+        }
+        let ids = layout.tokens.tokenIDs
+        var spans: [MultimodalImageSpan] = []
+        for (range, id) in zip(layout.tokens.imageRanges, layout.tokens.imageOrder)
+        where range.lowerBound >= cachedTokens {
+            try Task.checkCancellation()
+            guard let image = layout.images[id] else {
+                throw MultimodalPromptRendererError.missingImage(id)
+            }
+            let features = try encodeTurnImage(image, visionRuntime: visionRuntime)
+            guard features.tokenCount == range.count else {
+                throw ServerRequestError.invalid(
+                    message: "an image changed while the request was read",
+                    param: "messages", code: "invalid_image")
+            }
+            spans.append(MultimodalImageSpan(
+                tokenRange: (range.lowerBound - cachedTokens)..<(range.upperBound - cachedTokens),
+                features: features))
+        }
+        guard !spans.isEmpty else { return nil }
+        let suffix = Array(ids.dropFirst(cachedTokens))
+        return try MultimodalPrefillInput(effectiveTokenIDs: suffix, embeddingTokenIDs: suffix,
+                                          imageSpans: spans)
     }
 
     private func renderMultimodal(
@@ -873,7 +954,7 @@ public actor ServerModelSession: ServerInferenceBackend {
                 do {
                     planned = try ServerRequestImages.plannedEntries(
                         request.imageFiles,
-                        with: imagePreprocessor(visionRuntime),
+                        with: visionRuntime,
                         checkCancellation: { try Task.checkCancellation() })
                 } catch {
                     throw ServerRequestImages.requestError(forUnreadable: error)
@@ -885,11 +966,12 @@ public actor ServerModelSession: ServerInferenceBackend {
                         entry.image, visionRuntime: visionRuntime)
                 }
             }
-            return try MultimodalPromptRenderer.render(
+            return try MultimodalPrompt.render(
                 messages: messages,
                 featuresByID: features,
                 tokenizer: tokenizer,
-                tools: request.tools)
+                tools: request.tools,
+                reasoningEffort: request.reasoningEffort)
         } catch let error as MultimodalPromptRendererError {
             throw Self.clientError(for: error) ?? error
         }
@@ -953,13 +1035,25 @@ public actor ServerModelSession: ServerInferenceBackend {
         // re-encoded; only a full-prefill miss needs them.
         let renderedTextIDs: [Int32]? = isMultimodal
             ? nil : try (prepared.promptIDs ?? renderPrompt(request))
+        // Inkling lays out the whole image prompt from the images' headers, so
+        // the cache can compare it before any image is encoded.
+        let inklingLayout: InklingImagePromptLayout? = isMultimodal && tokenizer.dialect == .inkling
+            ? try inklingImageLayout(request) : nil
         var cacheMatch: ServerPromptCacheMatch = .miss
         if promptCacheMode == .singlePrefix {
-            cacheMatch = promptCache.match(
-                domain: promptCacheDomain,
-                request: request,
-                renderedPromptIDs: renderedTextIDs,
-                tokenizer: tokenizer)
+            if let inklingLayout {
+                cacheMatch = promptCache.matchImagePrefix(
+                    domain: promptCacheDomain,
+                    request: request,
+                    promptIDs: inklingLayout.tokens.tokenIDs,
+                    imageRanges: inklingLayout.tokens.imageRanges)
+            } else {
+                cacheMatch = promptCache.match(
+                    domain: promptCacheDomain,
+                    request: request,
+                    renderedPromptIDs: renderedTextIDs,
+                    tokenizer: tokenizer)
+            }
         }
         let effectivePromptIDs: [Int32]
         let completionStart: RawCompletionStart
@@ -968,7 +1062,10 @@ public actor ServerModelSession: ServerInferenceBackend {
         case .hit(let effective, let cached):
             effectivePromptIDs = effective
             completionStart = .resume(cachedPromptTokens: cached)
-            multimodalInput = nil
+            // Only the images after the cached prefix are encoded.
+            multimodalInput = try inklingLayout.flatMap {
+                try encodeInklingImages($0, after: cached)
+            }
         case .renderThenResume(let cached):
             // Build the new turn as a continuation on the cached KV rather than
             // re-rendering history: the KV holds tokens the model generated, and
@@ -1002,6 +1099,9 @@ public actor ServerModelSession: ServerInferenceBackend {
             if let renderedTextIDs {
                 effectivePromptIDs = renderedTextIDs
                 multimodalInput = nil
+            } else if let inklingLayout {
+                effectivePromptIDs = inklingLayout.tokens.tokenIDs
+                multimodalInput = try encodeInklingImages(inklingLayout, after: 0)
             } else {
                 let rendered = try await renderMultimodal(request)
                 effectivePromptIDs = rendered.effectiveTokenIDs
@@ -1202,4 +1302,10 @@ public actor ServerModelSession: ServerInferenceBackend {
             $0.role == .developer || $0.role == .tool || !$0.toolCalls.isEmpty
         }
     }
+}
+
+/// An Inkling image prompt laid out from the images' headers.
+struct InklingImagePromptLayout {
+    let tokens: InklingMultimodalPromptRenderer.Tokens
+    let images: [UUID: ServerRequestImages.Planned]
 }

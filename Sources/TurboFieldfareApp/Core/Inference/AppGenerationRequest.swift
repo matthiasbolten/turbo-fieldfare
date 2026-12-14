@@ -106,13 +106,19 @@ public struct AppGenerationRequest: Equatable, Sendable {
         // Plus the reply's reserve, which `generate` checks after every image
         // has been encoded; admitting a set that fits the context but not the
         // reserve failed the turn on the runtime instead of here.
+        // Each family's worst case: Gemma 280 tokens an image, Inkling 1,024.
+        let layout = imageAttachments.isEmpty ? .gemma4
+            : ((try? ManifestReader.peekFamily(directoryURL: modelDirectory))?
+                .visionFeatureLayout ?? .gemma4)
         let capacity = VisionImageTokenBudget.capacity(
             maxContext: maxContextTokens,
-            reservedTextTokens: conversationTokens + ConversationGenerationReserve.tokens)
+            reservedTextTokens: conversationTokens + ConversationGenerationReserve.tokens,
+            layout: layout)
         guard imageAttachments.count <= capacity else {
+            let perImage = VisionImageTokenBudget.maximumTokensPerImage(for: layout)
             throw AppInferenceError.invalidRequest(
                 "\(imageAttachments.count) images need up to "
-                    + "\(imageAttachments.count * VisionImageTokenBudget.maximumTokensPerImage) "
+                    + "\(imageAttachments.count * perImage) "
                     + "tokens, beyond the \(maxContextTokens)-token context.")
         }
         for attachment in imageAttachments {

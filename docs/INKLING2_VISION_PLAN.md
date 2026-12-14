@@ -477,6 +477,52 @@ mlx-lm in BF16.
 über alle drei Wege funktioniert und Qwen-Modelle Bilder mit einer klaren
 Meldung ablehnen.
 
+**Stand (erledigt, 13.12., M3 Max 48 GB, Release-Build):**
+
+- **Gemeinsame Schicht:** `VisionTower` (`Runtime/Vision/VisionTower.swift`)
+  verbirgt die Familie; `openVisionTower` öffnet Gemmas oder Inklings Tower,
+  `MultimodalPrompt.render` wählt den Renderer. `InklingVisionRuntime` gibt
+  vor dem Encoder den Expert-Cache frei und lässt den Pack bei
+  `on-demand` nach jedem Bild wieder los.
+- **Folgerunden:** `InklingMultimodalPromptRenderer.continuation` liefert eine
+  Bild-Runde als Fortsetzung auf den KV; ein Test zeigt, dass KV plus
+  Fortsetzung genau das volle Rendern ergeben. Da Inklings KV nicht
+  zurückgespult werden kann, behält `MultimodalConversation` die Features
+  früherer Bilder und setzt sie beim Neu-Einspielen wieder ein. Vorher gingen
+  sie dabei stillschweigend verloren.
+- **CLI:** `--image` und `image_file` laufen für Inkling. Ein Bild, zwei
+  Bilder und eine Folgefrage mit Bild im Verlauf beschreiben die Bilder
+  richtig. Gemma unverändert. Qwen 3.6 und Qwen4 brechen vor dem Laden ab:
+  „image input is only available for Gemma 4 and Inkling 2“.
+- **Server:** `image_url` für Inkling, Token-Prüfung je Familie
+  (Inkling: bis 1.024 + 3), `capabilities` `["text", "image"]`. Qwen 3.6
+  meldet `["text"]` und lehnt Bilder mit HTTP 400 `vision_unavailable` ab.
+  Ein leerer String neben Tool-Aufrufen wird für Inkling zu „keine Teile“.
+- **Prompt-Cache:** `ServerPromptCache.matchImagePrefix` vergleicht Token-Präfix
+  und die SHA-256 jedes Bildes im Präfix; nur Bilder danach werden kodiert.
+  Getestet ohne Modell. **Live greift er bei Inkling noch nicht:** Der KV
+  enthält den Denkteil jeder Antwort, den das Template beim Neu-Rendern
+  weglässt, also ist der neue Prompt nie ein Token-Präfix des KV
+  (`history-diverged`, auch mit `reasoning_effort: none`). Das gilt genauso
+  für Text und ist die bestehende Regel für Inkling und Qwen4. Gemma prüft
+  die Hashes live: Ein gleich großes, anderes Bild ergibt `images-diverged`,
+  die echte Folgefrage nutzt 580 Tokens aus dem Cache.
+- **App:** „Inkling 2 Image Support“ als eigener Pack, Anhängen nur mit
+  Pack, Kapazität je Familie. Gespeicherte Bilder werden mit Inklings
+  Vorverarbeitung abgelegt (960×640 → 384 Tokens). Ein Bild (liest
+  „ZEBRA 4827“), zwei Bilder im selben Chat, eine Text-Folgefrage und das
+  Fortsetzen des gespeicherten Chats nach „New Chat“ (Neu-Einspielen mit
+  Bildern) liefern richtige Antworten. Bei Qwen fehlen „Add images“ und
+  „Image Support“.
+- **Tests:** volle Suite bis auf sieben Prüfungen in drei Präsentations-Tests,
+  die am deutschen Gebietsschema scheitern (`1.234` statt `1,234`); die
+  Dateien sind unverändert. `ExistingModelSelectionTests` erwartet jetzt
+  Gemma und Inkling. Das Tokenizer-Fixture für Inkling hat den Platzhalter
+  `<|unused_200054|>` dazubekommen.
+- **Offen:** „Re-read Into a New Chat“ lässt Bilder weiterhin weg (Upstream).
+  Den Cache für Inkling nutzbar zu machen, braucht eine Entscheidung zum
+  Denkteil (siehe oben).
+
 ### Phase 5 – Validierung und Messung
 
 - Logit-Vergleich mit mlx-lm auf 5 Bildern (Foto, Screenshot mit kleiner

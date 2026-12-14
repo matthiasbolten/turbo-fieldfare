@@ -61,6 +61,9 @@ public final class InklingVisionPack: InklingVisionWeights {
         self.useLease = useLease
     }
 
+    /// Bytes of the mapped tower region.
+    var mappedBytes: Int { region.buffer.length }
+
     public func tensor(_ name: String) throws -> (buffer: MTLBuffer, offset: Int, bytes: Int) {
         let full = Self.prefix + name
         guard let entry = region.tensors.first(where: { $0.name == full }) else {

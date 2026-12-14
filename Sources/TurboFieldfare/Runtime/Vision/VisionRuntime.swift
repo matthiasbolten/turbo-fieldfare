@@ -153,7 +153,7 @@ public struct VisionStageProfile: Sendable, Equatable {
 public final class VisionRuntime {
     public let config = VisionConfig()
 
-    private let context: MetalContext
+    let context: MetalContext
     private let store: VisionWeightStore
     private let useLease: VisionPackUseLease
     private let linear: VisionLinearBF16

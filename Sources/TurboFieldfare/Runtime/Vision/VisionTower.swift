@@ -1,0 +1,179 @@
+import Foundation
+
+/// An image planned for one model family's tower: the token count its span
+/// takes, known from the headers before any pixel is decoded.
+///
+/// For Gemma the plan keeps the file open, so the encode reads exactly the
+/// bytes the count came from. Inkling's preprocessing reads the file again;
+/// a file changed in between gives a different count, which the caller's
+/// span check refuses.
+public struct VisionTowerPlan {
+    public let fileURL: URL
+    public let tokenCount: Int
+    let gemma: VisionImagePlan?
+
+    init(fileURL: URL, tokenCount: Int, gemma: VisionImagePlan? = nil) {
+        self.fileURL = fileURL
+        self.tokenCount = tokenCount
+        self.gemma = gemma
+    }
+}
+
+/// Plans images for one family's tower. `VisionTower` plans this way, and so
+/// does Gemma's preprocessor on its own, without a pack.
+public protocol VisionImagePlanning {
+    func towerPlan(fileURL: URL) throws -> VisionTowerPlan
+}
+
+extension Gemma4ImagePreprocessor: VisionImagePlanning {
+    public func towerPlan(fileURL: URL) throws -> VisionTowerPlan {
+        let plan = try plan(fileURL: fileURL)
+        return VisionTowerPlan(fileURL: fileURL, tokenCount: plan.geometry.softTokenCount,
+                               gemma: plan)
+    }
+}
+
+/// What a stored conversation keeps of an image: the exact pixels the tower
+/// read, so a replay encodes the same input whatever the source file became.
+public struct VisionStorableImage: Sendable {
+    public let modelInput: VisionModelInputPixels
+    public let tokenCount: Int
+}
+
+/// The image path of the loaded model family, as CLI, server and app use it.
+/// Gemma 4 (`VisionRuntime`) and Inkling 2 (`InklingVisionRuntime`) each
+/// implement it; `openVisionTower` picks the one the text model needs.
+public protocol VisionTower: AnyObject, VisionImagePlanning {
+    var featureLayout: VisionFeatureLayout { get }
+
+    /// The token count from the headers alone, for admission. The stream is
+    /// not verified, so a truncated file can pass here and fail the encode.
+    func admissionTokenCount(fileURL: URL) throws -> Int
+
+    /// The image planned for encoding.
+    func plan(fileURL: URL) throws -> VisionTowerPlan
+
+    func encode(
+        _ plan: VisionTowerPlan,
+        languageModel: Model?,
+        residencyPolicy: VisionResidencyPolicy,
+        checkCancellation: () throws -> Void
+    ) throws -> VisionFeatures
+
+    /// Encodes the copy a stored conversation kept, refusing it unless its
+    /// pixels still hash to what the turn recorded.
+    func encodeStoredImage(
+        at fileURL: URL,
+        expectedDigest: String,
+        languageModel: Model?,
+        residencyPolicy: VisionResidencyPolicy,
+        checkCancellation: () throws -> Void
+    ) throws -> VisionFeatures
+
+    /// The pixels a stored conversation keeps for `fileURL`.
+    func storableImage(fileURL: URL) throws -> VisionStorableImage
+
+    /// Maps the tower's weights now and keeps them, as Keep Ready does.
+    @discardableResult func prewarmWeightRegions() throws -> Int
+    func releaseCachedWeightRegions()
+    /// Bytes of tower weights held mapped between images.
+    var retainedWeightBytes: Int { get }
+}
+
+extension VisionTower {
+    public func towerPlan(fileURL: URL) throws -> VisionTowerPlan {
+        try plan(fileURL: fileURL)
+    }
+
+    public func encodeImage(
+        at fileURL: URL,
+        languageModel: Model? = nil,
+        residencyPolicy: VisionResidencyPolicy = .defaultPolicy,
+        checkCancellation: () throws -> Void = {}
+    ) throws -> VisionFeatures {
+        try encode(plan(fileURL: fileURL), languageModel: languageModel,
+                   residencyPolicy: residencyPolicy, checkCancellation: checkCancellation)
+    }
+
+    public var markerTokensPerImage: Int {
+        VisionImageTokenBudget.markerTokensPerImage(for: featureLayout)
+    }
+}
+
+/// Opens the image path for the text model's family. Families without an
+/// image tower throw `VisionRuntimeError.invalidInput`; a missing or invalid
+/// pack throws as the family's runtime does.
+public func openVisionTower(textModelURL: URL,
+                            context: MetalContext,
+                            visionPackURL: URL? = nil) throws -> any VisionTower {
+    switch try ManifestReader.peekFamily(directoryURL: textModelURL) {
+    case .gemma4:
+        return try VisionRuntime.open(textModelURL: textModelURL, context: context,
+                                      visionPackURL: visionPackURL)
+    case .inkling2:
+        return try InklingVisionRuntime.open(textModelURL: textModelURL, context: context,
+                                             visionPackURL: visionPackURL)
+    case let family:
+        throw VisionRuntimeError.invalidInput(
+            "image input is only available for Gemma 4 and Inkling 2, not \(family.rawValue)")
+    }
+}
+
+extension ModelFamily {
+    /// Whether the family has an image tower at all; the pack may still be
+    /// missing.
+    public var supportsImageInput: Bool { self == .gemma4 || self == .inkling2 }
+
+    /// The feature layout of the family's tower.
+    public var visionFeatureLayout: VisionFeatureLayout? {
+        switch self {
+        case .gemma4: .gemma4
+        case .inkling2: .inkling2
+        default: nil
+        }
+    }
+}
+
+extension VisionRuntime: VisionTower {
+    public var featureLayout: VisionFeatureLayout { .gemma4 }
+
+    public func admissionTokenCount(fileURL: URL) throws -> Int {
+        try Gemma4ImagePreprocessor(device: context.device, config: config)
+            .admissionGeometry(fileURL: fileURL).softTokenCount
+    }
+
+    public func plan(fileURL: URL) throws -> VisionTowerPlan {
+        let plan = try Gemma4ImagePreprocessor(device: context.device, config: config)
+            .plan(fileURL: fileURL)
+        return VisionTowerPlan(fileURL: fileURL, tokenCount: plan.geometry.softTokenCount,
+                               gemma: plan)
+    }
+
+    public func encode(
+        _ plan: VisionTowerPlan,
+        languageModel: Model?,
+        residencyPolicy: VisionResidencyPolicy,
+        checkCancellation: () throws -> Void
+    ) throws -> VisionFeatures {
+        if let gemma = plan.gemma {
+            return try encodeImage(plan: gemma, languageModel: languageModel,
+                                   residencyPolicy: residencyPolicy,
+                                   checkCancellation: checkCancellation)
+        }
+        return try encodeImage(at: plan.fileURL, languageModel: languageModel,
+                               residencyPolicy: residencyPolicy,
+                               checkCancellation: checkCancellation)
+    }
+
+    public func storableImage(fileURL: URL) throws -> VisionStorableImage {
+        // The CPU filter, as the app has always stored Gemma images.
+        let preprocessor = Gemma4ImagePreprocessor(device: context.device)
+        let output = try preprocessor.preprocess(try preprocessor.plan(fileURL: fileURL),
+                                                 capturingModelInput: true)
+        guard let modelInput = output.modelInput else {
+            throw VisionImageError.invalidMetadata("preprocessing kept no model-input copy")
+        }
+        return VisionStorableImage(modelInput: modelInput,
+                                   tokenCount: output.pixels.geometry.softTokenCount)
+    }
+}

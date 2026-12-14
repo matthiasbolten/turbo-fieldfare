@@ -877,11 +877,22 @@ public struct GFTokenizer: @unchecked Sendable {
     /// including `<bos>`, rather than a continuation's leading end-of-turn.
     /// Without it a fresh conversation's first image turn started with a
     /// dangling end-of-turn and no BOS, which this model is sensitive to.
+    /// Inkling lays the turn out with its own sections and takes
+    /// `reasoningEffort` for an opening turn; Gemma ignores it.
     public func encodeMultimodalUserContinuation(
         textAndImages: [MultimodalContinuationPart],
         imageTokenCounts: [Int],
-        openingConversation: Bool = false
+        openingConversation: Bool = false,
+        reasoningEffort: ReasoningEffort = .default
     ) throws -> MultimodalContinuationTokens {
+        if dialect == .inkling {
+            return try InklingMultimodalPromptRenderer.continuation(
+                parts: textAndImages, imageTokenCounts: imageTokenCounts, tokenizer: self,
+                openingConversation: openingConversation, reasoningEffort: reasoningEffort)
+        }
+        guard dialect == .gemma else {
+            throw GFTokenizerError.invalidChatTemplate("this model has no image input")
+        }
         var text = ""
         var expected = 0
         for part in textAndImages {

@@ -281,26 +281,28 @@ extension AppModel {
         }
         let taken = links
         let releasing = attachmentStore
+        let family = activeFamily
         pendingTurnImageWrite = Task.detached(priority: .utility) {
             let directory = await store.imagesURL(for: id)
-            return Self.writeStoredImages(taken, into: directory, releasing: releasing)
+            return Self.writeStoredImages(taken, into: directory, family: family,
+                                          releasing: releasing)
         }
     }
 
     /// Writes the stored copies of a turn's pictures from the writer's own
     /// links, and releases those links whatever came of it.
     nonisolated static func writeStoredImages(
-        _ links: [StagedImage], into directory: URL,
+        _ links: [StagedImage], into directory: URL, family: ModelFamily = .gemma4,
         releasing attachmentStore: AppImageAttachmentStore
     ) -> TurnImageWriteOutcome {
-        let outcome = writeStoredImages(links, into: directory)
+        let outcome = writeStoredImages(links, into: directory, family: family)
         for link in links { attachmentStore.remove(link) }
         return outcome
     }
 
     /// Writes the stored copies of a turn's pictures, one outcome for all.
     nonisolated static func writeStoredImages(
-        _ links: [StagedImage], into directory: URL
+        _ links: [StagedImage], into directory: URL, family: ModelFamily = .gemma4
     ) -> TurnImageWriteOutcome {
         let writer: ConversationImageWriter
         do {
@@ -317,7 +319,7 @@ extension AppModel {
         for link in links {
             do {
                 outcome.records.append(
-                    try writer.write(attachment: link, into: directory))
+                    try writer.write(attachment: link, into: directory, family: family))
             } catch {
                 outcome.failed += 1
                 if outcome.reason == nil {

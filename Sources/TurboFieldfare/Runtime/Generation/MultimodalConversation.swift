@@ -285,7 +285,7 @@ public actor MultimodalConversation {
     private let tokenizer: GFTokenizer
     private let runner: any ForwardRunner
     private let scratch: RawCompletionScratch
-    private let visionRuntime: VisionRuntime?
+    private let visionRuntime: (any VisionTower)?
     private let visionRuntimeError: Error?
     private let visionResidency: VisionResidencyPolicy
     private let maxContext: Int
@@ -316,6 +316,11 @@ public actor MultimodalConversation {
     /// next turn prefills `kvTokenIDs` again ahead of its own tokens. Only
     /// models whose state cannot rewind (everything but Gemma 4) get here.
     private var kvNeedsReplay = false
+    /// The image spans inside `kvTokenIDs`, with their features, for models
+    /// that replay. A replay without them would prefill the image tokens as
+    /// plain embeddings and answer as though the images had never been sent.
+    /// Inkling's features are at most 9.4 MB per image.
+    private var kvImageSpans: [MultimodalImageSpan] = []
 
     /// Recurrent state (gated DeltaNet, Inkling's short convolutions) cannot
     /// drop its newest tokens; those models replay instead.
@@ -333,7 +338,7 @@ public actor MultimodalConversation {
                 tokenizer: GFTokenizer,
                 runner: any ForwardRunner,
                 scratch: RawCompletionScratch,
-                visionRuntime: VisionRuntime? = nil,
+                visionRuntime: (any VisionTower)? = nil,
                 visionRuntimeError: Error? = nil,
                 visionResidency: VisionResidencyPolicy = .defaultPolicy,
                 maxContext: Int) {
@@ -440,6 +445,7 @@ public actor MultimodalConversation {
         guard !closed else { return }
         runner.reset()
         kvTokenIDs.removeAll(keepingCapacity: true)
+        kvImageSpans.removeAll()
         pending = nil
         lineageBroken = false
         uncommittedBoundary = []
@@ -459,6 +465,7 @@ public actor MultimodalConversation {
         await waitForGeneration()
         runner.reset()
         kvTokenIDs.removeAll(keepingCapacity: false)
+        kvImageSpans.removeAll()
         pending = nil
     }
 
@@ -523,7 +530,8 @@ public actor MultimodalConversation {
                 reason: visionRuntimeError.map(String.init(describing:)))
         }
 
-        let cached = kvNeedsReplay ? 0 : kvTokenIDs.count
+        let replaying = kvNeedsReplay
+        let cached = replaying ? 0 : kvTokenIDs.count
         let turn = try await encodeTurn(parts: parts, images: images,
                                         reasoningEffort: reasoningEffort,
                                         checkCancellation: checkCancellation)
@@ -549,6 +557,31 @@ public actor MultimodalConversation {
            let coerced = effectivePrefill.coercedForImagePrompt() {
             effectivePrefill = coerced
         }
+        // A replay prefills the whole lineage again, so the input covers it all,
+        // with the images already in the KV back at their places.
+        let turnInput = try turn.prefillInput?.prepending(boundary)
+        let multimodalInput: MultimodalPrefillInput?
+        if replaying, !kvImageSpans.isEmpty {
+            let shift = kvTokenIDs.count
+            multimodalInput = try MultimodalPrefillInput(
+                effectiveTokenIDs: promptIDs,
+                embeddingTokenIDs: kvTokenIDs
+                    + (turnInput?.embeddingTokenIDs ?? boundary + turn.effectiveTokenIDs),
+                imageSpans: kvImageSpans + (turnInput?.imageSpans ?? []).map {
+                    MultimodalImageSpan(
+                        tokenRange: ($0.tokenRange.lowerBound + shift)
+                            ..< ($0.tokenRange.upperBound + shift),
+                        features: $0.features)
+                })
+        } else if replaying, let turnInput {
+            multimodalInput = try turnInput.prepending(kvTokenIDs)
+        } else {
+            multimodalInput = turnInput
+        }
+        if multimodalInput != nil,
+           let coerced = effectivePrefill.coercedForImagePrompt() {
+            effectivePrefill = coerced
+        }
         var generation = config
         generation.maxNewTokens = min(config.maxNewTokens, maxContext - promptIDs.count)
         var text = ""
@@ -571,7 +604,7 @@ public actor MultimodalConversation {
             producer: runner,
             tokenizer: tokenizer,
             promptIds: promptIDs,
-            multimodalInput: try turn.prefillInput?.prepending(boundary),
+            multimodalInput: multimodalInput,
             config: generation,
             context: context,
             scratch: scratch,
@@ -635,6 +668,16 @@ public actor MultimodalConversation {
         // behind its own reply, and corrupt the rest of the conversation.
         pending = nil
         kvNeedsReplay = false
+        if !canRewind, let turnInput {
+            // The turn's spans, placed where the turn starts in the KV.
+            let shift = promptIDs.count - turnInput.effectiveTokenIDs.count
+            kvImageSpans += turnInput.imageSpans.map {
+                MultimodalImageSpan(
+                    tokenRange: ($0.tokenRange.lowerBound + shift)
+                        ..< ($0.tokenRange.upperBound + shift),
+                    features: $0.features)
+            }
+        }
         kvTokenIDs = result.kvBackedTokenIDs
         // A stop-string match discards the text of the tokens that formed it,
         // but all except the final one were already committed to the KV. Left
@@ -822,6 +865,7 @@ public actor MultimodalConversation {
         }
 
         kvTokenIDs = lineage.tokenIDs
+        kvImageSpans = canRewind ? [] : spans
         uncommittedBoundary = lineage.uncommittedBoundary
         boundaryNeedsReplay = lineage.boundaryNeedsReplay
     }
@@ -854,26 +898,25 @@ public actor MultimodalConversation {
 
         // Token counts come from geometry, so the turn's shape is known before
         // any image is encoded.
-        let preprocessor = Gemma4ImagePreprocessor(
-            device: context.device, config: visionRuntime.config)
         // Kept, not discarded. Planning for the token count and then letting
         // `encodeImage(at:)` re-plan internally opened, sniffed and parsed every
         // image twice per turn — and a file rewritten between the two opens gave
         // a count that no longer matched the span the tokenizer had laid out,
         // failing the turn with a placeholder mismatch that names nothing the
         // user did.
-        let plans = try images.map { try preprocessor.plan(fileURL: $0) }
-        let counts = plans.map(\.geometry.softTokenCount)
+        let plans = try images.map { try visionRuntime.plan(fileURL: $0) }
+        let counts = plans.map(\.tokenCount)
         let bridge = try tokenizer.encodeMultimodalUserContinuation(
             textAndImages: parts, imageTokenCounts: counts,
             // An empty KV means this is the conversation's first turn, which
             // needs the chat template's opening rather than a continuation's.
-            openingConversation: kvTokenIDs.isEmpty)
+            openingConversation: kvTokenIDs.isEmpty,
+            reasoningEffort: reasoningEffort)
         var spans: [MultimodalImageSpan] = []
         for (range, plan) in zip(bridge.imageTokenRanges, plans) {
             try checkCancellation()
-            let features = try visionRuntime.encodeImage(
-                plan: plan, languageModel: model,
+            let features = try visionRuntime.encode(
+                plan, languageModel: model,
                 residencyPolicy: visionResidency,
                 checkCancellation: checkCancellation)
             guard features.tokenCount == range.count else {
@@ -881,11 +924,14 @@ public actor MultimodalConversation {
             }
             spans.append(MultimodalImageSpan(tokenRange: range, features: features))
         }
-        return EncodedTurn(
+        // As on the text path: an answer cut off inside an Inkling section
+        // closes it before the turn's end-sampling token. Gemma needs nothing.
+        let closing = !kvTokenIDs.isEmpty && boundaryNeedsReplay
+            ? tokenizer.closingInterruptedTurn(kvTokenIDs + uncommittedBoundary) : []
+        let input = try MultimodalPrefillInput(
             effectiveTokenIDs: bridge.effectiveTokenIDs,
-            prefillInput: try MultimodalPrefillInput(
-                effectiveTokenIDs: bridge.effectiveTokenIDs,
-                embeddingTokenIDs: bridge.embeddingTokenIDs,
-                imageSpans: spans))
+            embeddingTokenIDs: bridge.embeddingTokenIDs,
+            imageSpans: spans).prepending(closing)
+        return EncodedTurn(effectiveTokenIDs: input.effectiveTokenIDs, prefillInput: input)
     }
 }

@@ -1490,6 +1490,33 @@ struct ServerArgumentTests {
         }
     }
 
+    /// Inkling's template renders no section for an empty string or an empty
+    /// array beside tool calls, but one for an empty text part. The image
+    /// renderer has to see the same: no parts for the first two.
+    @Test func inklingEmptyToolCallContentKeepsTheTemplatesSections() throws {
+        func assistantParts(_ content: String) throws -> [MultimodalContentPart] {
+            let json = #"""
+            {"model":"m","tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object"}}}],
+             "messages":[
+              {"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}}]},
+              {"role":"assistant","content":\#(content),
+               "tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}}]},
+              {"role":"tool","tool_call_id":"c1","content":"done"}
+            ]}
+            """#
+            let request = try JSONDecoder().decode(OpenAIChatRequest.self, from: Data(json.utf8))
+            let validated = try OpenAIRequestValidator.validate(request, modelID: "m", dialect: .inkling)
+            return try #require(validated.multimodalMessages?[1]).content
+        }
+        #expect(try assistantParts(#""""#).isEmpty)
+        #expect(try assistantParts("[]").isEmpty)
+        let emptyPart = try assistantParts(#"[{"type":"text","text":""}]"#)
+        guard emptyPart.count == 1, case .text("") = emptyPart[0] else {
+            Issue.record("an empty text part lost its section: \(emptyPart)")
+            return
+        }
+    }
+
     @Test func imageIdentitiesAlignWithMessagesAndPreserveOrder() throws {
         let a = "data:image/png;base64,iVBORw0KGgo="
         let b = "data:image/png;base64,iVBORw0KGgoAAAA="

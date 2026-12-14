@@ -49,7 +49,7 @@ struct ServerRequestImagesTests {
     ) throws -> Int {
         switch ServerRequestImages.source(for: image) {
         case .plan(let plan):
-            return plan.geometry.softTokenCount
+            return plan.tokenCount
         case .reopened(let url):
             return try preprocessor.plan(fileURL: url).geometry.softTokenCount
         }
@@ -231,6 +231,40 @@ struct ServerRequestImagesTests {
         #expect(preservedCode == "vision_unavailable")
         #expect(ServerRequestImages.requestError(
             forUnreadable: CancellationError()) is CancellationError)
+    }
+
+    /// Inkling plans from headers alone, so a PNG cut before its IEND chunk is
+    /// admitted and fails only in the encode. That failure is still the
+    /// caller's; the server's own faults keep their meaning.
+    @Test func aTruncatedInklingImageFailsTheEncodeAsAClientError() throws {
+        let device = try #require(MTLCreateSystemDefaultDevice())
+        let directory = try Self.makeStagingDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("cut.png")
+        try Self.writeSolidImage(width: 80, height: 80, to: url)
+        let bytes = try Data(contentsOf: url)
+        try bytes.dropLast(12).write(to: url)
+
+        let preprocessor = InklingImagePreprocessor(device: device)
+        #expect(try preprocessor.geometry(fileURL: url).tokenCount == 4)
+        var failure: (any Error)?
+        do { _ = try preprocessor.preprocess(fileURL: url) } catch { failure = error }
+        let encodeError = try #require(failure, "a truncated PNG has to fail the encode")
+
+        let mapped = ServerRequestImages.requestError(forEncodeFailure: encodeError)
+        guard case .invalid(_, _, let code) = mapped as? ServerRequestError else {
+            Issue.record("a truncated image mapped to \(mapped), not a request error")
+            return
+        }
+        #expect(code == "invalid_image")
+
+        struct TowerFailure: Error {}
+        #expect(ServerRequestImages.requestError(
+            forEncodeFailure: TowerFailure()) is TowerFailure)
+        #expect(ServerRequestImages.requestError(
+            forEncodeFailure: VisionImageError.allocationFailed) is VisionImageError)
+        #expect(ServerRequestImages.requestError(
+            forEncodeFailure: CancellationError()) is CancellationError)
     }
 
     private static func makeStagingDirectory() throws -> URL {

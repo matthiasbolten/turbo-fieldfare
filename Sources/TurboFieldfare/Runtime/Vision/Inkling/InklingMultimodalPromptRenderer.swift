@@ -121,4 +121,75 @@ public enum InklingMultimodalPromptRenderer {
                 MultimodalImageSpan(tokenRange: $0, features: featuresByID[$1]!)
             })
     }
+
+    /// A user turn with images as a continuation onto an existing KV: the
+    /// end-sampling token that closes the previous answer, then one user
+    /// section per part, exactly as a full render lays out that turn.
+    /// `openingConversation` renders it as the conversation's first turn,
+    /// with the effort entry, instead.
+    public static func continuation(parts: [MultimodalContinuationPart],
+                                    imageTokenCounts: [Int],
+                                    tokenizer: GFTokenizer,
+                                    openingConversation: Bool,
+                                    reasoningEffort: ReasoningEffort) throws -> MultimodalContinuationTokens {
+        guard tokenizer.dialect == .inkling else {
+            throw GFTokenizerError.invalidChatTemplate("the Inkling image prompt needs the Inkling tokenizer")
+        }
+        let imageCount = parts.filter { $0 == .image }.count
+        guard imageCount == imageTokenCounts.count, imageCount > 0,
+              imageTokenCounts.allSatisfy({ $0 > 0 }) else {
+            throw MultimodalPromptRendererError.placeholderMismatch
+        }
+        if openingConversation {
+            var ids: [UUID] = []
+            var counts: [UUID: Int] = [:]
+            let content = parts.map { part -> MultimodalContentPart in
+                switch part {
+                case .text(let text):
+                    return .text(text)
+                case .image:
+                    let id = UUID()
+                    counts[id] = imageTokenCounts[ids.count]
+                    ids.append(id)
+                    return .image(id: id)
+                }
+            }
+            let rendered = try tokens(messages: [MultimodalMessage(role: .user, content: content)],
+                                      imageTokenCounts: counts, tokenizer: tokenizer,
+                                      reasoningEffort: reasoningEffort)
+            return MultimodalContinuationTokens(effectiveTokenIDs: rendered.tokenIDs,
+                                                embeddingTokenIDs: rendered.tokenIDs,
+                                                imageTokenRanges: rendered.imageRanges)
+        }
+        typealias Marks = InklingSpecialTokens
+        var text = ""
+        for part in parts {
+            switch part {
+            case .text(let value):
+                guard !value.contains(placeholder) else {
+                    throw MultimodalPromptRendererError.reservedImageMarker
+                }
+                text += Marks.messageUserMark + Marks.contentTextMark + value + Marks.endMessageMark
+            case .image:
+                text += Marks.messageUserMark + Marks.contentImageMark + placeholder + Marks.endMessageMark
+            }
+        }
+        let template = [tokenizer.endOfTurnID] + tokenizer.encode(text, addBOS: false)
+        guard template.filter({ $0 == imageTokenID }).count == imageCount else {
+            throw MultimodalPromptRendererError.placeholderMismatch
+        }
+        var ids: [Int32] = []
+        var ranges: [Range<Int>] = []
+        for token in template {
+            guard token == imageTokenID else {
+                ids.append(token)
+                continue
+            }
+            let count = imageTokenCounts[ranges.count]
+            ranges.append(ids.count..<(ids.count + count))
+            ids.append(contentsOf: repeatElement(imageTokenID, count: count))
+        }
+        return MultimodalContinuationTokens(effectiveTokenIDs: ids, embeddingTokenIDs: ids,
+                                            imageTokenRanges: ranges)
+    }
 }

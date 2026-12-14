@@ -861,6 +861,56 @@ struct ServerPromptCacheTests {
         #expect(other.missReason == .imagesDiverged)
     }
 
+    /// Inkling lays out an image prompt from the images' headers and resumes
+    /// when the cached KV is a token prefix of it. Equal tokens are not
+    /// enough: two images of one size expand to the same run, so the content
+    /// hashes of every image inside the prefix must match in order.
+    @Test func inklingImagePrefixReusesOnlyTheSameImages() {
+        let messages = [GFTokenizer.Message(role: .user, content: "describe")]
+        // Opening prompt: header, a three-token image run, a text section.
+        let opening: [Int32] = [11, 12, 54, 54, 54, 13, 14]
+        let kvBacked = opening + [21, 22, 23]
+        var cache = ServerPromptCache()
+        cache.publish(
+            domain: domain, request: request(messages: messages, imageIdentities: [["image-a"]]),
+            content: "answer", calls: [],
+            result: rawResult(prompt: opening, kvBacked: kvBacked, boundary: 6, reason: .endOfTurn))
+
+        let follow = messages + [
+            GFTokenizer.Message(role: .assistant, content: "answer"),
+            GFTokenizer.Message(role: .user, content: "and this"),
+        ]
+        let followIDs = kvBacked + [6, 11, 12, 54, 54, 13]
+        let ranges = [2..<5, 13..<15]
+        func match(_ identities: [[String]], ids: [Int32] = followIDs,
+                   ranges: [Range<Int>] = ranges) -> ServerPromptCacheMatch {
+            cache.matchImagePrefix(
+                domain: domain,
+                request: request(messages: follow, imageIdentities: identities),
+                promptIDs: ids, imageRanges: ranges)
+        }
+
+        guard case .hit(let effective, let cached) = match([["image-a"], [], ["image-b"]]) else {
+            Issue.record("the same leading image must resume from the cached prefix")
+            return
+        }
+        #expect(cached == kvBacked.count)
+        #expect(effective == followIDs)
+
+        #expect(match([["image-z"], [], ["image-b"]]).missReason == .imagesDiverged,
+                "a different picture of the same size expands to the same tokens")
+        #expect(match([[], [], ["image-b"]]).missReason == .imagesDiverged)
+        #expect(match([["image-a"], [], ["image-b"]],
+                      ids: [11, 12, 54, 54, 54, 13, 99] + Array(followIDs.dropFirst(7)))
+                    .missReason == .historyDiverged)
+        // An image run that crosses the end of the cached KV cannot be split.
+        #expect(match([["image-a"], [], ["image-b"]],
+                      ranges: [2..<5, 9..<12]).missReason == .imagesDiverged)
+        // A prompt no longer than the KV leaves nothing to prefill.
+        #expect(match([["image-a"], [], []], ids: kvBacked, ranges: [2..<5]).missReason
+                    == .historyDiverged)
+    }
+
     private func request(
         messages: [GFTokenizer.Message],
         tools: [GFTokenizer.FunctionDefinition] = [],

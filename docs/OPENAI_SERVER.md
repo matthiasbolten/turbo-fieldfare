@@ -291,6 +291,9 @@ prompt text, tool arguments, headers, or request bodies.
 
 ## Images
 
+Gemma 4 and Inkling 2 Mini accept images when their companion pack is
+installed; Qwen models refuse them with `vision_unavailable`.
+
 `messages[].content` accepts `image_url` parts in user messages. An
 `image_url` on any other role returns HTTP 400. The URL must be a data URL,
 and `detail` must be absent or set to `auto`.
@@ -298,7 +301,15 @@ and `detail` must be absent or set to `auto`.
 Image bytes go to disk as the request body arrives, so a large upload does not
 sit in memory. Before any pixel is decoded, the server works out how many
 tokens the images will occupy and rejects the request if they do not fit the
-context. Bodies and images over their limits return HTTP 413.
+context. An image costs at most 280 tokens on Gemma 4 and at most 1,024 on
+Inkling 2, plus its marker tokens. Bodies and images over their limits return
+HTTP 413.
+
+The prompt cache keeps reusing the conversation's KV across image turns. It
+compares every earlier image by the SHA-256 of its bytes, so a different
+picture with identical text, or the same pictures in another order, starts a
+fresh prefill instead of resuming. On Inkling only the images after the
+cached prefix are encoded again.
 
 `GET /v1/models` reports `capabilities` as `["text", "image"]` when a valid
 companion pack is loaded and `["text"]` otherwise. `GET /health` reports the

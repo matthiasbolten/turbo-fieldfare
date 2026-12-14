@@ -64,10 +64,10 @@ your prompt, and press **Generate**.
 
 | Metric          | Value                                                                                                                    |
 | --------------- | ------------------------------------------------------------------------------------------------------------------------ |
-| Models          | Gemma 4 26B-A4B IT (26B total, ~3.88B active per token), Qwen 3.6 35B-A3B (35B total, ~3B active per token), Inkling 2 Mini and Qwen4 35B-A3B (both text only) |
+| Models          | Gemma 4 26B-A4B IT (26B total, ~3.88B active per token), Qwen 3.6 35B-A3B (35B total, ~3B active per token), Inkling 2 Mini, and Qwen4 35B-A3B; Gemma 4 and Inkling 2 Mini also read images |
 | Weights         | MLX affine 4-bit, group 64; 8-bit router; 4-bit shared and routed experts                                                |
 | Memory          | ~2 GB of weights and 4K KV cache for Gemma 4; ~1.45 GB for Qwen 3.6                                                      |
-| Storage         | About 14.3 GB for Gemma 4, plus about 1.1 GB for its optional image pack; about 19.6 GB for Qwen 3.6; about 16.7 GB for Inkling 2 Mini; about 31.3 GB for Qwen4 |
+| Storage         | About 14.3 GB for Gemma 4, plus about 1.1 GB for its optional image pack; about 19.6 GB for Qwen 3.6; about 16.7 GB for Inkling 2 Mini, plus about 0.65 GB for its optional image pack; about 31.3 GB for Qwen4 |
 | Hardware        | Apple Silicon Mac; 8 GB of RAM                                                                                            |
 | Platform        | macOS 26, Metal 4, Swift 6.2                                                                                             |
 | M2 measured decode | [5.5–6.8 tok/s](docs/BENCHMARKS.md#full-generation-measurements) on an 8 GB M2 MacBook Air, expert prefetch on |
@@ -128,12 +128,16 @@ and execute. Audio and video are not supported.
 
 ### Images
 
-Images are supported for Gemma 4 through a vision tower, which installs as a companion
-pack beside the text model. Install it once and the app, CLI, and server all
-accept images. Without it they tell you image support is unavailable, and the
-text runtime is untouched. The image tower requires an M2 or newer Apple
-Silicon Mac; text-only inference remains available on M1. Qwen 3.6, Inkling 2
-Mini and Qwen4 run text only and refuse images.
+Images are supported for Gemma 4 and Inkling 2 Mini through a vision tower,
+which installs as a companion pack beside the text model. Each model has its
+own pack. Install it once and the app, CLI, and server all accept images.
+Without it they tell you image support is unavailable, and the text runtime is
+untouched. The image tower requires an M2 or newer Apple Silicon Mac;
+text-only inference remains available on M1. Qwen 3.6 and Qwen4 run text only
+and refuse images.
+
+An image costs at most 280 tokens on Gemma 4 and at most 1,024 on Inkling 2,
+plus a few marker tokens.
 
 [System design](docs/SYSTEM_DESIGN.md#images) covers how the tower runs and
 what it costs on an 8 GB machine.
@@ -171,7 +175,7 @@ Choose **Download Model** to install, or **Change…** to pick a destination.
 To reuse a model, choose **Use Existing Model…** and select its `.gturbo`
 folder or parent folder. If several models are found, pick one.
 Keep the optional image pack beside its text model: `gemma4.gturbo` and
-`gemma4.vision.gturbo`.
+`gemma4.vision.gturbo`, or `inkling2.gturbo` and `inkling2.vision.gturbo`.
 
 The installer never materializes the full source checkpoint. It streams the
 required byte ranges from the pinned Hugging Face revision and repacks them
@@ -266,7 +270,11 @@ swift run -c release TurboFieldfareRepack \
   --text-model scratch/gemma4.gturbo
 ```
 
-The pack adds about 1.1 GB. Verify it with `--verify-vision-install`, remove an
+The installer reads the text model's manifest and installs the pack for that
+model; for Inkling 2 Mini pass `--text-model scratch/inkling2.gturbo` and
+`--vision-output scratch/inkling2.vision.gturbo`.
+
+The Gemma pack adds about 1.1 GB, the Inkling pack about 0.65 GB. Verify it with `--verify-vision-install`, remove an
 installed one with `--remove-vision-install`, and drop a cancelled download with
 `--discard-partial --vision-output <dir>`. A cancelled transfer can also be
 continued with `--resume`. The Mac app installs the same pack from its
@@ -460,12 +468,14 @@ using about 0.7 GB less. Its install needs about 19.6 GB of disk.
 
 TurboFieldfare also runs
 [Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) from
-the pinned `mlx-community/Inkling-2-Mini-4bit` checkpoint, text only. It is a
+the pinned `mlx-community/Inkling-2-Mini-4bit` checkpoint. It is a
 24-layer looped transformer: layers 6-17 run three times (48 layer
 applications per token), with 128 routed experts (top-8) per layer. The routed
 experts keep the source's NVFP4 (layers 0-19) and MXFP8 (layers 20-23)
-formats. The install downloads about 16.7 GB and needs about 16.7 GB of disk;
-the vision tower is omitted. See the [implementation plan](docs/INKLING2_PLAN.md).
+formats. The install downloads about 16.7 GB and needs about 16.7 GB of disk.
+Image input comes from an optional companion pack of about 0.65 GB; see
+[Install image support](#install-image-support). See the
+[implementation plan](docs/INKLING2_PLAN.md).
 
 ```bash
 swift run -c release TurboFieldfareRepack \

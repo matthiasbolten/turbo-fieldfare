@@ -5,10 +5,12 @@ import TurboFieldfare
 /// the OpenAI-shaped rejection. The rule itself lives in the runtime so the
 /// app and CLI cannot drift from it.
 enum ServerImageTokenBudget {
-    /// A rendered image placeholder becomes one BOI marker, the projected image
-    /// tokens, and one EOI marker.
-    static func imageTokens(softTokenCounts: [Int]) -> Int {
-        VisionImageTokenBudget.imageTokens(softTokenCounts: softTokenCounts)
+    /// A rendered image placeholder becomes its projected image tokens plus
+    /// the family's markers: two for Gemma (BOI, EOI), three for Inkling (its
+    /// section's header, `<|content_image|>` and `<|end_message|>`).
+    static func imageTokens(softTokenCounts: [Int],
+                            layout: VisionFeatureLayout = .gemma4) -> Int {
+        VisionImageTokenBudget.imageTokens(softTokenCounts: softTokenCounts, layout: layout)
     }
 
     /// Only the prompt is required to fit. The requested reply is deliberately
@@ -20,21 +22,24 @@ enum ServerImageTokenBudget {
     static func fits(
         softTokenCounts: [Int],
         textTokens: Int,
-        maxContext: Int
+        maxContext: Int,
+        layout: VisionFeatureLayout = .gemma4
     ) -> Bool {
         VisionImageTokenBudget.fits(
             softTokenCounts: softTokenCounts,
             textTokens: textTokens,
-            maxContext: maxContext)
+            maxContext: maxContext,
+            layout: layout)
     }
 
     static func rejection(
         imageCount: Int,
         softTokenCounts: [Int],
         textTokens: Int,
-        maxContext: Int
+        maxContext: Int,
+        layout: VisionFeatureLayout = .gemma4
     ) -> ServerRequestError {
-        let images = imageTokens(softTokenCounts: softTokenCounts)
+        let images = imageTokens(softTokenCounts: softTokenCounts, layout: layout)
         return ServerRequestError.invalid(
             message: "\(imageCount) image(s) need \(images) tokens; with "
                 + "\(textTokens) text tokens that exceeds the "

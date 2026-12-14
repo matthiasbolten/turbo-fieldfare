@@ -285,7 +285,7 @@ actor RealInferenceSession {
     /// keeping — so a stop there has to cancel and let the conversation rewind.
     nonisolated let decodeBegan = Mutex<Bool>(false)
 
-    private var visionRuntime: VisionRuntime? {
+    private var visionRuntime: (any VisionTower)? {
         didSet { publishTowerBytes() }
     }
     private var visionRuntimeError: Error?
@@ -387,10 +387,10 @@ actor RealInferenceSession {
         // conversation and one generation at a time is this session's
         // invariant, not the type system's.
         nonisolated(unsafe) let sharedModel = model
-        nonisolated(unsafe) let sharedVision = visionRuntime
+        nonisolated(unsafe) let sharedVision = UncheckedVisionTower(visionRuntime)
         let created = MultimodalConversation(
             model: sharedModel, context: ctx, tokenizer: tokenizer, runner: runner,
-            scratch: scratch, visionRuntime: sharedVision,
+            scratch: scratch, visionRuntime: sharedVision.tower,
             visionRuntimeError: visionRuntimeError,
             visionResidency: options.visionResidencyPolicy,
             maxContext: runner.maxContext)
@@ -480,10 +480,10 @@ actor RealInferenceSession {
                                                          logitSoftcap: Float(loadedModel.config.finalLogitSoftcap))
             try Task.checkCancellation()
 
-            let loadedVisionRuntime: VisionRuntime?
+            let loadedVisionRuntime: (any VisionTower)?
             let loadedVisionRuntimeError: Error?
             do {
-                let runtime = try VisionRuntime.open(
+                let runtime = try openVisionTower(
                     textModelURL: key.directory,
                     context: context)
                 // Keep Ready maps the tower during the load rather than on the
@@ -621,10 +621,11 @@ actor RealInferenceSession {
                     MultimodalContentPart.image(id: $0.id)
                 }
                 if !request.prompt.isEmpty { content.append(.text(request.prompt)) }
-                let input = try MultimodalPromptRenderer.render(
+                let input = try MultimodalPrompt.render(
                     messages: [MultimodalMessage(role: .user, content: content)],
                     featuresByID: features,
-                    tokenizer: tokenizer)
+                    tokenizer: tokenizer,
+                    reasoningEffort: Self.reasoningEffort(for: request, dialect: tokenizer.dialect))
                 promptIds = input.effectiveTokenIDs
                 multimodalInput = input
             }
@@ -703,10 +704,10 @@ actor RealInferenceSession {
         // — not the type system. Anything that lets two turns run at once has
         // to make `VisionRuntime` an actor first.
         nonisolated(unsafe) let sharedModel = model
-        nonisolated(unsafe) let sharedVision = visionRuntime
+        nonisolated(unsafe) let sharedVision = UncheckedVisionTower(visionRuntime)
         let created = MultimodalConversation(
             model: sharedModel, context: ctx, tokenizer: tokenizer, runner: runner,
-            scratch: scratch, visionRuntime: sharedVision,
+            scratch: scratch, visionRuntime: sharedVision.tower,
             visionRuntimeError: visionRuntimeError,
             visionResidency: request.runtimeOptions.visionResidencyPolicy,
             maxContext: runner.maxContext)
@@ -1089,4 +1090,12 @@ private struct RunnerCounterSnapshot {
         rdadviseFailures = counters.rdadviseFailures
         rdadviseSkipped = counters.rdadviseSkipped
     }
+}
+
+/// Hands the session's tower to its one conversation. Not Sendable in itself
+/// (two encodes at once would race the tower's scratch); the session's
+/// one-conversation, one-generation invariant is what makes this safe.
+private struct UncheckedVisionTower: @unchecked Sendable {
+    let tower: (any VisionTower)?
+    init(_ tower: (any VisionTower)?) { self.tower = tower }
 }

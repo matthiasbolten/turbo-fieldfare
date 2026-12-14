@@ -20,7 +20,7 @@ public struct ExistingModelCandidate: Identifiable, Equatable, Sendable {
     }
 
     public var visionSummary: String {
-        guard supportsImages else { return "Text only — image input is available for Gemma 4 only" }
+        guard supportsImages else { return "Text only — image input is available for Gemma 4 and Inkling 2" }
         return switch visionStatus {
         case .complete: "Image support ready"
         case .missing: "Text only — no matching vision pack found"
@@ -78,6 +78,6 @@ public enum ExistingModelSelection {
                                       textStatus: AppModelInstallationProbe.status(at: textURL),
                                       visionURL: try VisionPackLocation.companionURL(forTextModel: textURL),
                                       visionStatus: AppVisionPackInstallationProbe.status(at: textURL),
-                                      supportsImages: family == .gemma4)
+                                      supportsImages: family.supportsImageInput)
     }
 }

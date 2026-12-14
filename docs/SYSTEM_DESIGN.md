@@ -472,11 +472,11 @@ references lead to the supporting code and tests.
 
 The runtime supports four pinned instruction checkpoints: Gemma 4 26B-A4B,
 Qwen 3.6 35B-A3B, Inkling 2 Mini and Qwen4 35B-A3B. Image input works with
-Gemma 4 only and is optional: its vision tower and projector live in a separate
-companion pack, so an installation without that pack has the footprint it had
-before. The image tower requires M2 or newer; text-only inference remains
-available on M1. See [Images](#images). The other three run text only, and a
-request with an image is refused. Speculative expert prefetch is available for
+Gemma 4 and Inkling 2 Mini and is optional: each model's vision tower and
+projector live in a separate companion pack, so an installation without that
+pack has the footprint it had before. The image tower requires M2 or newer;
+text-only inference remains available on M1. See [Images](#images). The two
+Qwen models run text only, and a request with an image is refused. Speculative expert prefetch is available for
 Gemma 4 and Qwen 3.6.
 
 Inkling 2 Mini is a looped transformer (layers 6-17 run three times, 48 layer
@@ -572,6 +572,35 @@ Large images remain metadata-bounded: at most 50 million source pixels, 32,768
 pixels on either side, and 200,000,000 decoded bytes for one surface. This
 admits an 8-bit 8,000x6,000 camera image while rejecting sources beyond the
 pixel boundary before decode.
+
+### Inkling 2 Mini
+
+Inkling's pack holds a ViT tower of its own and has its own manifest; the
+runtime picks the tower from the text model's family. The tower cuts the image
+into 40-pixel blocks, and each block becomes one token. An image larger than
+1,024 tokens is scaled down, keeping its aspect ratio, until it fits; smaller
+ones keep their size. A 4000×3000 photo becomes 1441×1080, 999 tokens.
+Transparent pixels are composited onto a grey checkerboard, as the reference
+processor does.
+
+Each image is a user section of its own: `<|message_user|><|content_image|>`,
+one placeholder row per token, `<|end_message|>`. The features replace the
+rows after the embedding norm. Positions and mask stay causal, as for text, so
+an image may cross a chunk boundary; Gemma's bidirectional image spans do not
+apply here.
+
+Inkling's KV cannot be rewound to an earlier token. A conversation whose
+continuation has to be prefilled again therefore keeps the features of its
+earlier images and places them back, instead of replaying the text without
+them. The server's prompt cache resumes an image conversation when the cached
+KV is a token prefix of the new prompt and every image in that prefix has the
+same content hash; only the images after it are encoded again.
+
+Both residency policies apply unchanged: under load on demand the routed
+experts are released before the tower runs and the tower's mapping is dropped
+after each encode.
+
+### Measured costs (Gemma 4)
 
 In one functional pass on the 8 GB M2, 48 MP JPEG and PNG completed under both
 residency policies at 2,224 to 2,229 MiB peak footprint. Per-row system

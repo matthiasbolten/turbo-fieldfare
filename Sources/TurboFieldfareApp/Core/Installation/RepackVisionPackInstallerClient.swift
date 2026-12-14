@@ -28,17 +28,18 @@ public final class RepackVisionPackInstallerClient: AppVisionPackInstallerClient
     public init(descriptor: AppModelInstallDescriptor = .visionCompanion) {
         self.descriptor = descriptor
         self.runInstall = { textModelDirectory, progress in
+            let pack = Self.resolved(descriptor, forTextModel: textModelDirectory)
             let output = try VisionPackLocation.companionURL(
                 forTextModel: textModelDirectory)
             let paths = try RemoteInstallPaths(outputDirectory: output.path)
             let resume = FileManager.default.fileExists(atPath: paths.checkpointFile)
             let options = RemoteVisionPackInstallOptions(
-                repoID: descriptor.repoID,
-                revision: descriptor.revision,
+                repoID: pack.repoID,
+                revision: pack.revision,
                 textModelDirectory: textModelDirectory.path,
                 outputDirectory: output.path,
                 token: ProcessInfo.processInfo.environment["HF_TOKEN"],
-                minFreeReserveBytes: descriptor.reserveBytes,
+                minFreeReserveBytes: pack.reserveBytes,
                 overwrite: true,
                 resume: resume)
             let result = try await RemoteVisionPackInstaller(options: options)
@@ -71,22 +72,44 @@ public final class RepackVisionPackInstallerClient: AppVisionPackInstallerClient
         self.runRemove = runRemove
     }
 
+    /// The shipped default follows the text model: Gemma's pack beside a
+    /// Gemma model, Inkling's beside an Inkling model. Any other descriptor
+    /// (tests, ad-hoc) is used as given.
+    static func resolved(_ descriptor: AppModelInstallDescriptor,
+                         forTextModel directory: URL) -> AppModelInstallDescriptor {
+        guard descriptor == .visionCompanion,
+              let family = try? ManifestReader.peekFamily(directoryURL: directory),
+              let vision = AppModelInstallDescriptor.visionCompanion(for: family) else {
+            return descriptor
+        }
+        return vision
+    }
+
+    public func descriptor(for family: ModelFamily) -> AppModelInstallDescriptor {
+        guard descriptor == .visionCompanion,
+              let vision = AppModelInstallDescriptor.visionCompanion(for: family) else {
+            return descriptor
+        }
+        return vision
+    }
+
     public func checkInstallRequirement(
         textModelDirectory: URL
     ) throws -> AppModelInstallRequirement {
+        let pack = Self.resolved(descriptor, forTextModel: textModelDirectory)
         let output = try VisionPackLocation.companionURL(
             forTextModel: textModelDirectory)
         let saved = try RemoteVisionPackInstaller.inspectPersistentInstall(
             outputDirectory: output.path,
-            repoID: descriptor.repoID,
-            requestedRevision: descriptor.revision)
+            repoID: pack.repoID,
+            requestedRevision: pack.revision)
         let reused = try saved?.validatedDestinationBytes(
-            maximum: descriptor.installedBytes,
+            maximum: pack.installedBytes,
             path: RemoteInstallPaths(outputDirectory: output.path).checkpointFile) ?? 0
-        let remaining = descriptor.installedBytes > reused
-            ? descriptor.installedBytes - reused
+        let remaining = pack.installedBytes > reused
+            ? pack.installedBytes - reused
             : 0
-        let requested = remaining.addingReportingOverflow(descriptor.rangeStagingBytes)
+        let requested = remaining.addingReportingOverflow(pack.rangeStagingBytes)
         guard !requested.overflow else {
             throw RepackError.configurationInvalid(
                 detail: "vision install requirement overflows UInt64")
@@ -94,7 +117,7 @@ public final class RepackVisionPackInstallerClient: AppVisionPackInstallerClient
         let requirement = try DiskSpaceChecker.assess(
             path: output.path,
             bytes: requested.partialValue,
-            reserveBytes: descriptor.reserveBytes)
+            reserveBytes: pack.reserveBytes)
         return AppModelInstallRequirement(
             probePath: requirement.path,
             requiredBytes: requirement.requiredBytes,
@@ -165,12 +188,13 @@ public final class RepackVisionPackInstallerClient: AppVisionPackInstallerClient
         let textModelDirectory = textModelDirectory.standardizedFileURL
         let output = try VisionPackLocation.companionURL(
             forTextModel: textModelDirectory)
-        try await runCancellableDetached { [descriptor] in
+        let pack = Self.resolved(descriptor, forTextModel: textModelDirectory)
+        try await runCancellableDetached { [pack] in
             try RemoteVisionPackInstaller.activatePrepared(
                 outputDirectory: output.path,
                 textModelDirectory: textModelDirectory.path,
-                repoID: descriptor.repoID,
-                requestedRevision: descriptor.revision,
+                repoID: pack.repoID,
+                requestedRevision: pack.revision,
                 onVerifyProgress: { hashed, total in
                     // Cancellation rides the progress callback: verification is
                     // the only phase that can be abandoned safely, and it is the

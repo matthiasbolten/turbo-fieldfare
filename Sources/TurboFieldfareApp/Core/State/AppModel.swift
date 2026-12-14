@@ -608,7 +608,7 @@ public final class AppModel {
     public var isInstallingVisionPack: Bool { visionInstallState.isInstalling }
 
     public var visionInstallDescriptor: AppModelInstallDescriptor {
-        visionInstaller.descriptor
+        visionInstaller.descriptor(for: activeFamily)
     }
 
     /// Any companion operation currently owns the installer transaction.
@@ -1353,10 +1353,10 @@ public final class AppModel {
         visionRuntimeEnabled && isVisionRuntimeSupported && isVisionPackInstalled
     }
 
-    /// Image support is part of this build, for Gemma 4 only. Hardware support
-    /// and companion-pack availability are separate so the inspector can explain
-    /// either absence.
-    public var visionRuntimeEnabled: Bool { activeFamily == .gemma4 }
+    /// Image support is part of this build for Gemma 4 and Inkling 2. Hardware
+    /// support and companion-pack availability are separate so the inspector can
+    /// explain either absence.
+    public var visionRuntimeEnabled: Bool { activeFamily.supportsImageInput }
 
     /// Whether expert prefetch works for the selected model.
     public var supportsExpertPrefetch: Bool { activeFamily.supportsEarlyExpertRead }
@@ -1392,12 +1392,14 @@ public final class AppModel {
         // images Send would refuse — accepted on attach, rejected on the button.
         Self.imageAttachmentCapacity(
             maxContextTokens: effectiveMaxContextTokens,
-            conversationTokens: conversation.kvTokens)
+            conversationTokens: conversation.kvTokens,
+            layout: activeFamily.visionFeatureLayout ?? .gemma4)
     }
 
     nonisolated static func imageAttachmentCapacity(
         maxContextTokens: Int,
-        conversationTokens: Int?
+        conversationTokens: Int?,
+        layout: VisionFeatureLayout = .gemma4
     ) -> Int {
         guard let conversationTokens else { return 0 }
         // The reply's reserve too: `generate` refuses a prompt that leaves
@@ -1406,7 +1408,8 @@ public final class AppModel {
         return VisionImageTokenBudget.capacity(
             maxContext: maxContextTokens,
             reservedTextTokens: max(reservedPromptTokens, conversationTokens)
-                + ConversationGenerationReserve.tokens)
+                + ConversationGenerationReserve.tokens,
+            layout: layout)
     }
 
     /// The context a generation would run with right now.

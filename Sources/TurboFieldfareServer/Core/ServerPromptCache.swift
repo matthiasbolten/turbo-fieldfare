@@ -159,6 +159,45 @@ struct ServerPromptCache: Sendable {
         return .published
     }
 
+    /// Inkling's image prompts. The KV is reused only when the rendered ids,
+    /// with every image expanded to its token run, start with the whole KV, and
+    /// every image inside that prefix is the image the KV was built from, by
+    /// content hash in prompt order. Equal ids alone do not suffice: images of
+    /// the same size expand to the same run.
+    func matchImagePrefix(
+        domain: ServerPromptCacheDomain,
+        request: ValidatedChatRequest,
+        promptIDs: [Int32],
+        imageRanges: [Range<Int>]
+    ) -> ServerPromptCacheMatch {
+        guard let entry else { return .miss(.noEntry) }
+        guard entry.domain == domain else { return .miss(.domainChanged) }
+        guard entry.tools == request.tools else { return .miss(.toolsChanged) }
+        guard entry.kvPosition == entry.kvBackedTokenIDs.count,
+              entry.kvPosition > 0,
+              entry.uncommittedBoundaryTokenIDs.count == 1 else {
+            return .miss(.unusableEntry)
+        }
+        guard let requestIdentities = Self.identities(for: request) else {
+            return .miss(.missingImageIdentity)
+        }
+        let cached = entry.kvPosition
+        guard promptIDs.count > cached,
+              promptIDs.prefix(cached).elementsEqual(entry.kvBackedTokenIDs) else {
+            return .miss(.historyDiverged)
+        }
+        let cachedImages = imageRanges.filter { $0.lowerBound < cached }
+        let requestImages = requestIdentities.flatMap { $0 }
+        let entryImages = entry.inputImageIdentities.flatMap { $0 }
+        guard cachedImages.allSatisfy({ $0.upperBound <= cached }),
+              requestImages.count == imageRanges.count,
+              entryImages.count == cachedImages.count,
+              requestImages.prefix(cachedImages.count).elementsEqual(entryImages) else {
+            return .miss(.imagesDiverged)
+        }
+        return .hit(effectivePromptIDs: promptIDs, cachedPromptTokens: cached)
+    }
+
     /// `renderedPromptIDs` is nil for multimodal requests, where the rendered
     /// ids cannot establish identity: image placeholder tokens are the same
     /// token repeated whichever image they stand for.
