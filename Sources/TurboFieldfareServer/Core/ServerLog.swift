@@ -79,6 +79,14 @@ enum ServerLog {
         "prompt cache miss reason=\(reason.rawValue)"
     }
 
+    static func promptCacheRestore(cachedTokens: Int) {
+        write(promptCacheRestoreMessage(cachedTokens: cachedTokens))
+    }
+
+    static func promptCacheRestoreMessage(cachedTokens: Int) -> String {
+        "prompt cache restore snapshot cached=\(cachedTokens)"
+    }
+
     static func promptCachePublication(_ result: ServerPromptCachePublishResult) {
         if let message = promptCachePublicationMessage(result) { write(message) }
     }

@@ -34,6 +34,12 @@ struct ServerPromptCacheEntry: Sendable, Equatable {
     let kvBackedTokenIDs: [Int32]
     let uncommittedBoundaryTokenIDs: [Int32]
     let kvPosition: Int
+    /// False when only the prompt snapshot can be reused: the generated turn
+    /// ended in a way the KV paths cannot continue from.
+    var kvReusable = true
+    /// The producer state at the end of the prompt, for models whose KV holds
+    /// sections a re-rendered history leaves out (Inkling's thinking).
+    var promptSnapshot: RawPromptSnapshot?
 }
 
 /// Why a prefix could not be reused. Carried so a miss is diagnosable rather
@@ -76,6 +82,10 @@ enum ServerPromptCacheMatch: Sendable, Equatable {
     /// history is never re-rendered, because the KV holds tokens the model
     /// generated and a fresh render re-tokenises that assistant text.
     case renderThenResume(cachedPromptTokens: Int)
+    /// The new prompt continues the previous request's prompt, and its images
+    /// there are the same: return the producer to the end of that prompt and
+    /// prefill the rest, the canonical assistant turn included.
+    case restore(effectivePromptIDs: [Int32], snapshot: RawPromptSnapshot)
 
     static let miss: ServerPromptCacheMatch = .miss(.noEntry)
 
@@ -127,10 +137,17 @@ struct ServerPromptCache: Sendable {
         guard result.uncommittedBoundaryTokenIDs.count == 1 else {
             return .rejected(.invalidBoundaryCount)
         }
-        guard !stopStringFiltered else { return .rejected(.stopStringFiltered) }
-        guard result.reason == .endOfTurn || result.reason == .toolCalls || result.reason == .maxTokens else {
-            return .rejected(.unsupportedStopReason)
+        // How the turn ended matters only to the KV paths. The state at the
+        // end of the prompt was saved before the first generated token, so a
+        // snapshot stays reusable whatever followed it.
+        var kvRejection: ServerPromptCachePublishRejection?
+        if stopStringFiltered {
+            kvRejection = .stopStringFiltered
+        } else if !(result.reason == .endOfTurn || result.reason == .toolCalls
+                    || result.reason == .maxTokens) {
+            kvRejection = .unsupportedStopReason
         }
+        if let kvRejection, result.promptSnapshot == nil { return .rejected(kvRejection) }
         let historicalCalls = calls.map {
             GFTokenizer.HistoricalToolCall(
                 id: $0.id,
@@ -155,7 +172,9 @@ struct ServerPromptCache: Sendable {
                 rawStopReason: result.reason),
             kvBackedTokenIDs: result.kvBackedTokenIDs,
             uncommittedBoundaryTokenIDs: result.uncommittedBoundaryTokenIDs,
-            kvPosition: result.kvPosition)
+            kvPosition: result.kvPosition,
+            kvReusable: kvRejection == nil,
+            promptSnapshot: result.promptSnapshot)
         return .published
     }
 
@@ -163,7 +182,8 @@ struct ServerPromptCache: Sendable {
     /// with every image expanded to its token run, start with the whole KV, and
     /// every image inside that prefix is the image the KV was built from, by
     /// content hash in prompt order. Equal ids alone do not suffice: images of
-    /// the same size expand to the same run.
+    /// the same size expand to the same run. Failing that, the same test runs
+    /// against the previous request's prompt and its snapshot.
     func matchImagePrefix(
         domain: ServerPromptCacheDomain,
         request: ValidatedChatRequest,
@@ -173,29 +193,44 @@ struct ServerPromptCache: Sendable {
         guard let entry else { return .miss(.noEntry) }
         guard entry.domain == domain else { return .miss(.domainChanged) }
         guard entry.tools == request.tools else { return .miss(.toolsChanged) }
-        guard entry.kvPosition == entry.kvBackedTokenIDs.count,
-              entry.kvPosition > 0,
-              entry.uncommittedBoundaryTokenIDs.count == 1 else {
-            return .miss(.unusableEntry)
-        }
         guard let requestIdentities = Self.identities(for: request) else {
             return .miss(.missingImageIdentity)
         }
-        let cached = entry.kvPosition
-        guard promptIDs.count > cached,
-              promptIDs.prefix(cached).elementsEqual(entry.kvBackedTokenIDs) else {
-            return .miss(.historyDiverged)
-        }
-        let cachedImages = imageRanges.filter { $0.lowerBound < cached }
         let requestImages = requestIdentities.flatMap { $0 }
         let entryImages = entry.inputImageIdentities.flatMap { $0 }
-        guard cachedImages.allSatisfy({ $0.upperBound <= cached }),
-              requestImages.count == imageRanges.count,
-              entryImages.count == cachedImages.count,
-              requestImages.prefix(cachedImages.count).elementsEqual(entryImages) else {
-            return .miss(.imagesDiverged)
+        guard requestImages.count == imageRanges.count else { return .miss(.imagesDiverged) }
+        /// The images before `cached` lie wholly inside it and are the
+        /// entry's, in order.
+        func imagesMatch(before cached: Int) -> Bool {
+            let cachedImages = imageRanges.filter { $0.lowerBound < cached }
+            return cachedImages.allSatisfy { $0.upperBound <= cached }
+                && entryImages.count == cachedImages.count
+                && requestImages.prefix(cachedImages.count).elementsEqual(entryImages)
         }
-        return .hit(effectivePromptIDs: promptIDs, cachedPromptTokens: cached)
+
+        var reason = ServerPromptCacheMissReason.unusableEntry
+        if entry.kvReusable,
+           entry.kvPosition == entry.kvBackedTokenIDs.count,
+           entry.kvPosition > 0,
+           entry.uncommittedBoundaryTokenIDs.count == 1 {
+            let cached = entry.kvPosition
+            if promptIDs.count > cached,
+               promptIDs.prefix(cached).elementsEqual(entry.kvBackedTokenIDs) {
+                guard imagesMatch(before: cached) else { return .miss(.imagesDiverged) }
+                return .hit(effectivePromptIDs: promptIDs, cachedPromptTokens: cached)
+            }
+            reason = .historyDiverged
+        }
+        if let snapshot = entry.promptSnapshot {
+            let cached = snapshot.state.position
+            guard promptIDs.count > cached,
+                  promptIDs.prefix(cached).elementsEqual(snapshot.promptTokenIDs) else {
+                return .miss(.historyDiverged)
+            }
+            guard imagesMatch(before: cached) else { return .miss(.imagesDiverged) }
+            return .restore(effectivePromptIDs: promptIDs, snapshot: snapshot)
+        }
+        return .miss(reason)
     }
 
     /// `renderedPromptIDs` is nil for multimodal requests, where the rendered
@@ -210,14 +245,29 @@ struct ServerPromptCache: Sendable {
         guard let entry else { return .miss(.noEntry) }
         guard entry.domain == domain else { return .miss(.domainChanged) }
         guard entry.tools == request.tools else { return .miss(.toolsChanged) }
-        guard entry.kvPosition == entry.kvBackedTokenIDs.count,
-              entry.kvPosition > 0,
-              entry.uncommittedBoundaryTokenIDs.count == 1 else {
-            return .miss(.unusableEntry)
-        }
-
         guard let requestIdentities = Self.identities(for: request) else {
             return .miss(.missingImageIdentity)
+        }
+        // The previous request's prompt and the state at its end. Text only on
+        // both sides: ids cannot tell images apart, and an image request on
+        // Inkling goes through `matchImagePrefix`.
+        func snapshotRestore() -> ServerPromptCacheMatch? {
+            guard let snapshot = entry.promptSnapshot,
+                  let renderedPromptIDs,
+                  requestIdentities.allSatisfy(\.isEmpty),
+                  entry.inputImageIdentities.allSatisfy(\.isEmpty) else { return nil }
+            let cached = snapshot.state.position
+            guard renderedPromptIDs.count > cached,
+                  renderedPromptIDs.prefix(cached).elementsEqual(snapshot.promptTokenIDs) else {
+                return nil
+            }
+            return .restore(effectivePromptIDs: renderedPromptIDs, snapshot: snapshot)
+        }
+        guard entry.kvReusable,
+              entry.kvPosition == entry.kvBackedTokenIDs.count,
+              entry.kvPosition > 0,
+              entry.uncommittedBoundaryTokenIDs.count == 1 else {
+            return snapshotRestore() ?? .miss(.unusableEntry)
         }
 
         // Rendered ids cannot identify an image, so the cheap prefix path is
@@ -242,7 +292,7 @@ struct ServerPromptCache: Sendable {
         // echo back (`reasoning_content`) and the template trims; it gets
         // the same rule.
         guard tokenizer.dialect != .inkling, tokenizer.dialect != .qwen4 else {
-            return .miss(.historyDiverged)
+            return snapshotRestore() ?? .miss(.historyDiverged)
         }
 
         let inputCount = entry.inputMessages.count

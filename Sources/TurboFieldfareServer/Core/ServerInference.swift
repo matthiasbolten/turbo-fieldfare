@@ -1020,6 +1020,10 @@ public actor ServerModelSession: ServerInferenceBackend {
             if completionStarted, !completed {
                 promptCache.invalidate()
                 runner.reset()
+                // A failed or abandoned request leaves no snapshot to return
+                // to, so its storage (up to ~170 MiB on Inkling) goes too. A
+                // plain miss keeps it for the next turn's snapshot.
+                (runner as? any PromptStateSnapshotting)?.discardPromptSnapshot()
             }
         }
         let needsToolTemplate = usesToolTemplate(request)
@@ -1065,6 +1069,16 @@ public actor ServerModelSession: ServerInferenceBackend {
             // Only the images after the cached prefix are encoded.
             multimodalInput = try inklingLayout.flatMap {
                 try encodeInklingImages($0, after: cached)
+            }
+        case .restore(let effective, let snapshot):
+            // Back to the end of the previous prompt; the rest, the canonical
+            // assistant turn included, is prefilled. Only the images after
+            // that point are encoded.
+            ServerLog.promptCacheRestore(cachedTokens: snapshot.state.position)
+            effectivePromptIDs = effective
+            completionStart = .restore(snapshot)
+            multimodalInput = try inklingLayout.flatMap {
+                try encodeInklingImages($0, after: snapshot.state.position)
             }
         case .renderThenResume(let cached):
             // Build the new turn as a continuation on the cached KV rather than
@@ -1152,6 +1166,7 @@ public actor ServerModelSession: ServerInferenceBackend {
             scratch: scratch,
             prefillConfig: prefillConfig,
             start: completionStart,
+            capturePromptSnapshot: promptCacheMode == .singlePrefix,
             shouldStop: { shouldStop }) { progress in
                 guard decodingError == nil else { return }
                 do {

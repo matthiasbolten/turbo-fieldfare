@@ -592,9 +592,23 @@ apply here.
 Inkling's KV cannot be rewound to an earlier token. A conversation whose
 continuation has to be prefilled again therefore keeps the features of its
 earlier images and places them back, instead of replaying the text without
-them. The server's prompt cache resumes an image conversation when the cached
-KV is a token prefix of the new prompt and every image in that prefix has the
-same content hash; only the images after it are encoded again.
+them.
+
+The server's prompt cache cannot resume from the KV itself, because that holds
+each turn's thinking and the re-rendered history does not. `InklingForwardRunner`
+therefore saves its state at the end of each prompt
+(`PromptStateSnapshotting`).
+- The short-conv states are copied at once.
+- A sliding-window ring keeps the rows the saved state needs until a write
+  reaches `max(0, P - window + 1) + capacity`. It is copied only right before
+  such a step, so short conversations never copy it.
+- The global caches are append-only past P and need no copy.
+
+The next request restores that state when it starts with the previous prompt,
+token for token, and its images there have the same content hashes. It then
+prefills only the canonical assistant turn and the new message, encoding only
+the images after the previous prompt. The plan, costs and measurements are in
+[INKLING2_PROMPT_SNAPSHOT_PLAN.md](INKLING2_PROMPT_SNAPSHOT_PLAN.md).
 
 Both residency policies apply unchanged: under load on demand the routed
 experts are released before the tower runs and the tower's mapping is dropped

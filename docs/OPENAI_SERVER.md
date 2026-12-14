@@ -252,8 +252,28 @@ The thinking is returned apart from the answer, as `reasoning_content` in the
 assistant message and in streamed deltas; `content` holds only the answer.
 Inkling clients send the history back without it, as with other reasoning
 models. Qwen4 keeps the reasoning of earlier turns in its prompt: send each
-assistant message back with its `reasoning_content`. For both, prompt reuse
-applies only when the new prompt starts with exactly the retained tokens.
+assistant message back with its `reasoning_content`. Qwen4 reuses the prompt
+cache only when the new prompt starts with exactly the retained tokens.
+
+Inkling's KV holds each turn's thinking, but the re-rendered history does not.
+After each prompt the server saves the model state, before the first
+generated token. If the next request repeats the previous prompt (same
+tools, messages and images) and adds the assistant answer and a new message,
+the server restores that state and prefills only the new part. This holds
+however the previous turn ended, including tool calls, length cutoffs and
+stop strings. The log reports `prompt cache restore snapshot cached=N`. The
+model then sees the same context as a fresh render; at temperature 0, the
+answers in the test runs matched those of runs with the cache off.
+
+The saved state takes about 4 MB. The sliding-window caches (1,024-token
+window, 1,087 rows each) are also copied, about 170 MiB in total, but only
+if the model writes past the rows the saved state still needs. For a prompt
+of P tokens, that happens once the answer and the next prefill reach the
+row at `max(0, P - 1,023) + 1,087`. That is 64 tokens past the prompt once
+P is 1,023 or more, and row 1,087 for shorter prompts. Short conversations
+never copy. The memory stays allocated for reuse in later turns and is
+freed when a request fails or the client disconnects mid-generation.
+
 Thinking tokens count toward `max_completion_tokens`, so allow room for them
 at higher efforts.
 
@@ -309,7 +329,7 @@ The prompt cache keeps reusing the conversation's KV across image turns. It
 compares every earlier image by the SHA-256 of its bytes, so a different
 picture with identical text, or the same pictures in another order, starts a
 fresh prefill instead of resuming. On Inkling only the images after the
-cached prefix are encoded again.
+reused prefix, the previous prompt, are encoded again.
 
 `GET /v1/models` reports `capabilities` as `["text", "image"]` when a valid
 companion pack is loaded and `["text"]` otherwise. `GET /health` reports the

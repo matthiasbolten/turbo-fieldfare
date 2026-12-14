@@ -993,7 +993,8 @@ struct ServerPromptCacheTests {
         prompt: [Int32],
         kvBacked: [Int32],
         boundary: Int32,
-        reason: StopReason
+        reason: StopReason,
+        snapshot: Bool = false
     ) -> RawDecodeResult {
         RawDecodeResult(
             prefillTokens: prompt.count,
@@ -1005,7 +1006,120 @@ struct ServerPromptCacheTests {
             reason: reason,
             kvPosition: kvBacked.count,
             kvBackedTokenIDs: kvBacked,
-            uncommittedBoundaryTokenIDs: [boundary])
+            uncommittedBoundaryTokenIDs: [boundary],
+            promptSnapshot: snapshot
+                ? RawPromptSnapshot(state: PromptStateSnapshot(position: prompt.count),
+                                    promptTokenIDs: prompt)
+                : nil)
+    }
+
+    /// Inkling's KV holds the thinking the rendered history leaves out, so
+    /// only the previous prompt's snapshot can carry the next turn. It is
+    /// reused whatever ended the turn, and only for the same tools, the same
+    /// earlier messages and a prompt that adds something.
+    @Test func inklingRestoresThePromptSnapshotPastHiddenThinking() async throws {
+        let folder = try #require(Bundle.module.url(forResource: "InklingTokenizer",
+                                                    withExtension: nil, subdirectory: "Fixtures"))
+        let tokenizer = try await GFTokenizer.load(from: folder)
+        let initial = request(messages: [GFTokenizer.Message(role: .user, content: "first")])
+        let initialPrompt = tokenizer.encode(try tokenizer.applyChatTemplate(initial.messages), addBOS: false)
+        func continuation(_ first: String = "first") -> ValidatedChatRequest {
+            request(messages: [
+                GFTokenizer.Message(role: .user, content: first),
+                GFTokenizer.Message(role: .assistant, content: "answer"),
+                GFTokenizer.Message(role: .user, content: "second"),
+            ])
+        }
+        func render(_ request: ValidatedChatRequest) throws -> [Int32] {
+            tokenizer.encode(try tokenizer.applyChatTemplate(request.messages), addBOS: false)
+        }
+        let rendered = try render(continuation())
+        let thinking = tokenizer.encode(
+            "<|message_model|><|content_thinking|>plan<|end_message|>"
+            + "<|message_model|><|content_text|>answer<|end_message|>", addBOS: false)
+        var cache = ServerPromptCache()
+        func publish(_ reason: StopReason, stopString: Bool = false,
+                     snapshot: Bool = true) -> ServerPromptCachePublishResult {
+            cache = ServerPromptCache()
+            return cache.publish(
+                domain: domain, request: initial, content: "answer", calls: [],
+                result: rawResult(prompt: initialPrompt, kvBacked: initialPrompt + thinking,
+                                  boundary: tokenizer.endOfTurnID, reason: reason, snapshot: snapshot),
+                stopStringFiltered: stopString)
+        }
+        func match(_ request: ValidatedChatRequest, ids: [Int32]? = nil) throws -> ServerPromptCacheMatch {
+            cache.match(domain: domain, request: request, renderedPromptIDs: try ids ?? render(request),
+                        tokenizer: tokenizer)
+        }
+
+        for (reason, stopString) in [(StopReason.endOfTurn, false), (.maxTokens, false),
+                                     (.endOfTurn, true), (.cancelled, false)] {
+            #expect(publish(reason, stopString: stopString) == .published)
+            guard case .restore(let effective, let snapshot) = try match(continuation()) else {
+                Issue.record("\(reason), stop string \(stopString): expected a snapshot restore")
+                continue
+            }
+            #expect(effective == rendered)
+            #expect(snapshot.state.position == initialPrompt.count)
+            #expect(snapshot.promptTokenIDs == initialPrompt)
+        }
+        // Without a snapshot the KV paths decide, as before.
+        #expect(publish(.cancelled, snapshot: false) == .rejected(.unsupportedStopReason))
+        #expect(publish(.endOfTurn, snapshot: false) == .published)
+        #expect(try match(continuation()).missReason == .historyDiverged)
+
+        #expect(publish(.endOfTurn) == .published)
+        #expect(try match(continuation("other")).missReason == .historyDiverged)
+        #expect(try match(initial).missReason == .historyDiverged,
+                "the same prompt again leaves nothing to prefill")
+        let tool = GFTokenizer.FunctionDefinition(
+            name: "read", description: "Read a file.", parameters: .object(["type": .string("object")]))
+        let withTools = request(messages: continuation().messages, tools: [tool])
+        #expect(try match(withTools, ids: rendered).missReason == .toolsChanged)
+    }
+
+    /// The image path falls back to the snapshot the same way, and compares
+    /// the images inside the previous prompt by hash.
+    @Test func inklingImagePromptsRestoreTheSnapshotOnlyWithTheSameImages() {
+        let messages = [GFTokenizer.Message(role: .user, content: "describe")]
+        // Opening prompt: header, a three-token image run, a text section.
+        let opening: [Int32] = [11, 12, 54, 54, 54, 13, 14]
+        let thinkingAndAnswer: [Int32] = [30, 31, 21, 22, 23]
+        var cache = ServerPromptCache()
+        cache.publish(
+            domain: domain, request: request(messages: messages, imageIdentities: [["image-a"]]),
+            content: "answer", calls: [],
+            result: rawResult(prompt: opening, kvBacked: opening + thinkingAndAnswer, boundary: 6,
+                              reason: .endOfTurn, snapshot: true))
+
+        let follow = messages + [
+            GFTokenizer.Message(role: .assistant, content: "answer"),
+            GFTokenizer.Message(role: .user, content: "and this"),
+        ]
+        // The render has the answer without the thinking, then a new image.
+        let followIDs = opening + [21, 22, 23, 6, 11, 12, 54, 54, 13]
+        let ranges = [2..<5, 13..<15]
+        func match(_ identities: [[String]], ids: [Int32] = followIDs,
+                   ranges: [Range<Int>] = ranges) -> ServerPromptCacheMatch {
+            cache.matchImagePrefix(
+                domain: domain,
+                request: request(messages: follow, imageIdentities: identities),
+                promptIDs: ids, imageRanges: ranges)
+        }
+
+        guard case .restore(let effective, let snapshot) = match([["image-a"], [], ["image-b"]]) else {
+            Issue.record("the same leading image must restore the prompt snapshot")
+            return
+        }
+        #expect(effective == followIDs)
+        #expect(snapshot.state.position == opening.count)
+        #expect(match([["image-z"], [], ["image-b"]]).missReason == .imagesDiverged)
+        #expect(match([[], [], ["image-b"]]).missReason == .imagesDiverged)
+        #expect(match([["image-a"], [], ["image-b"]],
+                      ids: [11, 12, 54, 54, 54, 13, 99] + Array(followIDs.dropFirst(7)))
+                    .missReason == .historyDiverged)
+        #expect(match([["image-a"], [], []], ids: opening, ranges: [2..<5]).missReason
+                    == .historyDiverged)
     }
 
     private func validatedFixture(_ name: String) throws -> ValidatedChatRequest {

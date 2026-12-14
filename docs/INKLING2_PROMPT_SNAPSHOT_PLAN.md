@@ -1,6 +1,6 @@
 # Inkling 2: Prompt-Cache über einen Zustands-Schnappschuss
 
-Stand: 14.12.2026. Die Phasen 1 und 2 sind umgesetzt, die Phasen 3–5 sind offen.
+Stand: 14.12.2026. Die Phasen 1–3 sind umgesetzt, die Phasen 4 und 5 sind offen.
 
 ## Problem
 
@@ -177,10 +177,71 @@ Fortschrittstests laufen 33 Tests durch.
   Bilder hinter P.
 - Fehler und Abbruch: wie heute. Eine abgebrochene Anfrage verwirft Eintrag
   und Schnappschuss (das ließe sich später lockern).
-- Log: `prompt cache hit … mode=snapshot` mit P.
+- Log: `prompt cache restore snapshot cached=P`.
 - Unit-Tests für den Abgleich, ohne Modell: gleicher Verlauf, andere Tools,
   andere frühere Nachricht, geändertes Bild im Präfix, neues Bild dahinter,
   Prompt nicht länger als P, und Veröffentlichen nach jedem Stop-Grund.
+
+**Stand (erledigt, 14.12.):**
+
+- **Cache-Eintrag:** Er trägt `promptSnapshot: RawPromptSnapshot?`, also
+  Schnappschuss und Token-IDs des Prompts. Neu ist `kvReusable`: Ein
+  Stop-String oder ein Stop-Grund außerhalb von Turn-Ende, Tool-Calls und
+  Länge sperrt nur noch die KV-Pfade. Mit Schnappschuss wird der Eintrag
+  trotzdem veröffentlicht, ohne Schnappschuss abgelehnt wie bisher.
+- **Neuer Treffer-Fall:** `.restore(effectivePromptIDs:snapshot:)`.
+- **Text:**
+  - Der Schnappschuss greift, wenn der token-genaue KV-Pfad nicht passt, in
+    zwei Fällen: bei Inkling und Qwen4 an der Stelle, wo bisher
+    `history-diverged` kam, und bei einem nicht mehr nutzbaren KV-Eintrag.
+  - Voraussetzung ist, dass weder Anfrage noch Eintrag Bilder haben.
+  - Gemma und Qwen 3.6 bekommen nie einen Schnappschuss, weil ihre Runner
+    keinen nehmen; für sie ändert sich nichts.
+- **Bilder:** `matchImagePrefix` prüft zuerst den KV-Präfix, dann den
+  Schnappschuss. Die Prüfung ist dieselbe: Die Bilder im Präfix liegen ganz
+  darin und stimmen in der Reihenfolge nach Hash mit dem Eintrag überein.
+- **Server:**
+  - `runRawCompletion` sichert bei `--prompt-cache-mode single-prefix`
+    immer.
+  - `.restore` startet mit `RawCompletionStart.restore` und kodiert nur die
+    Bilder hinter P.
+  - Ein Fehlschlag setzt den Runner zurück und verwirft damit auch den
+    Schnappschuss. Ein Fehler nach dem Start verwirft Eintrag und Runner wie
+    bisher.
+  - Codex-Review (14.12.): Kein wichtiger Befund. Zwei kleine Punkte sind
+    behoben. Erstens gibt ein Fehler oder Abbruch nach dem Start jetzt auch
+    den Speicher des Schnappschusses frei (`discardPromptSnapshot()`); ein
+    gewöhnlicher Fehlschlag behält ihn für die nächste Runde. Zweitens nennt
+    `OPENAI_SERVER.md` die Bedingung für die Ring-Kopie jetzt genau, statt
+    „ab 1.087 Tokens“.
+- **Tests:** zwei neue Unit-Tests in `ServerPromptCacheTests`, einer für Text
+  (Fixture-Tokenizer, vier Stop-Varianten, ohne Schnappschuss, andere
+  frühere Nachricht, dasselbe Prompt noch einmal, andere Tools) und einer
+  für Bilder (Treffer, anderer Hash, fehlendes Bild, anderer Verlauf,
+  Prompt nicht länger). Die Server- und RawCompletion-Suiten laufen durch
+  (115 + 23 Tests).
+- **Live:** Release-Build von `0a2331d` plus diesen Änderungen, M3 Max 48 GB,
+  macOS 26.7.3, Swift 6.4.2, Inkling-Server mit `--max-context 16384`,
+  `temperature 0`, `reasoning_effort: low`.
+  - **Text, drei Runden:** `cached` = 0, 25, 50. Prefill 0,61 s und 0,64 s
+    statt 0,93 s und 1,17 s ohne Cache.
+  - **Bilder:**
+    - Bild, Folgefrage, neues Bild: `cached` = 0, 124, 143.
+    - Die Folgefrage braucht im Prefill 0,48 s statt 1,98 s, weil das alte
+      Bild nicht neu kodiert wird.
+    - Beim neuen Bild wird nur dieses kodiert: 3,7 s statt 5,4 s.
+  - **Ersatzbild gleicher Größe** in einer Folgerunde: `images-diverged`,
+    voller Prefill, die Antwort beschreibt das neue Bild.
+  - **Langes Prompt** (2.142 Tokens, also über die Ringgröße von 1.087):
+    - `cached` = 0, 2.142, 2.175.
+    - Prefill der Folgerunden 0,83 s und 0,72 s statt 27,6 s und 28,9 s.
+    - Die erste Antwort hatte 75 Tokens. Nach der Rechnung oben wurde der
+      Ring dabei kopiert; das zeigt kein Zähler direkt.
+  - **Vergleich ohne Cache** (`--prompt-cache-mode off`, dieselben
+    Anfragen): Alle 10 Antworten sind identisch, ebenso die Zahl der
+    erzeugten Tokens.
+  - **Nicht live geprüft:** Gemma und Qwen. Ihre Cache-Pfade sind durch die
+    Unit-Tests abgedeckt, und ihre Runner nehmen keinen Schnappschuss.
 
 ### Phase 4: App
 
