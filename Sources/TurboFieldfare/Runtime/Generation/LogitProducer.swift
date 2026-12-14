@@ -15,6 +15,32 @@ public protocol ContinuableLogitProducer: LogitProducer {
     func prepareForContinuation(expectedPosition: Int) throws
 }
 
+/// A saved producer state at one position, valid only for the producer that
+/// took it and only until that producer takes another, resets, or fails.
+public struct PromptStateSnapshot: Hashable, Sendable {
+    let id: UInt64
+    /// Tokens the state holds; a restore returns the producer here.
+    public let position: Int
+}
+
+/// Producers whose state cannot drop its newest tokens, but which can save it
+/// at the end of a prompt and return there after decoding past it. A
+/// conversation then continues from the prompt rather than from the
+/// generated turn, whose hidden sections a re-rendered history leaves out.
+public protocol PromptStateSnapshotting: ContinuableLogitProducer {
+    /// Saves the state at `continuationPosition`, replacing any earlier
+    /// snapshot. Must follow a completed step.
+    func capturePromptSnapshot() throws -> PromptStateSnapshot
+    /// Returns to `snapshot`. Throws when it is not the current snapshot, or
+    /// the producer failed or was reset since. The snapshot stays valid, so a
+    /// later turn can return to it again.
+    func restorePromptSnapshot(_ snapshot: PromptStateSnapshot) throws
+    /// Drops the snapshot and frees its memory.
+    func discardPromptSnapshot()
+    /// Bytes held for the snapshot.
+    var promptSnapshotBytes: Int { get }
+}
+
 protocol ContextWindowReporting: Sendable {
     var maxContext: Int { get }
 }

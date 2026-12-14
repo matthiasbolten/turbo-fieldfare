@@ -1,0 +1,209 @@
+# Inkling 2: Prompt-Cache über einen Zustands-Schnappschuss
+
+Stand: 14.12.2026. Phase 1 ist umgesetzt, die Phasen 2–5 sind offen.
+
+## Problem
+
+Der Server-Prompt-Cache greift bei Inkling 2 nie. Nach einer Antwort hält der
+KV den Prompt, den Denkteil (`<|content_thinking|>…`) und die Antwort. Der
+Client schickt nur die Antwort zurück, und das Template rendert sie als
+`<|message_model|><|content_text|>…<|end_message|>`. Der neue Prompt weicht
+also dort vom KV ab, wo der Denkteil begann. Seit der Inkling-Review gilt nur
+ein token-genauer Präfix des ganzen KV (`ServerPromptCache.match`), daher
+endet jede Folgerunde mit `history-diverged`. `reasoning_effort: none`
+ändert daran nichts: Die niedrigste Stufe verkürzt das Denken nur. Im
+Phase-4-Lauf erzeugte Inkling bei `none` 123 Tokens für einen Satz von etwa
+30 Tokens.
+
+Folge: Jede Runde rechnet den ganzen Verlauf neu. Im Phase-4-Lauf lag der
+Prefill bei etwa 87 Tokens/s (M3 Max). Ein Chat von 4.000 Tokens bräuchte
+damit grob 45 s bis zum ersten Token. Das ist geschätzt, nicht gemessen.
+
+Die App verhält sich anders. `MultimodalConversation` schreibt bei Inkling
+auf dem KV mit Denkteil weiter (`kvTokenIDs = result.kvBackedTokenIDs`). In
+einer laufenden Unterhaltung sieht das Modell also seine früheren Gedanken,
+nach dem Neu-Einspielen eines gespeicherten Chats nicht mehr. Server, App
+und Replay rendern damit drei verschiedene Kontexte.
+
+## Idee
+
+Am Ende jedes Prompt-Prefills, vor dem ersten erzeugten Token, wird der
+Zustand des Runners gesichert. In der nächsten Runde gilt:
+
+- Der neue Prompt ist das alte Prompt plus die kanonische Antwort (ohne
+  Denkteil) plus die neue Nachricht. Das Template hat keinen
+  Generierungs-Prompt und endet direkt nach der letzten Nachricht. Die
+  Effort-Zeile steht vor der ersten Nicht-System-Nachricht. Der alte Prompt
+  ist also ein Token-Präfix des neuen, solange Tools, Effort und frühere
+  Nachrichten gleich bleiben. `InklingMultimodalContinuationTests` prüft
+  genau diese Gleichheit schon (Eröffnung + Antwort + Folgerunde ergibt das
+  volle Rendern).
+- Der Runner springt auf den Schnappschuss zurück und füllt nur den Rest
+  vor: die Antwort und die neue Nachricht.
+
+Der Zustand an Position P hängt nur von den Tokens 0..P−1 ab. Das Ergebnis
+entspricht also dem Template bis auf Rundungsunterschiede durch andere
+Chunk-Grenzen. Dieselben Unterschiede gibt es heute schon bei Gemma-Treffern.
+
+## Zustand und Kosten
+
+Inkling hat 48 Layer-Durchläufe: Prelude 0–5, Kern 6–17 dreimal, Coda
+18–23. 40 davon sind lokal (Sliding Window 1.024), 8 global (Layer 5, 11×3,
+17×3, 23).
+
+| Teil | Zurücksetzen | Größe |
+|---|---|---|
+| Globaler KV (linear, `maxContext` Zeilen) | Position zurücksetzen; Zeilen ab P überschreibt der nächste Prefill | 0 |
+| Ringpuffer der 40 lokalen Durchläufe (`window + chunkTokens − 1` = 1.087 Zeilen, Layout `[kvHeads][capacity][headDim]`, FP16, K und V) | Kopie des ganzen Puffers | 1.087 × 8 × 128 × 2 B × 2 ≈ 4,25 MiB je Durchlauf, ≈ 170 MiB |
+| Short-Conv-Zustände (4 je Durchlauf, `(K−1) × {kvDim, kvDim, D, D}` FP32) | Kopie | ≈ 80 KB je Durchlauf, ≈ 3,8 MB |
+| Übriges (`hidden`, `blocks`, `msgStates` …) | Scratch je Schritt, kein Zustand | 0 |
+
+Der Ring muss nur gesichert werden, wenn ein Schritt eine Zeile
+überschreibt, die der Zustand an P noch braucht. Position p landet im Slot
+`p % capacity`. Nötig sind die Positionen ab max(0, P − 1.024). Die erste
+schädliche Schreibposition ist also max(0, P − 1.024) + capacity. Ab P ≥ 1.024
+ist das P + 63, bei kürzeren Prompts erst Position 1.087. Der Runner kopiert
+die Ringe deshalb erst unmittelbar vor dem ersten Schritt, der diese Grenze
+erreicht. Bis dahin sind die nötigen Zeilen noch unversehrt. Kurze Chats
+kopieren nie. Lange Chats kopieren einmal je Runde, sobald die Antwort mehr
+als 63 Tokens hat. Die Kopie ist ein Blit der ganzen Puffer, weil die Zeilen
+eines Slots im kopfweisen Layout nicht zusammenhängen. Bei `maxContext` <
+1.087 reicht der Ring über den ganzen Kontext, und es wird nie kopiert.
+
+## Phasen
+
+### Phase 1: Runner
+
+- Neues Protokoll `PromptStateSnapshotting` (neben
+  `ContinuableLogitProducer` in `LogitProducer.swift`):
+  - `capturePromptSnapshot() throws -> PromptStateSnapshot`: kopiert die
+    Conv-Zustände und merkt sich P, die Grenze für die Ringe und eine
+    fortlaufende Kennung. Ein neuer Schnappschuss ersetzt den alten.
+  - `restorePromptSnapshot(_:) throws`: kopiert zurück, die Ringe nur, wenn
+    sie gesichert wurden, und setzt `position = P`. Wirft, wenn der
+    Schnappschuss nicht der aktuelle ist, der Runner inkonsistent ist oder
+    seit dem Schnappschuss zurückgesetzt wurde. Der Schnappschuss bleibt
+    gültig und lässt sich in späteren Runden erneut nutzen.
+  - `discardPromptSnapshot()` gibt den Speicher frei, `promptSnapshotBytes`
+    meldet ihn.
+- `InklingForwardRunner` setzt das Protokoll um. `step` sichert die Ringe vor
+  dem ersten Schritt über die Grenze und wartet darauf. `reset()` verwirft
+  den Schnappschuss, behält aber die Puffer bis `discardPromptSnapshot()`.
+  Andere Runner bleiben unverändert.
+- Ein fehlgeschlagener Schritt lässt den Runner inkonsistent. Zurückspringen
+  wirft dann bis zum nächsten `reset()`, das den Schnappschuss verwirft.
+
+**Stand (erledigt, 14.12.):** umgesetzt wie oben. Tests in
+`InklingPromptSnapshotTests` mit dem Toy-Modell (Fenster 4):
+
+- Prompt von 7 Tokens, Schnappschuss, 1–8 Tokens Umweg, zurückspringen und
+  eine Fortsetzung vorfüllen. Die Logits entsprechen der CPU-Referenz für
+  Prompt plus Fortsetzung.
+- Geprüft für Chunk 3 und 7, jeweils mit und ohne Ring-Kopie. Ob kopiert
+  wurde, ist ausdrücklich geprüft.
+- Danach eine zweite Runde mit anderem Umweg und anderer Fortsetzung zum
+  selben Schnappschuss.
+- Ein älterer Schnappschuss, einer nach `reset()` oder nach
+  `discardPromptSnapshot()` und ein Schnappschuss vor dem ersten Token
+  werfen.
+- Alle Tests laufen durch, ebenso `InklingRunnerTests` und
+  `InklingRunnerImageTests`.
+- Nicht eigens getestet ist das Zurückspringen nach einem fehlgeschlagenen
+  Schritt. Es nutzt dieselbe Prüfung auf Inkonsistenz wie jeder andere
+  Schritt, die `failedStepBlocksContinuationUntilReset` abdeckt.
+
+### Phase 2: RawCompletion
+
+- `RawCompletionStart` bekommt den Fall `.restore(cachedPromptTokens:)`. Er
+  ruft `restorePromptSnapshot(_:)` auf und prüft, dass P gleich
+  `cachedPromptTokens` ist. Danach läuft alles wie bei `.resume`.
+- Neuer Parameter `capturePromptSnapshot: Bool`. Ist er gesetzt und kann der
+  Producer Schnappschüsse, wird nach `runRawPrefillBody` und vor dem ersten
+  Decode-Schritt gesichert. `RawDecodeResult` meldet die gesicherte Position.
+- Ausstehende spekulative Arbeit (`finishRequest`) ist vorher abgeschlossen.
+  Das ist heute schon so, der Test prüft es aber ausdrücklich.
+
+### Phase 3: Server
+
+- `ServerPromptCacheEntry` bekommt `promptTokenIDs` (das gesamte Prompt der
+  letzten Anfrage) und die Kennung des Schnappschusses.
+- Veröffentlichen: Für Schnappschuss-Einträge gelten die Ablehnungen wegen
+  Stop-String, Tool-Calls oder Längen-Abbruch nicht, denn der Zustand am
+  Prompt-Ende hängt nicht davon ab, wie die Antwort endete.
+- Abgleich bei Inkling, in dieser Reihenfolge:
+  1. Der bisherige token-genaue Präfix des ganzen KV führt zu `.hit` und
+     `.resume`. Das bleibt der schnellste Fall.
+  2. Neu: Domain und Tools sind gleich, der neue Prompt ist länger als P und
+     beginnt mit `promptTokenIDs`, und die Bild-Identitäten der Nachrichten im
+     Präfix stimmen mit dem Eintrag überein. Dann gibt es einen neuen Fall
+     `.restore(effectivePromptIDs:cachedPromptTokens: P)`.
+  3. Sonst ein Fehlschlag wie bisher.
+- `matchImagePrefix` wird ebenso erweitert. Alle Bilder des alten Prompts
+  liegen im Präfix und müssen nach Hash gleich sein. Kodiert werden nur die
+  Bilder hinter P.
+- Fehler und Abbruch: wie heute. Eine abgebrochene Anfrage verwirft Eintrag
+  und Schnappschuss (das ließe sich später lockern).
+- Log: `prompt cache hit … mode=snapshot` mit P.
+- Unit-Tests für den Abgleich, ohne Modell: gleicher Verlauf, andere Tools,
+  andere frühere Nachricht, geändertes Bild im Präfix, neues Bild dahinter,
+  Prompt nicht länger als P, und Veröffentlichen nach jedem Stop-Grund.
+
+### Phase 4: App
+
+- `MultimodalConversation` hält bei Inkling nach jeder Runde das Prompt (P
+  Tokens) und den Schnappschuss statt des KV mit Denkteil.
+- Die nächste Runde springt zurück und füllt die kanonische Antwort plus die
+  neue Nachricht vor. Dafür braucht der Tokenizer eine
+  `encodeAssistantTurn(content:)` für Inkling, abgesichert durch einen Test
+  gegen das volle Rendern.
+- `kvImageSpans` bleibt bis P gültig. `trimHiddenStopTokens` und
+  `boundaryNeedsReplay` sind für Inkling dann nicht mehr nötig.
+- Verhaltensänderung: Das Modell sieht in der laufenden App-Unterhaltung
+  seine früheren Gedanken nicht mehr. Live-Chat, Neu-Einspielen und Server
+  rendern danach denselben Kontext, so wie das Template. Die Anzeige der
+  Kontextnutzung zeigt die Tokens ohne früheres Denken.
+- Der Speicher des Decode-Service im HUD enthält die Bytes des
+  Schnappschusses.
+
+### Phase 5: Doku und Messung
+
+- Doku:
+  - `OPENAI_SERVER.md`, Abschnitt Reasoning: Die Wiederverwendung reicht bei
+    Inkling bis zum Ende des vorigen Prompts.
+  - `SYSTEM_DESIGN.md`: Speichertabelle und neuer Abschnitt zum Schnappschuss.
+  - README: Speicherzeile und Hinweis zum Kontext der App.
+- Messung (Release, ein Modellprozess, Vorabprüfungen nach AGENTS.md):
+  - Server, Inkling, Text: drei Runden bei `--temperature 0`. Ab der
+    zweiten Runde `cached > 0`; Zeit bis zum ersten Token vorher und
+    nachher. Die Antworten werden mit kalten Anfragen gleichen Inhalts
+    verglichen; Abweichungen durch Chunk-Grenzen werden gemeldet.
+  - Server, Inkling, Bilder: ein Bild, Folgefrage, zweites Bild. Nur neue
+    Bilder werden kodiert; ein ersetztes Bild im Präfix ergibt
+    `images-diverged`.
+  - App: Live-Folgefrage und Neu-Einspielen eines gespeicherten Chats.
+  - Gemma und Qwen: unverändert (`Scripts/test.sh`, je ein kurzer
+    Server-Lauf).
+
+## Risiken und offene Punkte
+
+- **Veralteter Schnappschuss:** Der größte Fehler wäre, einen Zustand
+  wiederherzustellen, der nicht zum Eintrag gehört. Deshalb trägt jeder
+  Schnappschuss eine Kennung, die der Cache-Eintrag mitführt, und `reset()`,
+  Fehler und `invalidate()` verwerfen beide gemeinsam.
+- **Speicher:** bis zu etwa 170 MiB zusätzlich, nur bei Inkling und nur bei
+  langen Chats. Auf Macs mit 8 GB ist das spürbar. Option: im Server mit
+  `--prompt-cache-mode off` abschaltbar, wie heute.
+- **Zahlen:** Andere Chunk-Grenzen ergeben im FP16-KV kleine Abweichungen.
+  Bei Temperatur 0 kann eine Antwort dadurch an einer knappen Stelle anders
+  ausfallen. Das gilt heute schon für Gemma-Treffer.
+- **Qwen4** hat dasselbe Grundproblem (Denken im KV, GDN-Zustand). Der
+  Schnappschuss ließe sich dort übertragen (GDN-Zustände ≈ 2 MiB je Layer
+  plus KV-Position). Das ist nicht Teil dieses Plans.
+
+## Fertig, wenn
+
+- Inkling-Folgerunden im Server mit Text und mit Bildern `cached > 0`
+  melden und nur den Rest vorfüllen.
+- Die App live und nach dem Neu-Einspielen denselben Kontext rendert.
+- Die Toy-Tests für Zurückspringen mit und ohne Ringumlauf grün sind.
+- Gemma, Qwen 3.6 und Qwen4 sich nicht ändern.

@@ -83,6 +83,22 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
     private let routerLogits, routerIndices, routerWeights, assignments: MTLBuffer
     private let acts, partial, moeOut, moeHalf, postMLP, finalHidden, finalHalf: MTLBuffer
 
+    /// The state `capturePromptSnapshot()` saved. The conv states are copied
+    /// at once. A sliding ring keeps the rows the snapshot needs until a step
+    /// writes `ringSafeEnd` or beyond, so the rings are copied only right
+    /// before such a step; short conversations never copy them. Global caches
+    /// need no copy: every write after the snapshot lands at or past it.
+    private struct SavedPrompt {
+        let snapshot: PromptStateSnapshot
+        let ringSafeEnd: Int
+        var ringsCopied: Bool
+    }
+    private var saved: SavedPrompt?
+    private var snapshotSerial: UInt64 = 0
+    /// Snapshot storage, kept across snapshots until `discardPromptSnapshot()`.
+    private var savedConvStates: [[MTLBuffer]] = []
+    private var savedRings: [Int: (k: MTLBuffer, v: MTLBuffer)] = [:]
+
     private var position = 0
     /// Set while a step runs; still set when a step failed midway, which
     /// leaves some visit states advanced. Only `reset()` clears it.
@@ -337,6 +353,7 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
     public func reset() {
         inconsistent = true
         position = 0
+        saved = nil
         // Command buffers of an abandoned step must not write after the clear.
         for cb in unchecked { Self.wait(cb) }
         unchecked.removeAll()
@@ -498,6 +515,10 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
                 "token id \(bad) is outside the embedding table (\(cfg.vocabSize) rows)")
         }
         inconsistent = true
+        if let pending = saved, !pending.ringsCopied, startPosition + rows > pending.ringSafeEnd {
+            try saveRings()
+            saved?.ringsCopied = true
+        }
         let missingEncoders = kernels.missingEncoders
         sharedEncoded = true
         let D = d, eps = Float(ink.rmsNormEps)
@@ -1085,5 +1106,116 @@ extension InklingForwardRunner: MultimodalPrefillRunner {
             imageRows: input.imageSpans.map { ($0.tokenRange, $0.features.buffer, 0) },
             startPosition: startPosition, chunkTokens: config.chunkTokens,
             into: logits, onProgress: onProgress)
+    }
+}
+
+extension InklingForwardRunner: PromptStateSnapshotting {
+    public func capturePromptSnapshot() throws -> PromptStateSnapshot {
+        guard !inconsistent else { throw inconsistentError() }
+        guard position > 0 else {
+            throw PrefillError.prefillCursorMismatch("a prompt snapshot needs at least one token")
+        }
+        saved = nil
+        if savedConvStates.isEmpty {
+            savedConvStates = try convStates.map { states in
+                try states.map { try stateBuffer(length: $0.length) }
+            }
+        }
+        let cb = try commandBuffer()
+        let blit = try blitEncoder(cb)
+        for (live, copies) in zip(convStates, savedConvStates) {
+            for (state, copy) in zip(live, copies) {
+                blit.copy(from: state, sourceOffset: 0, to: copy, destinationOffset: 0, size: state.length)
+            }
+        }
+        blit.endEncoding()
+        submit(cb)
+        try drain()
+        // The first position a restored step reads from a ring is the window
+        // before the snapshot; a write lands on the slot of the position one
+        // capacity earlier.
+        let lowestNeeded = max(0, position - cfg.slidingWindow)
+        let ringSafeEnd = localVisits.map { lowestNeeded + capacities[$0] }.min() ?? .max
+        snapshotSerial &+= 1
+        let snapshot = PromptStateSnapshot(id: snapshotSerial, position: position)
+        saved = SavedPrompt(snapshot: snapshot, ringSafeEnd: ringSafeEnd, ringsCopied: false)
+        return snapshot
+    }
+
+    public func restorePromptSnapshot(_ snapshot: PromptStateSnapshot) throws {
+        guard !inconsistent else { throw inconsistentError() }
+        guard let saved, saved.snapshot == snapshot else {
+            throw PrefillError.prefillCursorMismatch("the prompt snapshot is no longer current")
+        }
+        // Positions only grow between a capture and a reset, which drops it.
+        guard position >= snapshot.position else {
+            throw PrefillError.prefillCursorMismatch(
+                "the runner is at \(position), before the snapshot at \(snapshot.position)")
+        }
+        let cb = try commandBuffer()
+        let blit = try blitEncoder(cb)
+        for (live, copies) in zip(convStates, savedConvStates) {
+            for (state, copy) in zip(live, copies) {
+                blit.copy(from: copy, sourceOffset: 0, to: state, destinationOffset: 0, size: state.length)
+            }
+        }
+        if saved.ringsCopied {
+            for (visit, copy) in savedRings {
+                blit.copy(from: copy.k, sourceOffset: 0, to: kCaches[visit], destinationOffset: 0,
+                          size: kCaches[visit].length)
+                blit.copy(from: copy.v, sourceOffset: 0, to: vCaches[visit], destinationOffset: 0,
+                          size: vCaches[visit].length)
+            }
+        }
+        blit.endEncoding()
+        // A restore that fails midway leaves a mix of both states.
+        inconsistent = true
+        submit(cb)
+        try drain()
+        position = snapshot.position
+        inconsistent = false
+    }
+
+    public func discardPromptSnapshot() {
+        saved = nil
+        savedConvStates = []
+        savedRings = [:]
+    }
+
+    public var promptSnapshotBytes: Int {
+        savedConvStates.joined().reduce(0) { $0 + $1.length }
+            + savedRings.values.reduce(0) { $0 + $1.k.length + $1.v.length }
+    }
+
+    /// Indices of the visits whose KV cache is a sliding ring.
+    private var localVisits: [Int] {
+        visits.indices.filter { !cfg.layerIsFull(visits[$0].layer) }
+    }
+
+    /// Copies every sliding ring into the snapshot, before a step overwrites a
+    /// row the snapshot still needs. Waits, so the step cannot overtake it.
+    private func saveRings() throws {
+        for visit in localVisits where savedRings[visit] == nil {
+            savedRings[visit] = (try stateBuffer(length: kCaches[visit].length),
+                                 try stateBuffer(length: vCaches[visit].length))
+        }
+        let cb = try commandBuffer()
+        let blit = try blitEncoder(cb)
+        for (visit, copy) in savedRings {
+            blit.copy(from: kCaches[visit], sourceOffset: 0, to: copy.k, destinationOffset: 0,
+                      size: kCaches[visit].length)
+            blit.copy(from: vCaches[visit], sourceOffset: 0, to: copy.v, destinationOffset: 0,
+                      size: vCaches[visit].length)
+        }
+        blit.endEncoding()
+        submit(cb)
+        try drain()
+    }
+
+    private func stateBuffer(length: Int) throws -> MTLBuffer {
+        guard let buffer = ctx.device.makeBuffer(length: max(length, 16), options: .storageModeShared) else {
+            throw ModelError.residentBufferWrapFailed
+        }
+        return buffer
     }
 }
