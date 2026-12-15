@@ -84,6 +84,12 @@ public final class GDNStateManager {
 
     public func isLinear(layer: Int) -> Bool { stateBuffers[layer] != nil }
 
+    /// Every buffer of the recurrent state, layer by layer: each linear
+    /// layer's `S`, then its conv tail. A prompt snapshot copies these.
+    var recurrentBuffers: [MTLBuffer] {
+        zip(stateBuffers, convTailBuffers).flatMap { state, tail in [state, tail].compactMap { $0 } }
+    }
+
     /// Reset all recurrent state to the empty-context value (zeros).
     public func reset() {
         zeroAll()

@@ -118,6 +118,21 @@ public final class Qwen4ForwardRunner: ForwardRunner, ChunkedPrefillRunner, Cont
     private var inconsistent = false
     private let eps: Float
 
+    /// The state `capturePromptSnapshot()` saved. Everything that carries
+    /// over from one token to the next and is overwritten in place is copied:
+    /// the gated-DeltaNet states and conv tails, the PLE conv state and the
+    /// n-gram hasher. The attention KV and the indexer keys are append-only
+    /// past the snapshot (a block key is written only once its block is
+    /// complete), so returning needs only the position.
+    private struct SavedPrompt {
+        let snapshot: PromptStateSnapshot
+        let hasher: Qwen4NGramHasher
+    }
+    private var saved: SavedPrompt?
+    /// Snapshot storage, parallel to `snapshotSources`; kept across snapshots
+    /// and resets until `discardPromptSnapshot()`.
+    private var savedStates: [MTLBuffer] = []
+
     private var d: Int { cfg.hiddenSize }
     private var streams: Int { q4cfg.hcCount }
 
@@ -324,6 +339,7 @@ public final class Qwen4ForwardRunner: ForwardRunner, ChunkedPrefillRunner, Cont
 
     public func reset() {
         position = 0
+        saved = nil
         sparseAttentionRows = 0
         hasher.reset()
         kv.reset()
@@ -416,6 +432,11 @@ public final class Qwen4ForwardRunner: ForwardRunner, ChunkedPrefillRunner, Cont
     /// (diagnostics, tests).
     private(set) var lastRoutedExperts: [[Int]] = []
 
+    /// Tests only: a step fails after this layer's attention and router have
+    /// run, leaving the recurrent state, PLE conv, hasher and KV rows of the
+    /// step half written, as a failed expert read would.
+    var failingLayerForTesting: Int?
+
     /// Writes the FP16 logits of the last row when `logits` is given, or with
     /// `everyRow` those of every row, row after row.
     private func step(tokens: [Int32], logits: MTLBuffer?, everyRow: Bool) async throws {
@@ -468,6 +489,9 @@ public final class Qwen4ForwardRunner: ForwardRunner, ChunkedPrefillRunner, Cont
                                          weights: routerWeights, experts: cfg.numExperts, k: K, rows: t)
             }
             try submitAndWait(cb)
+            if L == failingLayerForTesting {
+                throw PrefillError.prefillCursorMismatch("injected failure at layer \(L)")
+            }
 
             let idx = routerIndices.contents().bindMemory(to: UInt32.self, capacity: t * K)
             let choices = (0..<(t * K)).map { min(Int(idx[$0]), cfg.numExperts - 1) }
@@ -922,5 +946,81 @@ public final class Qwen4ForwardRunner: ForwardRunner, ChunkedPrefillRunner, Cont
         if let error = cb.error {
             throw PrefillError.prefillCursorMismatch("GPU step failed: \(error.localizedDescription)")
         }
+    }
+}
+
+extension Qwen4ForwardRunner: PromptStateSnapshotting {
+    public func capturePromptSnapshot() throws -> PromptStateSnapshot {
+        guard !inconsistent else {
+            throw PrefillError.prefillCursorMismatch("a failed step left the runner inconsistent; reset first")
+        }
+        guard position > 0 else {
+            throw PrefillError.prefillCursorMismatch("a prompt snapshot needs at least one token")
+        }
+        saved = nil
+        let sources = snapshotSources
+        if savedStates.isEmpty {
+            savedStates = try sources.map { source in
+                guard let copy = ctx.device.makeBuffer(length: source.length, options: .storageModeShared) else {
+                    throw ModelError.residentBufferWrapFailed
+                }
+                copy.label = "qwen4.snapshot." + (source.label ?? "state")
+                return copy
+            }
+        }
+        try copy(sources, to: savedStates)
+        let snapshot = PromptStateSnapshot(position: position)
+        saved = SavedPrompt(snapshot: snapshot, hasher: hasher)
+        return snapshot
+    }
+
+    public func restorePromptSnapshot(_ snapshot: PromptStateSnapshot) throws {
+        guard !inconsistent else {
+            throw PrefillError.prefillCursorMismatch("a failed step left the runner inconsistent; reset first")
+        }
+        guard let saved, saved.snapshot == snapshot else {
+            throw PrefillError.prefillCursorMismatch("the prompt snapshot is no longer current")
+        }
+        // Positions only grow between a capture and a reset, which drops it.
+        guard position >= snapshot.position else {
+            throw PrefillError.prefillCursorMismatch(
+                "the runner is at \(position), before the snapshot at \(snapshot.position)")
+        }
+        // A copy that fails midway leaves a mix of both states.
+        inconsistent = true
+        try copy(savedStates, to: snapshotSources)
+        hasher = saved.hasher
+        kv.rewind(to: snapshot.position)
+        position = snapshot.position
+        inconsistent = false
+    }
+
+    public func discardPromptSnapshot() {
+        saved = nil
+        savedStates = []
+    }
+
+    public var promptSnapshotBytes: Int {
+        savedStates.reduce(0) { $0 + $1.length }
+    }
+
+    /// The buffers overwritten in place from token to token.
+    private var snapshotSources: [MTLBuffer] {
+        gdnState.recurrentBuffers + [pleConvState]
+    }
+
+    /// Blits `sources` onto `destinations` of the same lengths and waits.
+    private func copy(_ sources: [MTLBuffer], to destinations: [MTLBuffer]) throws {
+        precondition(sources.count == destinations.count)
+        let cb = try commandBuffer()
+        guard let blit = cb.makeBlitCommandEncoder() else {
+            throw PrefillError.prefillCursorMismatch("Metal returned no blit encoder")
+        }
+        for (source, destination) in zip(sources, destinations) {
+            precondition(source.length == destination.length)
+            blit.copy(from: source, sourceOffset: 0, to: destination, destinationOffset: 0, size: source.length)
+        }
+        blit.endEncoding()
+        try submitAndWait(cb)
     }
 }
