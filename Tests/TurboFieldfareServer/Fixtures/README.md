@@ -28,3 +28,10 @@ The workspace path is sanitized to `/tmp/dsh-workspace`.
 
 Temporary paths and call IDs are deterministic and sanitized. The fixtures
 contain no credentials or user repository content.
+
+## Tokenizers
+
+- `InklingTokenizer`: a small Inkling tokenizer for the prompt cache tests.
+- `ChatMLTokenizer`: a copy of the ChatML fixture tokenizer of the runtime
+  tests (`Tests/TurboFieldfare/Core/Tokenization/Fixtures`). The prompt
+  cache tests adapt it to the Qwen4 dialect, as the Qwen4 template tests do.

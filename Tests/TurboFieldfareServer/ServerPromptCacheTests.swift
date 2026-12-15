@@ -994,14 +994,15 @@ struct ServerPromptCacheTests {
         kvBacked: [Int32],
         boundary: Int32,
         reason: StopReason,
-        snapshot: Bool = false
+        snapshot: Bool = false,
+        newTokens: Int = 1
     ) -> RawDecodeResult {
         RawDecodeResult(
             prefillTokens: prompt.count,
             cachedPromptTokens: 0,
             computedPrefillTokens: prompt.count,
             prefillSeconds: 0,
-            newTokens: 1,
+            newTokens: newTokens,
             decodeSeconds: 0,
             reason: reason,
             kvPosition: kvBacked.count,
@@ -1076,6 +1077,190 @@ struct ServerPromptCacheTests {
             name: "read", description: "Read a file.", parameters: .object(["type": .string("object")]))
         let withTools = request(messages: continuation().messages, tools: [tool])
         #expect(try match(withTools, ids: rendered).missReason == .toolsChanged)
+    }
+
+    /// Qwen4 keeps every turn's thinking in its KV. A token-exact echo of
+    /// the generated turn, its `reasoning_content` included, continues the
+    /// KV; one that leaves the thinking out, or a turn the KV cannot
+    /// continue (arguments the template writes differently, a stop string),
+    /// returns to the previous prompt's snapshot. Rendered by the server's
+    /// own path on the ChatML fixture tokenizer adapted to Qwen4, and
+    /// published the way the server publishes a generation.
+    @Test func qwen4RestoresThePromptSnapshotWhenTheKVDoesNotContinue() async throws {
+        let folder = try #require(Bundle.module.url(forResource: "ChatMLTokenizer",
+                                                    withExtension: nil, subdirectory: "Fixtures"))
+        let tokenizer = try await GFTokenizer.load(from: folder).adapted(to: .qwen4)
+        #expect(tokenizer.dialect == .qwen4)
+        let tool = GFTokenizer.FunctionDefinition(
+            name: "read", description: "Read a file.", parameters: .object(["type": .string("object")]))
+        func chat(_ messages: [GFTokenizer.Message], tools: [GFTokenizer.FunctionDefinition] = [],
+                  effort: ReasoningEffort = .default, maxTokens: Int = 64,
+                  stopStrings: [String] = []) -> ValidatedChatRequest {
+            var config = GenerationConfig(maxNewTokens: maxTokens, temperature: 0)
+            config.stopStrings = stopStrings
+            return ValidatedChatRequest(
+                messages: messages, imageIdentities: [], tools: tools, stream: false, includeUsage: false,
+                generationConfig: config, maximumCompletionTokens: maxTokens, reasoningEffort: effort)
+        }
+        // `ServerInference.renderPrompt`: the tool template only when the
+        // request needs it.
+        func render(_ request: ValidatedChatRequest) throws -> [Int32] {
+            let toolTemplate = !request.tools.isEmpty || request.messages.contains {
+                $0.role == .developer || $0.role == .tool || !$0.toolCalls.isEmpty
+            }
+            return toolTemplate
+                ? try tokenizer.encodeToolChat(messages: request.messages, tools: request.tools,
+                                               reasoningEffort: request.reasoningEffort)
+                : try tokenizer.encodeChat(request.messages, reasoningEffort: request.reasoningEffort)
+        }
+        let user = GFTokenizer.Message(role: .user, content: "first")
+        let next = GFTokenizer.Message(role: .user, content: "second")
+        let initial = chat([user])
+        let prompt = try render(initial)
+        var cache = ServerPromptCache()
+        var published: RawPromptSnapshot?
+        /// The `generated` tokens entered the KV; `boundary` was sampled
+        /// after them and did not. Together they fit the request's limit.
+        func publish(_ request: ValidatedChatRequest, generated: [Int32], reason: StopReason,
+                     boundary: Int32 = tokenizer.endOfTurnID, content: String = "answer",
+                     calls: [ParsedToolCall] = [], stopString: Bool = false, snapshot: Bool = true,
+                     kvReusable: Bool = true,
+                     sourceLocation: SourceLocation = #_sourceLocation) throws {
+            cache = ServerPromptCache()
+            let prompt = try render(request)
+            #expect(generated.count + 1 <= request.maximumCompletionTokens,
+                    "the turn fits the limit", sourceLocation: sourceLocation)
+            #expect(cache.publish(
+                domain: domain, request: request, content: calls.isEmpty ? content : "", calls: calls,
+                result: rawResult(prompt: prompt, kvBacked: prompt + generated, boundary: boundary,
+                                  reason: reason, snapshot: snapshot, newTokens: generated.count + 1),
+                stopStringFiltered: stopString) == .published, sourceLocation: sourceLocation)
+            #expect(cache.entry?.kvReusable == kvReusable, sourceLocation: sourceLocation)
+            published = cache.entry?.promptSnapshot
+        }
+        func match(_ request: ValidatedChatRequest) throws -> ServerPromptCacheMatch {
+            cache.match(domain: domain, request: request, renderedPromptIDs: try render(request),
+                        tokenizer: tokenizer)
+        }
+        func expectRestore(_ request: ValidatedChatRequest, at position: Int, _ label: String,
+                           sourceLocation: SourceLocation = #_sourceLocation) throws {
+            guard case .restore(let effective, let snapshot) = try match(request) else {
+                Issue.record("\(label): expected a snapshot restore", sourceLocation: sourceLocation)
+                return
+            }
+            #expect(effective == (try render(request)), "\(label)", sourceLocation: sourceLocation)
+            #expect(snapshot.state.position == position, "\(label)", sourceLocation: sourceLocation)
+            #expect(snapshot == published, "\(label): the published snapshot",
+                    sourceLocation: sourceLocation)
+        }
+
+        // What the model generated after `<think>`, token for token as the
+        // template renders an echoed turn; `<|im_end|>` is the boundary.
+        let echoed = chat([user, .init(role: .assistant, content: "answer", reasoning: "plan"), next])
+        let echoedIDs = try render(echoed)
+        let end = try #require(echoedIDs[prompt.count...].firstIndex(of: tokenizer.endOfTurnID))
+        let generated = Array(echoedIDs[prompt.count..<end])
+        let bare = chat([user, .init(role: .assistant, content: "answer"), next])
+
+        try publish(initial, generated: generated, reason: .endOfTurn)
+        guard case .hit(let effective, let cached) = try match(echoed) else {
+            Issue.record("the echoed thinking must continue the KV")
+            return
+        }
+        #expect(effective == echoedIDs)
+        #expect(cached == prompt.count + generated.count)
+        try expectRestore(bare, at: prompt.count, "thinking left out")
+
+        // A two-token limit cuts the turn inside the thinking: the first
+        // token entered the KV, the second is the boundary, nothing was
+        // visible. The client sends back an empty answer without the partial
+        // thinking: the snapshot.
+        let short = chat([user], maxTokens: 2)
+        #expect(try render(short) == prompt)
+        try publish(short, generated: Array(generated.prefix(1)), reason: .maxTokens,
+                    boundary: generated[1], content: "")
+        let cutBare = chat([user, .init(role: .assistant, content: ""), next])
+        try expectRestore(cutBare, at: prompt.count, "cut off, thinking left out")
+
+        // A stop string, run through the server's matcher over the visible
+        // tokens after `</think>`: the token that completes it is sampled
+        // but stops the run (cancelled) and stays outside the KV, and the
+        // matcher withholds what it already saw of the stop string. The KV
+        // cannot continue, so even an echo returns to the snapshot.
+        let stopping = chat([user], stopStrings: ["wer"])
+        #expect(try render(stopping) == prompt)
+        let thinkEnd = try #require(generated.firstIndex {
+            tokenizer.decode([$0], skipSpecialTokens: false) == "</think>"
+        })
+        var matcher = StreamingStopMatcher(stops: stopping.generationConfig.stopStrings)
+        var visible = ""
+        var stopAt: Int?
+        for index in (thinkEnd + 1)..<generated.count {
+            visible += matcher.push(tokenizer.decode([generated[index]], skipSpecialTokens: false))
+            if matcher.isStopped { stopAt = index; break }
+        }
+        let stop = try #require(stopAt, "the stop string occurs in the answer")
+        #expect(visible == "ans")
+        try publish(stopping, generated: Array(generated[..<stop]), reason: .cancelled,
+                    boundary: generated[stop], content: visible,
+                    stopString: matcher.isStopped, kvReusable: false)
+        try expectRestore(chat([user, .init(role: .assistant, content: visible, reasoning: "plan"), next],
+                               stopStrings: ["wer"]),
+                          at: prompt.count, "stop string")
+        // Control: the filter flag alone, with a KV the echo would continue.
+        try publish(initial, generated: generated, reason: .endOfTurn, stopString: true,
+                    kvReusable: false)
+        try expectRestore(echoed, at: prompt.count, "stop-string flag alone")
+
+        // A tool call. The KV holds the call as the model wrote it; the client
+        // sends back the parsed arguments, which the server serializes with
+        // sorted keys. Echoed in the model's order the KV continues; in
+        // another order the template follows the client's JSON text and only
+        // the snapshot carries the turn.
+        let toolInitial = chat([user], tools: [tool], maxTokens: 128)
+        let toolPrompt = try render(toolInitial)
+        let arguments = JSONValue.object(["path": .string("notes.txt"), "limit": .integer(5)])
+        func toolTurn(_ json: String) -> ValidatedChatRequest {
+            chat([
+                user,
+                .init(role: .assistant, content: nil,
+                      toolCalls: [.init(id: "call-1", name: "read", arguments: arguments,
+                                        argumentsJSON: json)],
+                      reasoning: "plan"),
+                .init(role: .tool, content: "hello", toolCallID: "call-1", name: "read"),
+            ], tools: [tool])
+        }
+        let modelOrder = toolTurn(#"{"path": "notes.txt", "limit": 5}"#)
+        let sorted = toolTurn(#"{"limit": 5, "path": "notes.txt"}"#)
+        let modelOrderIDs = try render(modelOrder)
+        let callEnd = try #require(modelOrderIDs[toolPrompt.count...].firstIndex(of: tokenizer.endOfTurnID))
+        let written = Array(modelOrderIDs[toolPrompt.count..<callEnd])
+        #expect(tokenizer.decode(written, skipSpecialTokens: false).contains(
+            "<parameter=path>\nnotes.txt\n</parameter>\n<parameter=limit>"))
+        try publish(toolInitial, generated: written, reason: .endOfTurn,
+                    calls: [ParsedToolCall(id: "call-1", name: "read", arguments: arguments,
+                                           argumentsJSON: #"{"limit":5,"path":"notes.txt"}"#)])
+        guard case .hit(_, let toolCached) = try match(modelOrder) else {
+            Issue.record("the call in the model's order must continue the KV")
+            return
+        }
+        #expect(toolCached == toolPrompt.count + written.count)
+        #expect(try !render(sorted).starts(with: toolPrompt + written))
+        try expectRestore(sorted, at: toolPrompt.count, "arguments in another order")
+
+        // Without a snapshot only the KV decides, as before.
+        try publish(initial, generated: generated, reason: .endOfTurn, snapshot: false)
+        #expect(try match(bare).missReason == .historyDiverged)
+
+        // Misses: another thinking level (its system line), another earlier
+        // message, other tools, the same prompt again.
+        try publish(initial, generated: generated, reason: .endOfTurn)
+        #expect(try match(chat(bare.messages, effort: .none)).missReason == .historyDiverged)
+        #expect(try match(chat([.init(role: .user, content: "other")] + bare.messages.dropFirst()))
+                    .missReason == .historyDiverged)
+        #expect(try match(chat(bare.messages, tools: [tool])).missReason == .toolsChanged)
+        #expect(try match(initial).missReason == .historyDiverged,
+                "the same prompt again leaves nothing to prefill")
     }
 
     /// The image path falls back to the snapshot the same way, and compares

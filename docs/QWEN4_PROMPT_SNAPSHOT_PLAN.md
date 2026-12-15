@@ -1,11 +1,13 @@
 # Qwen4: Prompt-Cache über einen Zustands-Schnappschuss
 
-Stand: 14.12.2026. Phase 1 ist umgesetzt, die Phasen 2 und 3 sind offen. Vorbild ist der
+Stand: 15.12.2026. Die Phasen 1 und 2 sind umgesetzt, Phase 3 ist offen. Vorbild ist der
 [Inkling-Schnappschuss](INKLING2_PROMPT_SNAPSHOT_PLAN.md); dessen Protokoll,
 `RawCompletion`-Pfad und Server-Cache sind generisch und werden hier
 wiederverwendet.
 
 ## Problem
+
+Ausgangslage vor Phase 1:
 
 Qwen4 hält 30 Gated-DeltaNet-Layer mit rekurrentem Zustand. Der lässt sich
 nicht um Tokens zurücksetzen. Der Server-Cache kann deshalb nur fortsetzen,
@@ -15,7 +17,8 @@ hinter dem vorigen Prompt kostet einen vollen Prefill des Verlaufs.
 
 Das Template behält das Denken früherer Runden (`preserve_thinking`). Solange
 der Client jede Antwort mit ihrem `reasoning_content` zurückschickt und das
-Rendern genau die erzeugten Tokens ergibt, greift der Cache schon heute. Im
+Rendern genau die erzeugten Tokens ergibt, greift der KV-Cache auch ohne
+Schnappschuss. Im
 Phase-5-Lauf des Inkling-Plans waren das `cached` = 0, 76, 265. Er greift
 nicht, wenn:
 
@@ -28,11 +31,12 @@ nicht, wenn:
   eigenen Form. Ein Modell, das Leerraum am Rand oder Argumente in anderer
   Schreibweise erzeugt, bricht den Präfix.
 - **die Runde nicht sauber endet.** Bei einem Stop-String, einem Abbruch im
-  Denkteil (`max_tokens`) oder einem vom Client gekürzten Verlauf passt der
+  Denkteil (`max_tokens`) oder einer vom Client gekürzten Antwort passt der
   KV nicht mehr.
 
 In all diesen Fällen ist das vorige Prompt (P Tokens) aber unverändert ein
-Präfix des neuen. Genau dort setzt der Schnappschuss an.
+Präfix des neuen, solange der Client nur die erzeugte Antwort ändert und
+keine frühere Nachricht. Genau dort setzt der Schnappschuss an.
 
 ## Idee
 
@@ -46,12 +50,12 @@ Nachricht.
 Der KV-Treffer bleibt der erste Weg, weil er mehr wiederverwendet. Der
 Schnappschuss ist nur der Rückfall. `ServerPromptCache.match` ist dafür
 schon gebaut: Für `.qwen4` ruft es nach dem KV-Präfix `snapshotRestore()`
-auf. Heute liefert das nichts, weil `Qwen4ForwardRunner` keine
-Schnappschüsse kann und `runRawCompletion` deshalb keinen aufnimmt.
+auf. Vor Phase 1 lieferte das nichts, weil `Qwen4ForwardRunner` keine
+Schnappschüsse konnte und `runRawCompletion` deshalb keinen aufnahm.
 
 Das Ergebnis entspricht dem Template für den Verlauf, den der Client
 schickt. Lässt er das Denken weg, sieht das Modell es auch nicht. Das ist
-dasselbe wie heute ohne Cache, nur ohne den vollen Prefill. Rundung durch
+dasselbe wie ohne Cache, nur ohne den vollen Prefill. Rundung durch
 andere Chunk-Grenzen wie bei Gemma- und Inkling-Treffern.
 
 ## Zustand und Kosten
@@ -72,9 +76,11 @@ QSA-Indexer. Werte aus `scratch/qwen4.gturbo/manifest.json`.
 
 Zusammen etwa 62 MiB. Anders als bei Inkling ändert sich der GDN-Zustand
 mit jedem Token, also gibt es keine verzögerte Kopie: Der Schnappschuss
-kopiert beim Sichern und beim Zurückspringen immer alles. Das sind je zwei
-Blits von 62 MiB, auf einem M3 Max unter einer Millisekunde, auf einem M1
-mit 68 GB/s grob 2 ms. Der Speicher bleibt wie bei Inkling bis
+kopiert beim Sichern und beim Zurückspringen immer alles. Sichern und
+Zurückspielen kopieren jeweils rund 62 MiB in einem Blit-Command-Buffer,
+auf einem M3 Max unter einer Millisekunde, auf einem M1 mit 68 GB/s grob
+2 ms. Bei einem KV-Treffer oder Fehlschlag wird nur gesichert, beim
+Rücksprung zusätzlich zurückgespielt. Der Speicher bleibt wie bei Inkling bis
 `discardPromptSnapshot()` belegt, `reset()` behält die Puffer.
 
 Vor der Umsetzung zu prüfen: dass es keinen weiteren Zustand über Tokens
@@ -192,6 +198,55 @@ suchen, wie bei Inkling.
     Denkteil, Stop-String: `.restore`.
   - andere Denkstufe, andere frühere Nachricht, andere Tools: Fehlschlag.
 
+**Stand (erledigt, 15.12.):**
+
+- **Template** (`Qwen4TemplateTests.aPromptIsATokenPrefixOfTheNextTurn`,
+  alle vier Stufen): Der vorige Prompt ist ein Token-Präfix des nächsten,
+  ohne und mit Tools, für eine Antwort ohne Denken und eine mit Denken und
+  Leerraum am Rand, und über Tool-Aufruf, Tool-Ergebnis und die Runde
+  danach. Der Prompt einer Stufe ist unter keiner anderen ein Präfix.
+  Bei `off` schließt der Generierungs-Prompt das leere Denken schon
+  (`<think></think>`), die Generierung beginnt also außerhalb des
+  Denkens. Zurückgeschicktes Denken, das nach dem Trimmen nicht leer ist,
+  passt dort nicht; leeres oder nur aus Leerraum bestehendes passt. Das
+  prüft der Test für `off` in beide Richtungen. Schickt ein Client unter
+  `off` nach dem Trimmen nicht leeres Denken mit, greift weder KV noch
+  Schnappschuss, und der Server füllt alles vor.
+- **Server:** Kein neuer Pfad. Kommentare in `ServerPromptCache` und
+  `ServerInference` nennen jetzt Qwen4 neben Inkling (Schnappschuss als
+  Rückfall, rund 62 MiB, `reasoning_content`).
+- **Tests** (`ServerPromptCacheTests.qwen4RestoresThePromptSnapshotWhenTheKVDoesNotContinue`)
+  auf dem ChatML-Fixture-Tokenizer, an den Qwen4-Dialekt angepasst (Kopie
+  in `Tests/TurboFieldfareServer/Fixtures/ChatMLTokenizer`). Gerendert
+  wird wie im Server (`encodeChat` ohne, `encodeToolChat` mit Tools, je
+  mit der Denkstufe der Anfrage; der Template-Test wählt genauso), und
+  abgelegt wird, was der Server nach der Generierung ablegt (Stoppgrund,
+  Grenz-Token, Tokenzahl, sichtbarer Text). Jede Ablage prüft `kvReusable`,
+  jeder Rücksprung, dass er den abgelegten Schnappschuss liefert:
+  - Zurückgeschicktes Denken: `.hit` auf dem ganzen KV.
+  - Denken weggelassen: `.restore` an das Ende des vorigen Prompts.
+  - Abbruch im Denkteil (Limit 2: ein Token im KV, das zweite als Grenze),
+    Client schickt eine leere Antwort ohne das angefangene Denken:
+    `.restore`.
+  - Stop-String wie im Server: Anfrage mit Stop-String, der sichtbare
+    Text läuft durch `StreamingStopMatcher`, `.cancelled`, auslösendes
+    Token außerhalb des KV: `.restore`; dazu als Kontrolle das Flag allein
+    bei einem KV, den das Echo fortsetzen würde: ebenfalls `.restore`.
+  - Jede Ablage liegt im Token-Limit ihrer Anfrage.
+  - Tool-Aufruf (`.endOfTurn` wie bei Qwen4): Argumente in der Reihenfolge
+    des Modells zurückgeschickt: `.hit`; in anderer Reihenfolge:
+    `.restore`.
+  - Ohne Schnappschuss entscheidet allein der KV: Fehlschlag wie bisher.
+  - Andere Denkstufe, andere frühere Nachricht, gleicher Prompt noch
+    einmal: `historyDiverged`; andere Tools: `toolsChanged`.
+  - Gegenprobe: Ohne den Rückfall auf den Schnappschuss für Qwen4 schlagen
+    die Fälle „Denken weggelassen“, „Abbruch“ und „Argumente“ fehl. Der
+    Stop-String-Fall läuft über den Pfad für unbrauchbare KV-Einträge, der
+    für alle Dialekte zurückspringt.
+- Grün: die Suiten zu Qwen4, `ServerPromptCache`, `ServerInference`,
+  RawCompletion, `OpenAIValidation` und dem ChatML-Template
+  (91 + 110 + 15 Tests).
+
 ### Phase 3: Doku und Messung
 
 - **Doku:**
@@ -204,15 +259,18 @@ suchen, wie bei Inkling.
   - README: Speicherzeile für Qwen4.
 - **Messung** (Release, ein Modellprozess, Vorabprüfungen nach AGENTS.md):
   - Server, Qwen4, drei Textrunden bei `temperature 0` und `low`:
-    - ohne zurückgeschicktes Denken: heute `cached` = 0, danach P der
-      vorigen Runde;
-    - mit Denken: `cached` wie heute (KV-Treffer);
+    - ohne zurückgeschicktes Denken: vor Phase 1 `cached` = 0, jetzt P
+      der vorigen Runde;
+    - mit Denken: `cached` wie vor Phase 1 (KV-Treffer);
     - beides mit `--prompt-cache-mode off` vergleichen, Antworten und
       Tokenzahlen.
   - Ein Tool-Kreislauf (Aufruf, Ergebnis, Antwort) ohne Denken im Verlauf.
   - Ein langes Prompt (etwa 2.000 Tokens): Zeit bis zum ersten Token der
     Folgerunde mit und ohne Schnappschuss.
   - Speicher: Footprint vor und nach der ersten Runde.
+  - Kopierzeit von Sichern und Zurückspielen getrennt messen: Das
+    Zurückspielen liegt vor dem Prefill-Zeitraum, das Sichern zwischen
+    Prefill und Decode, keine gemeldete Zeit enthält sie.
   - Gemma, Qwen 3.6, Inkling: `Scripts/test.sh` und je ein kurzer
     Server-Lauf, unverändert.
 
@@ -239,9 +297,10 @@ suchen, wie bei Inkling.
 - **Speicher:** etwa 62 MiB dauerhaft, sobald der Server eine Qwen4-Anfrage
   beantwortet hat, auch bei kurzen Chats. Abschaltbar mit
   `--prompt-cache-mode off`. Auf Macs mit 8 GB zu messen.
-- **Kosten je Anfrage:** zwei Kopien à 62 MiB, auch wenn der KV-Treffer
-  greift (gesichert wird immer). Erwartet unter 2 ms; die Messung in
-  Phase 3 prüft das.
+- **Kosten je Anfrage:** eine Kopie à 62 MiB bei KV-Treffer oder
+  Fehlschlag (gesichert wird immer), zwei beim Rücksprung (Zurückspielen,
+  dann Sichern des neuen Prompts). Erwartet unter 2 ms je Kopie; die
+  Messung in Phase 3 prüft das.
 - **Semantik:** Lässt der Client das Denken weg, sieht das Modell es nicht,
   obwohl der KV es hätte. Das ist Absicht: Der Server rechnet, was der
   Client schickt, wie ohne Cache.

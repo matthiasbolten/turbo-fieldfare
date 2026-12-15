@@ -250,6 +250,88 @@ struct Qwen4TemplateTests {
                 == "\n<|im_start|>user\n Next <|im_end|>\n<|im_start|>assistant\n<think>")
     }
 
+    /// One request's prompt, generation prompt included, is a token prefix
+    /// of the next request's prompt, whatever the client sends back of the
+    /// generated turn: with or without its thinking, with untrimmed text,
+    /// as a tool call followed by its result. The server's prompt snapshot
+    /// relies on this. With thinking off the generation prompt already
+    /// closes an empty thinking section, so only a turn whose thinking trims
+    /// to nothing continues it; one sent back with thinking does not. Another
+    /// thinking level changes the system line, so the prompt of one level
+    /// is no prefix under another. Rendering picks the entry point the
+    /// server picks: the chat template without tools, the tool template
+    /// with them.
+    @Test(arguments: Qwen4ReasoningEffort.ordered)
+    func aPromptIsATokenPrefixOfTheNextTurn(_ level: Qwen4ReasoningEffort) async throws {
+        let tok = try await qwen4Tokenizer()
+        func render(_ messages: [GFTokenizer.Message], _ tools: [GFTokenizer.FunctionDefinition],
+                    _ effort: ReasoningEffort = level.effort) throws -> [Int32] {
+            let toolTemplate = !tools.isEmpty || messages.contains {
+                $0.role == .developer || $0.role == .tool || !$0.toolCalls.isEmpty
+            }
+            return toolTemplate
+                ? try tok.encodeToolChat(messages: messages, tools: tools, reasoningEffort: effort)
+                : try tok.encodeChat(messages, reasoningEffort: effort)
+        }
+        func isPrefix(_ prefix: [Int32], of ids: [Int32]) -> Bool {
+            ids.count > prefix.count && ids.starts(with: prefix)
+        }
+        let thinks = level != .off
+        let user = GFTokenizer.Message(role: .user, content: "Read notes.txt, please.")
+        let next = GFTokenizer.Message(role: .user, content: "Thanks. And now?")
+        let tool = GFTokenizer.FunctionDefinition(
+            name: "read", description: "Read a file.",
+            parameters: .object(["type": .string("object"),
+                                 "properties": .object(["path": .object(["type": .string("string")])])]))
+
+        for tools in [[], [tool]] {
+            let first = try render([user], tools)
+            let answers = [
+                GFTokenizer.Message(role: .assistant, content: "It says hello."),
+                GFTokenizer.Message(role: .assistant, content: "\n It says hello. ",
+                                    reasoning: thinks ? " The user wants the file.\n" : nil),
+            ]
+            for answer in answers {
+                #expect(isPrefix(first, of: try render([user, answer, next], tools)),
+                        "\(level), \(tools.count) tools, reasoning \(answer.reasoning != nil)")
+            }
+            if !thinks {
+                // Under `off` thinking that trims to nothing still continues
+                // the prompt; real thinking does not.
+                let blank = GFTokenizer.Message(role: .assistant, content: "It says hello.",
+                                                reasoning: " \n ")
+                #expect(isPrefix(first, of: try render([user, blank, next], tools)),
+                        "off, \(tools.count) tools, blank thinking")
+                let thought = GFTokenizer.Message(role: .assistant, content: "It says hello.",
+                                                  reasoning: "The user wants the file.")
+                #expect(try !render([user, thought, next], tools).starts(with: first),
+                        "off, \(tools.count) tools, thinking sent back")
+            }
+            for other in Qwen4ReasoningEffort.ordered where other != level {
+                #expect(try !render([user, answers[0], next], tools, other.effort).starts(with: first),
+                        "\(level) prompt under \(other)")
+            }
+        }
+
+        // A tool call, its result, and the turn after it: each request's
+        // prompt continues the one before.
+        let call = GFTokenizer.HistoricalToolCall(
+            id: "call-1", name: "read", arguments: .object(["path": .string("notes.txt")]),
+            argumentsJSON: #"{"path": "notes.txt"}"#)
+        let calling = GFTokenizer.Message(role: .assistant, content: nil, toolCalls: [call],
+                                          reasoning: thinks ? "Read it first." : nil)
+        let result = GFTokenizer.Message(role: .tool, content: "hello", toolCallID: "call-1", name: "read")
+        let turns: [[GFTokenizer.Message]] = [
+            [user],
+            [user, calling, result],
+            [user, calling, result, .init(role: .assistant, content: "It says hello."), next],
+        ]
+        let prompts = try turns.map { try render($0, [tool]) }
+        for (earlier, later) in zip(prompts, prompts.dropFirst()) {
+            #expect(isPrefix(earlier, of: later), "\(level): tool turn")
+        }
+    }
+
     @Test func thinkingGoesToTheReasoningStream() async throws {
         let tok = try await qwen4Tokenizer()
         let prompt = tok.encode("<|im_start|>assistant\n<think>", addBOS: false)

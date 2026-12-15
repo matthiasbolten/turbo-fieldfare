@@ -38,7 +38,8 @@ struct ServerPromptCacheEntry: Sendable, Equatable {
     /// ended in a way the KV paths cannot continue from.
     var kvReusable = true
     /// The producer state at the end of the prompt, for models whose KV holds
-    /// sections a re-rendered history leaves out (Inkling's thinking).
+    /// sections a re-rendered history leaves out or writes differently
+    /// (the thinking of Inkling and Qwen4).
     var promptSnapshot: RawPromptSnapshot?
 }
 
@@ -290,7 +291,8 @@ struct ServerPromptCache: Sendable {
         // token-exact prefix above is safe to reuse. Qwen4 keeps each turn's
         // generated thinking in the KV history, which the client may not
         // echo back (`reasoning_content`) and the template trims; it gets
-        // the same rule.
+        // the same rule. Both runners save their state at the end of the
+        // prompt, so the previous prompt's snapshot carries the turn instead.
         guard tokenizer.dialect != .inkling, tokenizer.dialect != .qwen4 else {
             return snapshotRestore() ?? .miss(.historyDiverged)
         }

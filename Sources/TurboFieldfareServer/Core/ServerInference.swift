@@ -5,7 +5,7 @@ import TurboFieldfare
 public enum ServerInferenceEvent: Equatable, Sendable {
     case content(String)
     case toolCall(ParsedToolCall)
-    /// Thinking text (Inkling), sent as `reasoning_content`.
+    /// Thinking text (Inkling, Qwen4), sent as `reasoning_content`.
     case reasoning(String)
 }
 
@@ -1021,8 +1021,9 @@ public actor ServerModelSession: ServerInferenceBackend {
                 promptCache.invalidate()
                 runner.reset()
                 // A failed or abandoned request leaves no snapshot to return
-                // to, so its storage (up to ~170 MiB on Inkling) goes too. A
-                // plain miss keeps it for the next turn's snapshot.
+                // to, so its storage (up to ~170 MiB on Inkling, ~62 MiB on
+                // Qwen4) goes too. A plain miss keeps it for the next turn's
+                // snapshot.
                 (runner as? any PromptStateSnapshotting)?.discardPromptSnapshot()
             }
         }
