@@ -38,7 +38,8 @@ public struct ServerArguments: Equatable, Sendable {
                                  qwen3.6-35b-a3b).
       --max-context <tokens>     4096, 8192, 16384, 32768, 65536, 98304,
                                  131072, 196608, or 262144 (default 16384).
-                                 Contexts exceeding the host memory budget are refused.
+                                 Gemma 4 contexts exceeding the host memory budget
+                                 are refused; other models are not checked.
                                  TURBO_FIELDFARE_ALLOW_UNBACKED_CONTEXT=1 overrides this.
       --queue-limit <count>      Maximum queued requests (default 4).
       --prompt-cache-mode <off|single-prefix>

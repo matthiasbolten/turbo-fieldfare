@@ -348,6 +348,14 @@ Modellprozess; vor jedem Start Vorabprüfungen nach AGENTS.md.
   prüft nur Gemma 4 und lässt alle anderen Familien ohne Rechnung zu. Für
   Qwen4 wird der Schnappschuss dort also nicht berücksichtigt. Der
   Footprint-Vergleich oben misst den Bedarf, prüft aber keine Zulassung.
+  Gemessen am Rest ist der Schnappschuss klein (rund 3 % des Footprints
+  bei 16K); die eigentliche Lücke sind große Kontexte, denn KV und
+  Indexer-Schlüssel brauchen rund 23 KB je Token, bei 256K etwa 5,8 GiB.
+  Entscheidung (15.12.): keine Qwen4-Regel in diesem Plan. Hilfetext des
+  Servers, `OPENAI_SERVER.md` und `RUNTIME_CONTROLS.md` sagen jetzt, dass
+  nur Gemma 4 geprüft wird. Eine Regel für Qwen 3.6, Inkling und Qwen4
+  bräuchte gemessene Konstanten über mehrere Kontextlängen und Messungen
+  auf einem kleinen Mac.
 - **Andere Modelle**, je drei Textrunden ohne Denken im Verlauf:
   Gemma `cached` 0, 31, 64 und Qwen 3.6 0, 33, 84 (KV-Treffer),
   Inkling 0, 25, 50 (`restore snapshot`). Die Wiederverwendung entspricht

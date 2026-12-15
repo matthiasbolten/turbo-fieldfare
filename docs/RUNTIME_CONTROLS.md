@@ -169,7 +169,14 @@ expert-cache slots, and 3 GiB for macOS and the file cache. Choosing 24 or 32
 slots adds about 0.75 or 1.50 GiB. On an 8 GB Mac, neither leaves enough room
 for 128K under this estimate.
 
-When a setting exceeds the estimate:
+The check covers Gemma 4 only, because its constants were measured for that
+model. Qwen 3.6, Inkling 2 Mini and Qwen4 are not checked at any context, so
+pick their context to fit the Mac. For Qwen4, the attention KV and indexer
+keys take about 23 KB per token (about 0.36 GiB at 16K and 5.8 GiB at 256K),
+on top of its gated-DeltaNet state and, with the server's prompt cache on,
+about 62 MiB of saved state.
+
+When a Gemma 4 setting exceeds the estimate:
 
 - The app hides it and lowers an incompatible saved setting, with a notice.
 - The server refuses to load.

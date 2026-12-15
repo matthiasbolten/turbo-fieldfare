@@ -27,6 +27,12 @@ The server loads the model before opening the port. Wait for
 `TurboFieldfareServer ready`, then keep the process running while clients use
 it.
 
+With Gemma 4, the server refuses a `--max-context` that the Mac's memory
+cannot back; see
+[Context length and memory](RUNTIME_CONTROLS.md#context-length-and-memory).
+Qwen 3.6, Inkling 2 Mini and Qwen4 are not checked, so choose their context to
+fit the Mac.
+
 Check the server from another terminal:
 
 ```bash
