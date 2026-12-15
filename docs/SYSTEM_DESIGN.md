@@ -497,6 +497,25 @@ needs about 19.6 GB of disk against Gemma's 14.3 GB. Acceptance evidence covers
 4K context. See [Qwen 3.6 performance notes](QWEN36_PERFORMANCE.md) and
 [Benchmarks](BENCHMARKS.md#qwen-36-35b-a3b-measured-decode).
 
+Qwen4 35B-A3B shares Qwen 3.6's layer layout and adds hyper-connected residual
+streams, hashed n-gram embeddings and a QSA indexer (see the
+[implementation plan](QWEN4_PLAN.md)). Its gated-DeltaNet state cannot be
+rewound, and its template keeps the thinking of earlier turns, which many
+clients do not send back. The server's prompt cache therefore first tries to
+continue on the KV, which needs the new prompt to start with all of it. If
+that fails and the new prompt extends the previous prompt token for token
+(same tools and reasoning level), `Qwen4ForwardRunner` returns to the state it
+saved at the end of that prompt (`PromptStateSnapshotting`), as Inkling does.
+Otherwise the server prefills the whole request. The saved state holds the
+30 DeltaNet states and convolution tails, the per-layer-embedding convolution
+state and the n-gram hasher, about 62 MiB, copied after every prompt while the
+prompt cache is on.
+Attention KV and indexer keys only grow past the prompt and need no copy. The
+buffers stay allocated for the next turn and are freed when a server request
+fails or is cancelled after generation starts. The app does not use the saved
+state for Qwen4; it continues on the KV, thinking included, as the template
+does. See [QWEN4_PROMPT_SNAPSHOT_PLAN.md](QWEN4_PROMPT_SNAPSHOT_PLAN.md).
+
 The Mac app offers context lengths from 4K to 256K, as far as the Mac's memory
 allows for Gemma 4. Manual acceptance covers the Mac app at 8K and CLI stress at
 64K, both with Gemma 4. Audio input, video input, training, fine-tuning, server
@@ -506,7 +525,8 @@ enumeration — each with its own pinned checkpoint, compile-time baseline, and
 manifest contract — rather than by discovering arbitrary checkpoints. The
 optional HTTP server is loopback-only, owns one
 warm model, serializes generation, and retains one verified conversational KV
-prefix by default. It retains only that prefix. See the
+prefix by default. It retains only that prefix, and for Inkling and Qwen4 the
+model state at the end of the prompt that built it. See the
 [local server guide](OPENAI_SERVER.md).
 
 TurboFieldfare is a research system. The Mac app exposes a small set of typed

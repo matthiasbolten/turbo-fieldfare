@@ -550,7 +550,11 @@ Qwen4 thinks before it answers, at one of four levels from its chat template:
 menu and the CLI offer exactly these. The server also accepts the shared
 names and numbers that OpenAI clients send and maps them onto the four
 levels (`none` is `off`, `medium` is `high`, `max` is `xhigh`). The server
-serves Qwen4 as `qwen4-35b-a3b`.
+serves Qwen4 as `qwen4-35b-a3b`. By default it saves the model state at the
+end of each prompt. A follow-up that repeats that prompt but leaves out the
+latest answer's `reasoning_content` then processes only that answer and the
+new message again. The saved state takes about 62 MiB from the first request
+on; `--prompt-cache-mode off` turns it off.
 
 The forward pass, chunked prefill and indexer are validated against a CPU
 reference and mlx-lm on a small synthetic model. On the production checkpoint,

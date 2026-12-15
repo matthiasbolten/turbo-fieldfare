@@ -252,29 +252,50 @@ The thinking is returned apart from the answer, as `reasoning_content` in the
 assistant message and in streamed deltas; `content` holds only the answer.
 Inkling clients send the history back without it, as with other reasoning
 models. Qwen4 keeps the reasoning of earlier turns in its prompt: send each
-assistant message back with its `reasoning_content`. Qwen4 reuses the prompt
-cache only when the new prompt starts with exactly the retained tokens.
+assistant message back with its `reasoning_content` and the model sees its
+earlier thinking. A client that leaves the reasoning out can still reuse the
+cache through the saved state described below; the model then does not see
+the earlier thinking. With `reasoning_effort` `off` the generation prompt
+already closes an empty thinking section. Reasoning sent back for such a turn
+that is not empty after trimming matches neither the KV nor the saved prompt,
+so the server prefills the whole request.
 
-Inkling's KV holds each turn's thinking, but the re-rendered history does not.
-After each prompt the server saves the model state, before the first
-generated token. If the next request repeats the previous prompt (same
-tools, messages and images) and adds the assistant answer and a new message,
-the server restores that state and prefills only the new part. This holds
-however the previous turn ended, including tool calls, length cutoffs and
-stop strings. The log reports `prompt cache restore snapshot cached=N`. The
-model then sees the same context as a fresh render; at temperature 0, the
-answers in the test runs matched those of runs with the cache off.
+For Inkling and Qwen4 the server first checks whether the new prompt extends
+the whole reusable KV, token for token. Inkling's KV holds each turn's
+thinking and the re-rendered history does not, so for Inkling this succeeds
+only on a token-exact match. For Qwen4 the rendered history can differ from
+the KV when the client leaves the reasoning out, shortens the answer, or sends
+tool arguments back in another order than the model wrote them; a matched
+stop string also rules out the KV. If the KV does not fit, the server can
+return to the model state it saved at the end of the previous prompt, before
+the first generated token. That requires the new request to repeat the
+previous prompt exactly (same tools, reasoning level, messages and, for
+Inkling, images) and to add the assistant answer and a new message; the server
+then prefills only the new part. A saved prompt stays reusable however the
+previous turn ended, including tool calls, length cutoffs and stop strings.
+Otherwise the server prefills the whole request. The log reports
+`prompt cache restore snapshot cached=N`. The model then sees the same context
+as a fresh render; at temperature 0, requests restored from a saved state in
+the test runs matched those of runs with the cache off.
 
-The saved state takes about 4 MB. The sliding-window caches (1,024-token
-window, 1,087 rows each) are also copied, about 170 MiB in total, but only
-if the model writes past the rows the saved state still needs. For a prompt
-of P tokens, that happens once the answer and the next prefill reach the
-row at `max(0, P - 1,023) + 1,087`. That is 64 tokens past the prompt once
+Inkling's saved convolution state takes about 4 MB. Its sliding-window caches
+(1,024-token window, 1,087 rows each) are also copied, about 170 MiB in total,
+but only if the model writes past the rows the saved state still needs. For a
+prompt of P tokens, that happens once the answer and the next prefill reach
+the row at `max(0, P - 1,023) + 1,087`. That is 64 tokens past the prompt once
 P is 1,023 or more, and row 1,087 for shorter prompts. Short conversations
-never copy. The memory stays allocated for reuse in later turns and is
-freed when a request fails or the client disconnects after generation
-starts; a request that fails earlier, such as while encoding an image, keeps
-it. With `--prompt-cache-mode off` the server saves no state.
+never copy.
+
+Qwen4's saved state is its gated-DeltaNet states with their convolution tails,
+the per-layer-embedding convolution state and the n-gram hasher, about 62 MiB.
+It is copied after every prompt, cache hits and misses included, and copied
+back on a restore; the attention and indexer caches only grow and need no
+copy. Its buffers are allocated on the first capture.
+
+For both models the memory stays allocated for reuse in later turns and is
+freed when a request fails or the client disconnects after generation starts;
+a request that fails earlier, such as while encoding an image, keeps it. With
+`--prompt-cache-mode off` the server saves no state.
 
 Thinking tokens count toward `max_completion_tokens`, so allow room for them
 at higher efforts.
@@ -283,7 +304,7 @@ Unknown top-level request fields return HTTP 400 with `code`
 `unknown_parameter` and the field name in `param`, so a misspelled option is
 refused rather than silently ignored. `response_format` is accepted only as
 `{"type": "text"}`; `json_object` and `json_schema` return
-`unsupported_value`, as do `logit_bias`, `top_logprobs`, `reasoning_effort`,
+`unsupported_value`, as do `logit_bias`, `top_logprobs`,
 `verbosity`, `modalities`, `audio`, `prediction`, `web_search_options`, and
 the legacy `functions` and `function_call`. `response_format` must be an object; any
 other JSON value returns `invalid_value`. `user`, `store`, `metadata`,

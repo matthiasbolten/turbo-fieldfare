@@ -1,6 +1,8 @@
 # Qwen4: Prompt-Cache über einen Zustands-Schnappschuss
 
-Stand: 15.12.2026. Die Phasen 1 und 2 sind umgesetzt, Phase 3 ist offen. Vorbild ist der
+Stand: 15.12.2026. Alle drei Phasen sind umgesetzt. Die Live-Messungen
+liegen vor; getrennte Kopierzeiten und die Zeit bis zum ersten Token wurden
+nicht erhoben (siehe Phase 3). Vorbild ist der
 [Inkling-Schnappschuss](INKLING2_PROMPT_SNAPSHOT_PLAN.md); dessen Protokoll,
 `RawCompletion`-Pfad und Server-Cache sind generisch und werden hier
 wiederverwendet.
@@ -274,6 +276,85 @@ suchen, wie bei Inkling.
   - Gemma, Qwen 3.6, Inkling: `Scripts/test.sh` und je ein kurzer
     Server-Lauf, unverändert.
 
+**Stand (erledigt, 15.12.):**
+
+Alle Läufe auf `5d36191` plus den Doku-Änderungen dieser Phase, M3 Max
+48 GB, macOS 26.7.3, Swift 6.4.2; die Server-Läufe mit Release-Build, die
+Testsuite wie immer über `Scripts/test.sh` (Debug). Immer nur ein
+Modellprozess; vor jedem Start Vorabprüfungen nach AGENTS.md.
+
+- **Doku:**
+  - `OPENAI_SERVER.md`: Der Satz „reuses the prompt cache only when …“ ist
+    ersetzt. Bei tokengenauem KV-Präfix setzt der Server auf dem KV fort,
+    sonst springt er bei passendem Prompt-Präfix auf den gesicherten
+    Zustand zurück, sonst füllt er alles vor. Weggelassenes Denken sieht
+    das Modell nicht. Unter `off` verhindert mitgeschicktes Denken, das
+    nach dem Trimmen nicht leer ist, beide Treffer. Ein gemeinsamer Absatz
+    für Inkling und Qwen4 nennt die Reihenfolge der Prüfungen und die
+    Qwen4-Fälle (Denken weggelassen, gekürzte Antwort, andere
+    Argument-Reihenfolge, Stop-String), ein eigener Absatz Inhalt und Größe
+    des Qwen4-Zustands. Dabei entfernt: `reasoning_effort` stand noch in
+    der Liste der nicht unterstützten Parameter, der Server nimmt es aber
+    an (`OpenAIModels.unsupportedKeys` enthält es nicht).
+  - `SYSTEM_DESIGN.md`: Qwen4-Absatz nach Qwen 3.6 (warum, Reihenfolge
+    KV, Schnappschuss, voller Prefill, was gesichert wird, Freigabe, die
+    App nutzt es nicht); der Server-Satz unter „Scope“
+    nennt den gesicherten Zustand für Inkling und Qwen4.
+  - README: Speicherzeile im Qwen4-Abschnitt.
+- **Testsuite** (`Scripts/test.sh`, alle Ziele): 2.242 Tests; nur die drei
+  bekannten Fehler in `TurboFieldfareMacPresentationTests` (Gebietsschema
+  de_DE), daher Exit 1.
+- **Server, Qwen4**, `--max-context 16384`, `temperature 0`, `low`, ein
+  Lauf mit Cache, dann dieselben Anfragen (gleiche Bodies) mit
+  `--prompt-cache-mode off`:
+
+  | Gespräch | `cached` | Cache-Entscheidung | Prefill der Folgerunden (an / aus) |
+  | --- | --- | --- | --- |
+  | Text, Denken nicht zurückgeschickt | 0, 32, 121 | `restore snapshot` | 1,10 s / 1,65 s, 0,87 s / 2,43 s |
+  | Text, Denken zurückgeschickt | 0, 114, 230 | KV-Treffer | 0,43 s / 1,31 s, 0,45 s / 2,94 s |
+  | Tool-Aufruf, Ergebnis, Folgefrage | 0, 178, 232 | `restore snapshot` | 0,99 s / 2,47 s, 0,69 s / 3,46 s |
+  | Langes Prompt (1.773 Tokens), Folgefrage | 0, 1.773 | `restore snapshot` | 0,71 s / 23,26 s |
+
+  Die erste Echo-Anfrage ist dieselbe wie die erste Textanfrage. Sie
+  verlängert den zuletzt gesicherten Prompt nicht und ergibt daher
+  `history-diverged` mit `cached` = 0. Tool- und langes Gespräch beginnen
+  mit `tools-changed`: Der Cache hält nur ein Gespräch.
+- **Antworten:** Alle Anfragen, die über den Schnappschuss liefen, und alle
+  ersten Runden sind mit und ohne Cache gleich: Antwort, Denken,
+  Tool-Aufruf und Tokenzahl (nur die zufällige Tool-Call-ID unterscheidet
+  sich). Abweichungen gibt es nur auf dem KV-Treffer, also dem Weg vor
+  Phase 1: Echo-Runde 2 hat 96 statt 99 Tokens und eine leicht andere
+  Formulierung, Runde 3 dieselbe Antwort („Kazan“) mit anderem Denken
+  (40 statt 29 Tokens); Runde 3 schickte in beiden Läufen denselben
+  Body. Die Abweichungen passen zu den anderen Chunk-Grenzen unter
+  „Zahlen“, die Ursache ist aber nicht eigens geprüft. Inhaltlich stimmen
+  alle Antworten (Volga, Kazan, Freitag, Lyon 1890, Basel 100 Karten).
+- **Speicher:** Footprint nach dem Start 173 MB, nach der ersten Runde
+  1.904 MB, nach allen Runden 1.905 MB. Ohne Cache nach allen Runden
+  1.844 MB. Die Differenz von 61 MB passt zum Schnappschuss von etwa
+  62 MiB.
+- **Kopierzeit und Zeit bis zum ersten Token:** nicht erhoben. Für die
+  Kopien gibt es keinen Zähler, und die Anfragen liefen nicht gestreamt.
+  Gesamtzeit minus Prefill und Decode lag mit Cache bei 2–12 ms, beim
+  langen Prompt 10–22 ms, ohne Cache bei 1–10 ms; Rücksprung-Anfragen
+  3–10 ms gegen 3–9 ms ohne Cache. Diese Restzeit enthält neben den Kopien
+  auch andere Serverarbeit, die Kosten von Sichern und Zurückspielen lassen
+  sich daraus nicht getrennt bestimmen. Die Schätzung von unter 2 ms je
+  Kopie bleibt ungeprüft; belegen ließe sie sich nur mit einem eigenen
+  Zähler im Code. Der Prefill der langen Folgerunde (0,71 s gegen 23,26 s)
+  zeigt den Gewinn auch ohne diese Zahl.
+- **Speicherzulassung:** Phase 1 wollte prüfen, ob die Zulassung des
+  Servers die rund 62 MiB einrechnet. Sie tut es nicht: `ContextAdmission`
+  prüft nur Gemma 4 und lässt alle anderen Familien ohne Rechnung zu. Für
+  Qwen4 wird der Schnappschuss dort also nicht berücksichtigt. Der
+  Footprint-Vergleich oben misst den Bedarf, prüft aber keine Zulassung.
+- **Andere Modelle**, je drei Textrunden ohne Denken im Verlauf:
+  Gemma `cached` 0, 31, 64 und Qwen 3.6 0, 33, 84 (KV-Treffer),
+  Inkling 0, 25, 50 (`restore snapshot`). Die Wiederverwendung entspricht
+  bei allen drei Modellen dem bisherigen Verhalten. Verglichen ist das
+  Muster (Treffer oder Rücksprung ab der zweiten Runde), nicht die
+  absoluten Tokenzahlen früherer Läufe.
+
 ## Nicht Teil dieses Plans
 
 - **App:** `MultimodalConversation` setzt bei Qwen4 auf dem KV mit Denken
@@ -299,8 +380,8 @@ suchen, wie bei Inkling.
   `--prompt-cache-mode off`. Auf Macs mit 8 GB zu messen.
 - **Kosten je Anfrage:** eine Kopie à 62 MiB bei KV-Treffer oder
   Fehlschlag (gesichert wird immer), zwei beim Rücksprung (Zurückspielen,
-  dann Sichern des neuen Prompts). Erwartet unter 2 ms je Kopie; die
-  Messung in Phase 3 prüft das.
+  dann Sichern des neuen Prompts). Erwartet unter 2 ms je Kopie; Phase 3
+  konnte das ohne eigenen Zähler nicht getrennt messen.
 - **Semantik:** Lässt der Client das Denken weg, sieht das Modell es nicht,
   obwohl der KV es hätte. Das ist Absicht: Der Server rechnet, was der
   Client schickt, wie ohne Cache.
