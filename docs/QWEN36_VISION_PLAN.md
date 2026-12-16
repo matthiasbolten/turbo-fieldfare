@@ -7,7 +7,8 @@ beschriebene Bildverarbeitung wird auf eine dritte Modellfamilie erweitert.
 
 ## 1. Entscheidungen
 
-Vorschläge; bestätigt ist bisher nur die Reihenfolge (erst Qwen 3.6).
+Bestätigt sind die Reihenfolge (erst Qwen 3.6) und am 16.12. Bildgrenze,
+Downloads, Referenz und Branch (Abschnitt 6); der Rest sind Vorschläge.
 
 | Thema | Vorschlag |
 | --- | --- |
@@ -17,7 +18,7 @@ Vorschläge; bestätigt ist bisher nur die Reihenfolge (erst Qwen 3.6).
 | Quelle | Dieselbe festgelegte Revision wie das Textmodell (`mlx-community/Qwen3.6-35B-A3B-4bit`, `38740b84…`); der Tower liegt dort schon und wird heute übersprungen |
 | Pack-Inhalt | Die 333 Tower-Tensoren unverändert aus der Quelle. Das Conv3d-Patch-Embed wird erst beim Öffnen gefaltet (Abschnitt 2.2) |
 | Tower | Eigener Encoder `QwenVisionEncoder` mit eigenen Kernels, wo Qwen von Inkling abweicht (Abschnitt 2.5); gemeinsam genutzt wird nur, was wirklich gleich rechnet |
-| Bildgröße | Standardgrenze 1.024 Bild-Token pro Bild (rund 1 Megapixel), größere Bilder werden verkleinert, wie bei Inkling |
+| Bildgröße | Feste Grenze 1.024 Bild-Token pro Bild (rund 1 Megapixel), größere Bilder werden verkleinert, wie bei Inkling |
 | Thinking | Bleibt für Qwen 3.6 wie heute aus |
 | Hardware | M2 oder neuer (`supportsFamily(.apple8)`), wie bei Gemma und Inkling |
 | Git | Lokaler Branch `qwen36-vision` von `inkling2-vision`; Push in den eigenen Fork nur auf Ansage |
@@ -489,8 +490,7 @@ inneren Aufbau eines Patch-Vektors, nicht die Reihenfolge der Blöcke.
    GDN-Zustand.
 9. **Tower-Kosten großer Bilder:** Von 1.024 auf 16.384 Bild-Token steigen
    die Patches um das 16-Fache, die Attention-Paare um rund das 256-Fache.
-   Deshalb wird für die erste Ausbaustufe eine Grenze von 1.024 Bild-Token
-   empfohlen.
+   Deshalb gilt eine feste Grenze von 1.024 Bild-Token (Abschnitt 6).
 10. **Experten-I/O:** zusätzliche Chunks können geroutete Experten erneut
     lesen.
 11. **Speicherbedarf auf Geräten mit 8 GB RAM:** Pack rund 852 MiB plus
@@ -516,17 +516,20 @@ Inkling-Bildintegration ohne Upstream-Merge: Der Encoder braucht eigene
 Kernels; MRoPE, Feature-Übergabe, ChatML-Fortsetzung und der
 Rastertransport kommen neu hinzu.
 
-## 6. Offene Entscheidungen
+## 6. Entscheidungen vom 16.12.
 
-1. **Grenze pro Bild:** 1.024 Bild-Token wie bei Inkling (empfohlen), oder
-   mehr (Qwen erlaubt bis 16.384)?
-2. **Downloads für Phase 0:** rund 852 MiB Tower-Tensoren aus der
-   festgelegten Revision (dieselben braucht später das Pack) und eine
-   Referenzumgebung mit PyTorch und torchvision (mehrere hundert MB).
-3. **End-to-End-Referenz mit dem ganzen Modell:** `mlx-vlm` zusätzlich
-   installieren (Unterstützung für `qwen3_5_moe` erst zu prüfen), oder sich
-   auf Tower-Referenz und Hybridmodell beschränken?
-4. **Branch:** `qwen36-vision` lokal von `inkling2-vision`?
+1. **Grenze pro Bild:** 1.024 Bild-Token (rund 1 Megapixel), fest, nicht
+   einstellbar.
+2. **Downloads für Phase 0:** freigegeben sind die Tower-Tensoren der
+   festgelegten Revision (rund 852 MiB, nur `vision_tower.*`) und eine eigene
+   Referenzumgebung mit gepinnten Versionen von Transformers, PyTorch und
+   torchvision, getrennt von `scratch/mlx-lm-venv`.
+3. **End-to-End-Referenz:** Ob `mlx-vlm` `qwen3_5_moe` mit Bildern
+   unterstützt, wird zuerst ohne Installation geprüft. Das Ergebnis wird vor
+   Phase 6 vorgelegt; erst dann fällt die Entscheidung über eine
+   Installation. Bis dahin genügen Tower-Referenz und Hybridmodell.
+4. **Branch:** lokaler Branch `qwen36-vision`, abgezweigt von
+   `inkling2-vision`; Push in den eigenen Fork nur auf Ansage.
 
 ## 7. Danach: Qwen4
 
