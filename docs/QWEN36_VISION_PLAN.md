@@ -1,7 +1,8 @@
 # Plan: Bildeingabe für Qwen 3.6 (und danach Qwen4)
 
-Stand: 2026-12-16 · Basis: Branch `inkling2-vision` (`2fe5b6e`). Entwurf,
-nichts davon ist umgesetzt; nach zwei Codex-Reviews überarbeitet.
+Stand: 2026-12-17 · Basis: Branch `inkling2-vision` (`2fe5b6e`). Nach zwei
+Codex-Reviews überarbeitet. Phase 0 ist abgeschlossen und nach drei weiteren
+Reviews nachgebessert; die Laufzeitintegration steht noch aus.
 Ergänzt [INKLING2_VISION_PLAN.md](INKLING2_VISION_PLAN.md); die dort
 beschriebene Bildverarbeitung wird auf eine dritte Modellfamilie erweitert.
 
@@ -37,9 +38,8 @@ Gelesen am 16.12. aus `config.json`, `preprocessor_config.json`,
 
 - 333 Tensoren unter `vision_tower.*`, alle in
   `model-00001-of-00004.safetensors`.
-- Der Index enthält keine Skalen oder Quantisierungsparameter für den Tower.
-  Phase 0 bestätigt anhand des Safetensors-Headers, ob die Gewichte
-  unquantisiert sind und welchen Datentyp sie haben.
+- Der Tower ist unquantisiert: Der Index enthält keine Skalen, und laut
+  Safetensors-Header sind alle 333 Tensoren BF16 (Phase 0).
 - 27 Blöcke mit `norm1`, `attn.qkv` (kombiniert), `attn.proj`, `norm2`,
   `mlp.linear_fc1`, `mlp.linear_fc2` (je Gewicht und Bias), dazu
   `patch_embed.proj`, `pos_embed` und der Merger (`norm`, `linear_fc1`,
@@ -57,11 +57,11 @@ Positionstabelle 2.304 = 48×48, Ausgang 2.048 (Breite des Textmodells),
 1. **Patch-Embed** ist ein Conv3d über 2×16×16 mit Bias. Ein Standbild wird
    für die Zeitachse verdoppelt; mathematisch gilt dann
    W2D[o,c,y,x] = W3D[o,c,0,y,x] + W3D[o,c,1,y,x], der Bias zählt einmal.
-   Bitgleich ist das nicht (BF16-Rundung, Summationsreihenfolge). Der
-   Patch-Vektor ist in der Referenz nach Kanal, Zeit, Zeile, Spalte
-   geordnet; Inklings Patchbildung liefert Zeile, Spalte, Kanal. Das
-   tatsächliche Achsenlayout des MLX-Gewichts lässt sich aus dem Index nicht
-   ablesen und wird in Phase 0 geklärt.
+   Bitgleich ist das nicht (Summationsreihenfolge, gegebenenfalls
+   BF16-Rundung der Summe). Der Patch-Vektor ist in der Referenz nach Kanal,
+   Zeit, Zeile, Spalte geordnet; Inklings Patchbildung liefert Zeile,
+   Spalte, Kanal. Das MLX-Gewicht liegt als (O, T, H, W, C) vor, also mit
+   dem Kanal zuletzt (Phase 0).
 2. **Position:** Die 48×48-Tabelle wird bilinear auf das Patch-Raster des
    Bildes gebracht, mit `align_corners=True` (Inkling: Halbpixel-Mitten),
    und addiert. Kein CLS-Token.
@@ -71,7 +71,9 @@ Positionstabelle 2.304 = 48×48, Ausgang 2.048 (Breite des Textmodells),
    - RoPE über die ganze Kopfgröße nach NeoX-Art: Dimension *i* bildet mit
      *i*+36 ein Paar. Die ersten 18 Paare drehen mit der Zeile, die übrigen
      18 mit der Spalte (gleiche Frequenzen). Die Koordinaten beginnen bei
-     null.
+     null. Eine gemeinsame Verschiebung aller Koordinaten ändert die
+     Attention bei exakter Rechnung nicht, weil RoPE nur relativ wirkt; ohne
+     CLS-Token gibt es keinen festen Bezugspunkt (Phase 0).
 4. **Merger:** LayerNorm (vor dem Zusammenfassen, Breite 1.152), dann je
    2×2-Block 4.608 → 4.608 mit exakter GELU (erf) → 2.048.
 
@@ -85,7 +87,8 @@ inneren Aufbau eines Patch-Vektors, nicht die Reihenfolge der Blöcke.
 
 ### 2.3 Vorverarbeitung
 
-`Qwen2VLImageProcessorFast` mit `smart_resize`:
+`Qwen2VLImageProcessor` mit torchvision-Backend (in Transformers 5.24.1)
+und `smart_resize`:
 
 - Faktor 32 (Patch mal Merge). Seitenverhältnisse über 200 werden
   abgelehnt.
@@ -99,9 +102,14 @@ inneren Aufbau eines Patch-Vektors, nicht die Reihenfolge der Blöcke.
 - Untergrenze 65.536 Pixel (64 Bild-Token). Die Obergrenze der Quelle ist
   16.777.216 Pixel (16.384 Bild-Token); die Grenze aus Abschnitt 1 setzt
   `max_pixels = 1.048.576` in `smart_resize`.
-- Transparenz wird auf Weiß gelegt (Inkling: Schachbrett).
-- Bikubische Skalierung mit Antialiasing, dann `(x/255 − 0,5) / 0,5` je
-  Kanal.
+- Transparenz wird auf Weiß gelegt (Inkling: Schachbrett), so wie es
+  `convert_to_rgb` des Prozessors tut. Transformers' `load_image` wirft den
+  Alphakanal allerdings schon vorher mit `convert("RGB")` weg; die Referenz
+  öffnet Bilder deshalb selbst und übergibt sie mit Alphakanal.
+- Bikubische Skalierung mit Antialiasing auf uint8, dann je Kanal in FP32
+  `(x − 127,5) / 127,5`. So fasst torchvision Skalierung und Normierung
+  zusammen; die wörtliche Formel `(x/255 − 0,5) / 0,5` ergibt in FP32 für
+  128 der 256 Bytewerte andere Bits.
 - EXIF-Ausrichtung und Farbraum legt Phase 3 ausdrücklich fest.
 - Gespeicherte Modellpixel (App-Verlauf) werden ohne erneute
   Größenanpassung und ohne erneute Prüfung des Seitenverhältnisses
@@ -249,8 +257,8 @@ inneren Aufbau eines Patch-Vektors, nicht die Reihenfolge der Blöcke.
   - Bild-Token-Zählung in CLI, Server und App (`VisionImageTokenBudget`).
 - `TorchBicubicResize` und die Bildquellen aus der Inkling-Vorverarbeitung.
 - Referenzcode für Tower, Prozessor und `get_rope_index` in Transformers
-  5.24.1. Ausführbar ist er lokal nicht: Die Umgebung hat weder PyTorch noch
-  torchvision noch `mlx-vlm`.
+  5.24.1, seit Phase 0 ausführbar in der eigenen Referenzumgebung
+  `scratch/qwen36-ref-venv`. `mlx-vlm` fehlt weiterhin.
 
 ## 3. Phasen
 
@@ -278,6 +286,207 @@ inneren Aufbau eines Patch-Vektors, nicht die Reihenfolge der Blöcke.
     Bild-Features als numerische Gesamtreferenz für den Runner.
 - Toleranzen für Qwen gegen FP32 und BF16 kalibrieren, nicht von Inkling
   übernehmen.
+
+**Stand (17.12., erledigt):** Skripte in
+[`Scripts/qwen36`](../Scripts/qwen36/README.md), Referenz HF Transformers
+5.24.1 mit PyTorch 2.15.0 und torchvision 0.29.2 (CPU, float32) in
+`scratch/qwen36-ref-venv`. Goldens in
+[`Tests/…/Vision/Fixtures/Qwen36`](../Tests/TurboFieldfare/Core/Runtime/Vision/Fixtures/Qwen36/README.md),
+noch nicht als Testressource in `Package.swift` eingetragen (das folgt mit
+den ersten Tests in Phase 2). Nach zwei Codex-Reviews am 17.12.
+nachgebessert: Transparenz, Schlüsselreihenfolge in Werkzeugdeklarationen,
+Toy-Pixel, zusätzliche Fälle, gefaltete Gewichte, KV-Grenze der
+Fortsetzungen und Herkunftsprüfung.
+
+- **Tower-Tensoren:** 333 Tensoren, alle BF16, 893.142.496 Byte, nach
+  `scratch/qwen36-vision-src/` (`fetch_tower.py`). Sie liegen in Shard 1
+  nicht am Stück, sondern zwischen 271 Text-Tensoren; geladen wurden nur
+  sie, in 130 zusammenhängenden Abschnitten. SHA-256 des Shard-Headers
+  `c77fc19d…`, der Tower-Daten `21dc9c07…`. `fetch_tower.py` prüft jede
+  Antwort auf `Content-Range` und Länge, dann den Header-Hash und die
+  Tensorliste, bevor es Daten anfordert, und zuletzt den Daten-Hash. `tower` und
+  `tower_sensitivity.py` prüfen vor dem ersten Modell Revision, Namen,
+  Formen, Datentypen, den Daten-Hash und einen Hash über die Zuordnung
+  Name → Tensor-Hash (beide fest im Skript, nicht aus `source.json`), die
+  `vision_config` Schlüssel für Schlüssel und am gebauten Modell
+  RoPE-Frequenzen, Skalierung, ε und Interpolation. `tower_sensitivity.py`
+  vergleicht zusätzlich Quelle, Pixel-Hash und Raster jedes Ausschnitts mit
+  `tower-report.json`. Das Patch-Embed liegt im MLX-Layout
+  (O, T, H, W, C) = (1152, 2, 16, 16, 3), also mit dem Kanal zuletzt.
+- **Toy-Tower** (`toy-golden.json`): Breite 144, 2 Köpfe zu 72, 2 Blöcke,
+  Patch 4, Positionsraster 5×5, Merger auf 48; zwei Bilder (2×3 und 3×1
+  Blöcke) in einem Aufruf, Attention je Bild. Gewichte als `hashed_tensor`
+  im MLX-Layout. Die Pixel sind normierte Bytes (Formel mit Begrenzung auf
+  0 bis 255 im Golden), nur 0,9 % davon in BF16 exakt darstellbar. Zustände
+  nach Patch-Embed, Position, jedem Block und dem Merger; `check_trace`
+  verlangt für jeden Zustand exakte Gleichheit (`torch.equal`) mit dem
+  Forward-Pass des Modells.
+  - Die geplante Metal-Rechnung weicht im Toy-Tower am Merger um rel. RMS
+    0,0027 ab (Kosinus 0,999994, Zeilenfehler 0,0036), am Patch-Embed um
+    1,6·10⁻⁷. Daraus die Toy-Grenzen für Phase 2 (`phase2_limits`): am
+    Merger das Doppelte (rel. RMS 0,0054, Kosinus-Defizit 1,3·10⁻⁵,
+    Zeilenfehler 0,0072), am Patch-Embed 10⁻⁵ relativ (Kosinus-Defizit
+    10⁻⁹). Diese Grenzen sind nur in Double auswertbar: Ein in FP32
+    berechneter Kosinus identischer Daten liegt schon bei 0,99999988.
+- **Unabhängige Gegenrechnung** `vision_numpy_check.py` (NumPy, float64,
+  ohne PyTorch, nach Abschnitt 2.2 bis 2.4): Patch-Tensor aus den Pixeln
+  exakt; Toy-Zustände und MRoPE-Rotationen mit größter skalierter
+  Abweichung (max. Betrag der Differenz durch max. Betrag der Referenz)
+  1,5·10⁻⁶; Normierung und Patch-Reihenfolge von `pattern-1024x1024`
+  bitgleich; Positionen, Δ und Bild-Spans in allen 15 Sequenzen exakt.
+  Welche Fälle, Köpfe und MRoPE-Zeilen vorhanden sein müssen, legt das
+  Skript selbst fest, nicht die Fixture, ebenso KV-Grenze, Antwort-Token
+  und erste Abweichung jeder Fortsetzung; die Fortsetzung muss das Ende
+  des zugehörigen Folgefrage-Falls sein. Bildmarker werden der Reihe nach
+  gelesen: Jeder Start öffnet genau einen Block Bild-Token der Rastergröße,
+  dann das Ende; jeder andere Bildmarker ist ein Fehler. Getestet mit
+  beschädigten Kopien: NaN, fehlende oder vertauschte Köpfe, nur eine
+  MRoPE-Zeile, fehlende Fälle, leere Spans, eine falsche KV-Grenze, ein
+  verschobenes Antwortfeld, eine geänderte Fortsetzung und ein
+  zusätzlicher Bildmarker lassen die Prüfung scheitern.
+  - Eingebaute Fehler gegen die Toy-Grenzen, erkannt: Zeilen- statt
+    Fensterreihenfolge, Halbpixel-Interpolation (rel. RMS 0,095),
+    vertauschte Achsen (0,070), benachbarte RoPE-Paare bei gleichen
+    Frequenzen (0,079), Pixel in BF16 (Patch-Embed 1,5·10⁻³), gefaltete
+    Gewichte in BF16 (Patch-Embed 1,8·10⁻³), vertauschte Patches im
+    2×2-Fenster vor dem Merger, eine Merger-Zeile kopiert oder mit der
+    Nachbarzeile getauscht (je Zeilenfehler 1,65).
+  - **Befund:** Eine gemeinsame Verschiebung der Koordinaten („Start bei
+    eins“) ändert nichts; RoPE wirkt in der Attention nur relativ. Sie ist
+    deshalb kein Fehlerfall für die Tests.
+  - **Befund:** Falsches ε und erf statt tanh in den Blöcken bleiben unter
+    den Toy-Grenzen. Beides prüfen Kerneltests gegen Double mit passenden
+    Eingaben, nicht der Toy-Tower.
+- **Vorverarbeitung** (`preprocess-golden.json`): sechs Bilder des Korpus
+  (Transparenz, Graustufen, EXIF-Ausrichtung 6, Hochformat, Display P3) und
+  das RGBA-Testbild von Inkling, dazu neun synthetische Muster: 80×1200 →
+  64×1216 und hochkant (halber Schritt zur geraden Zahl), 40×8000 → 32×8000
+  (Seitenverhältnis 200, danach 250), 39×8000 abgelehnt (205), 100×100 →
+  256×256, 255×257 → 256×256 und 1023×1026 → 1024×1024 (bei einer
+  Entscheidung anhand der ursprünglichen Fläche ergäben sich dagegen
+  256×288 und 992×1024), 1000×1500 → 832×1248 (1.014 Token), 1024×1024
+  unverändert (1.024 Token). Je angenommenem Fall Größen, Raster,
+  Token-Zahl, SHA-256 des skalierten RGB und der Pixelwerte, ein Raster aus
+  64×64 RGB-Stichproben der skalierten Bytes, der Mittelwert jeder
+  Patch-Zeile und Einzelwerte; bei Dateien zusätzlich Modus und
+  EXIF-Ausrichtung, beim abgelehnten Fall die Fehlermeldung.
+  - Die Referenz öffnet Bilder selbst (EXIF angewandt, Modus erhalten); der
+    Prozessor legt Transparenz auf Weiß. Ein ICC-Profil (Display P3) wird
+    nicht umgerechnet.
+  - Nach der Skalierung ist alles bitgenau: `pixel_values` sind die
+    FP32-Normierung (x − 127,5)/127,5 der skalierten Bytes in
+    Fensterreihenfolge. Dekodierung, Transparenz und bikubische Skalierung
+    hängen dagegen von der Implementierung ab; dafür sind die
+    RGB-Stichproben da, die sich mit Toleranz vergleichen lassen und auch
+    vertauschte Kanäle oder verschobene Bilder zeigen.
+- **Prompts und Positionen** (`prompts-golden.json`): zehn Gespräche, dazu
+  zwei Fortsetzungen.
+  - Erster Turn mit null, einem und zwei Bildern; Folgefrage mit und ohne
+    zweites Bild als vollständiges Neurendern; Werkzeug mit einem und zwei
+    Bildern; Werkzeugaufruf mit Ergebnis; zwei Bilder mit je 1.024 Token bei
+    16×64 und 32×32. Das zweite kleine Raster ist 2×2, Δ summiert sich also
+    über zwei Bilder (−3 − 2 = −5).
+  - Nach dem 16×64-Bild ist Δ = −960, das zweite Bild beginnt bei KV 1031
+    mit Basis 71, danach Δ = −1952. Das bestätigt Abschnitt 2.4.
+  - Nachrichten und Werkzeuge stehen als JSON-Text in der Reihenfolge, die
+    das Template sah; `prompts` rendert sie nach dem Schreiben erneut und
+    verlangt dieselben Token. Für Fälle mit Werkzeug liegt zusätzlich die
+    swift-jinja-Fassung bei (Phase 3): beim Beispiel mit einem Bild und
+    dem Wetter-Werkzeug 274 statt 288 Token. Die Werkzeugbeschreibung
+    enthält „km/h“, weil swift-jinja „/“ als „\/“ schreibt.
+  - Fortsetzungen: Der KV-Cache enthält den Generierungs-Prompt und die
+    erzeugte Antwort (28 Token). Das gesampelte, noch nicht verarbeitete
+    `<|im_end|>` steht am Anfang der Fortsetzung, wie bei
+    `encodeTextContinuation`; danach der Rest des Neurenderns, einmal mit
+    Text, einmal mit neuem Bild. Positionen über die ganze Folge. Das
+    Neurendern weicht ab Token 20 vom KV ab (leerer Denkblock), wie der
+    Cache-Befund in Abschnitt 2.4 sagt.
+  - MRoPE auf gehashte Queries für den echten Kopf (256, [11, 11, 10]) und
+    einen Toy-Kopf (32, [2, 1, 1]); im Fall mit 2.069 Token die Zeilen an
+    Bildrändern und an den absoluten Token-Indizes, die Vielfache von 256
+    oder 512 sind (mögliche Chunk-Grenzen).
+- `toy`, `preprocess` und `prompts` schreiben in derselben Umgebung
+  bitgleiche Dateien; in anderen Versionen oder auf anderen Plattformen
+  kann PyTorch in den letzten Bits abweichen.
+
+**Abweichung:** Das Hybridmodell rückt in Phase 4. Der Runner-Test nutzt
+ein Toy-Modell mit quantisierten Mustergewichten
+(`QwenToySynthetic`); eine passende Referenz lässt sich erst bauen, wenn
+feststeht, wie Phase 4 dieses Modell um MRoPE erweitert. Bis dahin decken
+die MRoPE-Goldens die Rotation ab.
+
+- **Echter Tower** (`tower`, Ergebnisse unter `scratch/qwen36-vision-ref/`):
+  drei Ausschnitte von `nasa-pia21216.jpg` (224×224 → 64 Token, 640×480 →
+  300 Token, 1280×800 → 1.000 Token) in vier Varianten: FP32, BF16 wie
+  PyTorch es rechnet, die geplante Metal-Rechnung (BF16-Eingänge in jede
+  lineare Schicht, FP32-Pixel in ein gefaltetes Patch-Embed, dessen
+  Zeitscheiben in FP32 addiert sind, sonst FP32) und dieselbe mit auf BF16
+  gerundeten gefalteten Gewichten. Auf der CPU 11 Minuten, maximaler
+  Arbeitsspeicher (RSS) 11,9 GB, Footprint-Spitze 12,5 GB.
+  - PyTorch-BF16 taugt nicht als Maßstab: Der Residualstrom erreicht in den
+    tiefen Blöcken einzelne Werte bis 14.000, wo BF16 nur noch in Schritten
+    von 64 auflöst. Am Merger kleinster Zeilenkosinus bis 0,917, größter
+    Zeilenfehler bis 0,65.
+  - **Befund:** Unter den einzeln untersuchten Ausnahmen senkt die
+    Verarbeitung der Pixel in FP32 den relativen RMS-Fehler auf allen drei
+    Ausschnitten am stärksten, von 0,026–0,034 auf 0,009–0,012; die meisten
+    normierten Pixelwerte sind in BF16 nicht exakt darstellbar. Die übrigen
+    Ausnahmen (QKV, Projektion, fc1, fc2, Merger) verbessern die Ergebnisse
+    nicht durchgehend und können einzelne Zeilenfehler deutlich verändern,
+    in beide Richtungen (`tower_sensitivity.py`, `sensitivity.json`). Der
+    Versuch erlaubt keine additive Zuordnung des Gesamtfehlers. **Phase 2
+    rechnet das Patch-Embed deshalb mit FP32-Pixeln.**
+  - **Befund:** Auf BF16 gerundet ändern sich 54 % der gefalteten Gewichte.
+    Der relative RMS-Fehler am Patch-Embed steigt dann von etwa 2,7·10⁻⁷ auf
+    1,1·10⁻³, so viel wie durch BF16-Pixel. Am Merger steigt der rel. RMS
+    auf allen drei Ausschnitten, der Zeilenfehler auf 224×224 und 640×480
+    (0,085 statt 0,055 und 0,13 statt 0,081); nur auf 1280×800 sind
+    kleinster Kosinus und Zeilenfehler besser. **Die gefalteten
+    Gewichte bleiben deshalb FP32** (1.152 × 768 Werte, 3,4 MiB, 1,7 MiB
+    mehr als in BF16).
+  - Die geplante Rechnung wurde zweimal gemessen: einmal mit dem
+    ungefalteten Conv3d, einmal gefaltet; beide unterscheiden sich nur in
+    der Summationsreihenfolge des Patch-Embed (Abweichung dort unter
+    10⁻⁶). Am Merger verschieben sich die Werte dadurch um bis zu 31 %,
+    etwa beim größten Zeilenfehler auf 224×224 von 0,042 auf 0,055.
+
+  | Ausschnitt | Merger rel. RMS | min. Kosinus | max. Zeilenfehler | PyTorch BF16 zum Vergleich |
+  | --- | --- | --- | --- | --- |
+  | 224×224 | 0,0082 / 0,0099 | 0,99916 / 0,99951 | 0,055 / 0,042 | 0,046 / 0,9918 / 0,18 |
+  | 640×480 | 0,0116 / 0,0121 | 0,99865 / 0,99765 | 0,081 / 0,104 | 0,057 / 0,9170 / 0,65 |
+  | 1280×800 | 0,0092 / 0,0092 | 0,98066 / 0,97451 | 0,207 / 0,231 | 0,045 / 0,9733 / 0,57 |
+
+  Geplante Rechnung jeweils gefaltet / ungefaltet. Nach Block 14 und 27
+  schwanken einzelne Zeilen stark (gefaltet: Kosinus bis 0,94,
+  Zeilenfehler bis 0,57), ohne dass der Merger entsprechend leidet. Die
+  Zwischenstände eignen sich zur Fehlersuche, nicht als Schwelle.
+  - Jede Merger-Zeile ist ihrer eigenen FP32-Zeile ähnlicher (Kosinus) als
+    jeder anderen, in allen drei Ausschnitten und allen Varianten, auch
+    PyTorch-BF16; der knappste Abstand ist 0,019 (1280×800).
+
+**Maßstab für Phase 2:** Am Merger gegen FP32 auf denselben drei
+Ausschnitten, ausgewertet in Double. Die ersten drei Grenzen sind etwa das
+Doppelte des schlechtesten Werts der geplanten Rechnung über beide
+Messungen und alle drei Ausschnitte, beim Kosinus das Doppelte des Defizits
+1 − cos. Alle vier gelten zugleich:
+
+- relativer RMS-Fehler ≤ 0,025,
+- kleinster Zeilenkosinus ≥ 0,95,
+- größter Zeilenfehler ≤ 0,46,
+- jede Zeile ist ihrer eigenen Referenzzeile ähnlicher als jeder anderen.
+
+Die Zeilengrenze ist weiter als bei Inkling (0,24), weil im
+1280×800-Ausschnitt ein einzelner Token schon bei der geplanten Rechnung
+gut 20 % abweicht. Die Grenzen sind eine grobe Regressionsschwelle für
+diese Ausschnitte, kein Beleg für ausreichende Genauigkeit bei beliebigen
+Bildern. Der Faktor zwei ist ein vorläufiger Sicherheitsabstand für
+abweichende Summationsreihenfolgen, deren Wirkung die beiden Messungen
+zeigen; seine Eignung wird in Phase 2 auf Metal geprüft. Grobe Fehler
+fallen durch: ein fehlender Merger-Bias, eine falsche Merge-Reihenfolge
+(Codex-Review). Bei einzelnen besonders ähnlichen Nachbarzeilen bleibt
+ein Vertauschen oder Kopieren unter den ersten drei Grenzen und fällt erst
+an der vierten durch (geprüft an zwei Zeilen auf 1280×800). Auch BF16-gerundete gefaltete Gewichte bestehen diese
+Grenzen; das fängt der Toy-Tower am Patch-Embed ab.
 
 ### Phase 1 – Bild-Pack
 
@@ -311,10 +520,14 @@ inneren Aufbau eines Patch-Vektors, nicht die Reihenfolge der Blöcke.
   Kernels dürfen Gemma und Inkling weder numerisch verändern noch messbar
   verlangsamen (deren Referenztests und eine Zeitmessung laufen mit).
 - Faltung beim Öffnen: beide Zeitscheiben in FP32 addieren, für das gewählte
-  Patch-Layout umordnen, Rundung auf BF16 gegen die ungefaltete Referenz
-  vermessen.
+  Patch-Layout umordnen und in FP32 behalten. Die BF16-Rundung der Summe
+  erhöht den relativen RMS-Fehler am Patch-Embed von etwa 2,7·10⁻⁷ auf
+  1,1·10⁻³ (Phase 0).
 - `QwenVisionEncoder` (`Runtime/Vision/Qwen`): Ausgang FP32 mit Breite 2.048,
-  eine Zeile je 2×2-Block.
+  eine Zeile je 2×2-Block. Das Patch-Embed rechnet FP32-Pixel mit den
+  gefalteten FP32-Gewichten; alle anderen linearen Schichten bekommen
+  BF16-Eingänge und BF16-Gewichte mit FP32-Akkumulation; Residual, Normen,
+  Softmax und Aktivierungen in FP32 (Phase 0).
 - `QwenVisionRuntime` implementiert `VisionTower` vollständig: Planung,
   gespeicherte Bilder, Vorladen und Freigabe. Die Lease umfasst die gesamte
   Nutzung des Packs. Bei `.onDemand` wird nach Abschluss laufender
@@ -323,13 +536,21 @@ inneren Aufbau eines Patch-Vektors, nicht die Reihenfolge der Blöcke.
   Fehlerfall. `.keepReady` behält sie bis zur ausdrücklichen Freigabe.
 - Die vollständige Einbindung als `VisionTower` braucht Pack (Phase 1) und
   Vorverarbeitung (Phase 3); der Encoder selbst entsteht parallel dazu.
-- Tests: jeder neue Kernel gegen Double, der Toy-Tower gegen die
-  Referenzwerte. Gezielt eingebaute Fehler (Zeile und Spalte vertauscht,
-  benachbarte statt *i*/*i*+36-Paare, Start bei eins, falsches ε, falsche
-  Interpolation, Fensterreihenfolge) müssen die Tests fehlschlagen lassen.
-  Der echte
-  Tower gegen die Referenz aus Phase 0 mit den kalibrierten Toleranzen
-  (rel. RMS, min. Kosinus, max. Zeilenfehler).
+- Tests:
+  - Jeder neue Kernel gegen Double. ε und GELU-Variante prüfen die
+    Kerneltests mit Eingaben, bei denen sie sichtbar werden, etwa mit
+    geringer Varianz (Phase 0: im Toy-Tower gehen sie unter); die
+    Q/K-Rotation prüft ein Kerneltest mit Koordinaten ab null.
+  - Der Toy-Tower gegen die Referenzwerte mit den Grenzen aus
+    `phase2_limits` (Patch-Embed und Merger), Abstände in Double berechnet
+    (etwa mit `RowDistance` aus den Inkling-Tests).
+  - Gezielt eingebaute Fehler müssen die Toy-Tests fehlschlagen lassen:
+    Zeile und Spalte vertauscht, benachbarte statt *i*/*i*+36-Paare,
+    falsche Interpolation, Zeilen- statt Fensterreihenfolge, Pixel oder
+    gefaltete Gewichte in BF16, vertauschte Patches im Fenster vor dem
+    Merger, kopierte oder vertauschte Nachbarzeilen.
+  - Der echte Tower gegen die Referenz aus Phase 0 mit den vier Grenzen
+    des Maßstabs, sofern Pack und Referenzdaten vorhanden sind.
 
 ### Phase 3 – Vorverarbeitung und Prompt
 
@@ -344,17 +565,49 @@ inneren Aufbau eines Patch-Vektors, nicht die Reihenfolge der Blöcke.
   gemeinsame `VisionFeatureLayout.qwen36` gehört zu dieser Schnittstelle.
 - `encodeMultimodalUserContinuation` um ChatML erweitern (für neue Bilder in
   einer Fortsetzung); Grenz-Token werden genau einmal übernommen.
-- Beide ChatML-Test-Tokenizer um die Bild-Spezialtoken ergänzen.
+- Beide ChatML-Test-Tokenizer um die Bild-Spezialtoken ergänzen. Sie haben
+  ein synthetisches Vokabular und können die Token-IDs der Goldens nicht
+  erzeugen.
+- Werkzeugdeklarationen: Qwen 3.6 rendert sie heute mit swift-jinja, dessen
+  `tojson` Schlüssel sortiert und kompakt schreibt; das Python-Template
+  behält die Reihenfolge und schreibt mit Leerzeichen. Beim Beispiel mit
+  dem Wetter-Werkzeug und einem Bild entstehen 274 statt 288 Token
+  (Phase 0). Das betrifft schon den heutigen Textpfad. Phase 3 entscheidet, ob Qwen 3.6 wie Qwen4 einen
+  eigenen Renderer mit Pythons `tojson` bekommt; bis dahin vergleichen die
+  Bildtests mit der swift-jinja-Fassung im Golden (`swift_jinja_tojson`).
 - Bild-Token dürfen nie den Antwort-Parser erreichen; der strukturierte
   Decoder setzt seinen Anfangskanal wie heute aus dem Generierungssuffix.
 - Kontext: pro Bild H×W + 2 Token, gezählt über die vollständige
   expandierte Tokenfolge samt ChatML-Rahmen und belegtem Kontext. CLI,
   Server und App nutzen dieselbe Qwen-Geometrie; bestehende Grenzen für
   Dateigröße, Bildmaße, Anhänge und Antwortreserve bleiben.
-- Tests: Zielgrößen und Patch-Tensor gegen Phase 0 (alle Sonderfälle).
-  Erster Turn, Fortsetzung und Werkzeug-Template erhalten getrennte
-  Referenztests, jeweils mit einem und zwei Bildern; dazu literal
-  eingegebene Bildmarker, die abgelehnt werden.
+- Tests auf drei Ebenen:
+  - Mit den synthetischen Test-Tokenizern: Rendering, Marker, Erweiterung
+    der Platzhalter, Reihenfolge, Ablehnungen und die Struktur der
+    Fortsetzung, ohne Vergleich mit den Token-IDs der Goldens.
+  - Mit dem installierten Qwen-Tokenizer, erkannt an den Hashes im Golden
+    (`tokenizer_sha256`, `template_sha256`): vollständige Token-IDs,
+    Token-Zahlen und KV-Grenzen gegen die Goldens. Fehlt er, überspringt
+    sich der Test.
+  - Positionen und MRoPE aus den gespeicherten Token-IDs und Rastern,
+    unabhängig von beiden Tokenizern (Phase 4).
+  - Zielgrößen gegen Phase 0, alle Sonderfälle, auch die beiden, bei denen
+    die ursprüngliche statt der gerundeten Fläche einen anderen Zweig
+    wählen würde.
+  - Normierung und Patch-Reihenfolge bitgenau (`pattern-1024x1024`).
+    Zielgrößen, Raster und Token-Zahlen exakt. RGB-Stichproben und
+    Patch-Mittelwerte der übrigen Fälle mit Toleranz, weil Dekodierung,
+    Transparenz und Skalierung von der Implementierung abhängen; die
+    Toleranz legt Phase 3 fest.
+  - Erster Turn, Fortsetzung auf dem gecachten KV (`continuation_cases`,
+    Grenze bei `kv_tokens`, `<|im_end|>` als erstes Token der Fortsetzung)
+    und Werkzeug-Template erhalten getrennte Referenztests mit dem
+    installierten Tokenizer: Erster Turn und Werkzeug-Template jeweils mit
+    einem und zwei Bildern, dazu ein Werkzeugaufruf mit Ergebnis; die
+    beiden Fortsetzungen mit einem beziehungsweise zwei Bildern im
+    gesamten Gespräch (die Fortsetzung selbst bringt kein beziehungsweise
+    ein neues Bild).
+  - Literal eingegebene Bildmarker werden abgelehnt.
 
 ### Phase 4 – Runner: Features und MRoPE
 
@@ -386,11 +639,20 @@ inneren Aufbau eines Patch-Vektors, nicht die Reihenfolge der Blöcke.
     Bitgleichheit gegenüber dem bisherigen Stand ist ein eigenes
     Regressionskriterium.
   - Positionen und Δ gegen `get_rope_index`, auch für gleiche Token-Zahl bei
-    verschiedenem Raster.
-  - Mehrere Chunk-Größen gegen den ungeteilten Referenzlauf des
-    Hybridmodells aus Phase 0, mit definierten Toleranzen: Chunk-Grenze
-    mitten im Bild, Bildanfang und Bildende innerhalb eines Chunks, danach
-    Text-Decode. Ein tokenweiser Vergleich mit Bild bräuchte
+    verschiedenem Raster und für beide Fortsetzungen; MRoPE-Zeilen an
+    Bildrändern und an den absoluten Token-Indizes 256, 512 usw. gegen die
+    Goldens. Das sind Golden-Zeilen, keine Chunk-Größen: Der Runner kennt
+    32, 64, 128 und 256 Token je Chunk (`PrefillRuntimeConfig`) und kappt
+    größere Werte auf 256.
+  - Mindestens zwei tatsächlich unterstützte Chunk-Größen, deren
+    tatsächliche Aufteilung der Test prüft, gegen einen ungeteilten
+    Referenzlauf des kleinen Hybridmodells (`QwenToySynthetic`, dessen
+    Bildpfad aus Phase 0 in diese Phase verschoben wurde), mit definierten
+    Toleranzen. Dieser Lauf ist seine eigene Referenz. Das Modell hat ein
+    Vokabular von 1.024 und Breite 64; es bekommt deshalb synthetische
+    gültige Token-IDs und Features der Breite 64, behält aber die
+    Positionsfolge der Produktion. Fälle: Chunk-Grenze mitten im Bild,
+    Bildanfang und Bildende innerhalb eines Chunks, danach Text-Decode. Ein tokenweiser Vergleich mit Bild bräuchte
     Embedding-Override und 3D-Positionen im Decode und ist nicht vorgesehen.
   - Ein Fehler, eingebaut nach dem ersten GDN-Update und vor dem ersten
     Chunk-Commit, führt zu Reset und Wiedereinspielen, nicht zu einer
@@ -467,8 +729,8 @@ inneren Aufbau eines Patch-Vektors, nicht die Reihenfolge der Blöcke.
    und die Positionen späterer Bilder; die Antworten bleiben plausibel,
    werden aber schlechter. Gegenmittel: Tests gegen `get_rope_index` für
    jeden Fortsetzungsweg.
-2. **Abweichungen von Inkling im Tower:** RoPE-Paarung, Achsenfolge,
-   Startkoordinate, CLS, Residual. Wer Inkling-Kernels nur umparametrisiert,
+2. **Abweichungen von Inkling im Tower:** RoPE-Paarung, Achsenfolge, CLS,
+   Residual, ε, GELU-Variante, Pixel in FP32. Wer Inkling-Kernels nur umparametrisiert,
    bekommt still falsche Features. Gegenmittel: eigene Kernels, Toy-Tower
    und eingebaute Fehler im Test.
 3. **Cache bei Folgefragen:** Ohne passende ChatML-Fortsetzung erfordern
@@ -477,14 +739,17 @@ inneren Aufbau eines Patch-Vektors, nicht die Reihenfolge der Blöcke.
    wiederverwenden, dessen Bildlage, Raster oder Vorverarbeitung nicht
    passt.
 4. **Raster und Fehlerzustand:** Das Raster muss auf jedem Weg bis zum
-   Runner ankommen, und ein halb gerechneter Chunk darf den GDN-Zustand
-   nicht unbemerkt hinterlassen.
-5. **Fensterreihenfolge und Conv3d-Layout:** Vertauschungen bleiben im Tower
-   unbemerkt. Gegenmittel: Referenz für Patch-Tensor und Faltung.
-6. **Referenz:** PyTorch und torchvision fehlen lokal; ohne die neue
-   Umgebung gibt es keine ausführbare Referenz.
-7. **Toleranzen:** von Inkling übernommene Grenzen passen nicht
-   zwangsläufig; sie werden für Qwen kalibriert.
+   Runner ankommen. Ein abgebrochener Chunk darf keinen unbemerkt
+   veränderten GDN-Zustand hinterlassen.
+5. **Fensterreihenfolge und Conv3d-Layout:** Vertauschungen können trotz
+   korrekter Tensorformen unbemerkt bleiben. Gegenmittel: Referenz für Patch-Tensor und Faltung.
+6. **Referenz:** Die Goldens hängen an Transformers 5.24.1 und PyTorch
+   2.15.0 auf der CPU; andere Versionen oder Plattformen können in den
+   letzten Bits abweichen. Exakt verglichen werden deshalb nur Token,
+   Positionen, Zielgrößen, Raster, Token-Zahlen, Normierung und
+   Patch-Reihenfolge, alles andere mit Toleranzen.
+7. **Toleranzen:** Die Tower-Grenzen wurden in Phase 0 für Qwen auf der CPU
+   kalibriert und werden in Phase 2 auf Metal überprüft.
 8. **Feature-Speicher im Verlauf:** 1.024 Bild-Token in FP32 sind 8 MiB je
    Bild, 32 im Speicher gehaltene Bilder also 256 MiB, vor Scratch, KV und
    GDN-Zustand.
