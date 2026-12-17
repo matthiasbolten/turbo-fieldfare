@@ -18,6 +18,7 @@ struct VisionPackPrepareActivationTests {
         #expect(RemoteVisionPackInstaller.preparedInstallIsValid(
             outputDirectory: fixture.output.path,
             textModelDirectory: fixture.text.path,
+            repoID: fixture.repoID, requestedRevision: fixture.requestedRevision,
             verifyWeights: true))
 
         let useDescriptor = try acquireSharedUseLock(fixture)
@@ -51,24 +52,33 @@ struct VisionPackPrepareActivationTests {
         #expect(FileManager.default.fileExists(atPath: fixture.text.path))
     }
 
-    @Test(arguments: ["repo", "commit", "index"])
+    /// "caller-repo": the caller installs another source. "repo": the
+    /// checkpoint and the caller agree, but the prepared pack names another
+    /// repository. "requested": the checkpoint was made for another requested
+    /// revision. Readiness and activation must agree on every one.
+    @Test(arguments: ["caller-repo", "repo", "requested", "commit", "index"])
     func activationRejectsStaleCheckpointSourceIdentity(field: String) throws {
         let fixture = try makeFixture()
         defer { fixture.remove() }
+        let repo = field == "repo" ? "fixture/other" : fixture.repoID
         try fixture.writeCheckpoint(
             resolvedCommit: field == "commit" ? String(repeating: "d", count: 40) : fixture.revision,
-            sourceIndexSHA256: field == "index" ? String(repeating: "e", count: 64) : fixture.sourceIndex)
+            sourceIndexSHA256: field == "index" ? String(repeating: "e", count: 64) : fixture.sourceIndex,
+            repoID: repo,
+            requestedRevision: field == "requested" ? "main" : fixture.requestedRevision)
+        let callerRepo = field == "caller-repo" ? "fixture/other" : repo
 
+        #expect(!RemoteVisionPackInstaller.preparedInstallIsValid(
+            outputDirectory: fixture.output.path,
+            textModelDirectory: fixture.text.path,
+            repoID: callerRepo,
+            requestedRevision: fixture.requestedRevision))
         #expect(throws: RepackError.self) {
-            if field == "repo" {
-                try RemoteVisionPackInstaller.activatePrepared(
-                    outputDirectory: fixture.output.path,
-                    textModelDirectory: fixture.text.path,
-                    repoID: "fixture/other",
-                    requestedRevision: fixture.requestedRevision)
-            } else {
-                try activate(fixture)
-            }
+            try RemoteVisionPackInstaller.activatePrepared(
+                outputDirectory: fixture.output.path,
+                textModelDirectory: fixture.text.path,
+                repoID: callerRepo,
+                requestedRevision: fixture.requestedRevision)
         }
         #expect(FileManager.default.fileExists(atPath: fixture.paths.partialDirectory))
         #expect(!FileManager.default.fileExists(atPath: fixture.output.path))
@@ -93,10 +103,12 @@ struct VisionPackPrepareActivationTests {
 
         #expect(RemoteVisionPackInstaller.preparedInstallIsValid(
             outputDirectory: fixture.output.path,
-            textModelDirectory: fixture.text.path))
+            textModelDirectory: fixture.text.path,
+            repoID: fixture.repoID, requestedRevision: fixture.requestedRevision))
         #expect(!RemoteVisionPackInstaller.preparedInstallIsValid(
             outputDirectory: fixture.output.path,
             textModelDirectory: fixture.text.path,
+            repoID: fixture.repoID, requestedRevision: fixture.requestedRevision,
             verifyWeights: true))
         #expect(throws: RepackError.self) { try activate(fixture) }
         #expect(FileManager.default.fileExists(atPath: fixture.paths.partialDirectory))
@@ -147,7 +159,8 @@ struct VisionPackPrepareActivationTests {
 
         #expect(!RemoteVisionPackInstaller.preparedInstallIsValid(
             outputDirectory: fixture.output.path,
-            textModelDirectory: fixture.text.path))
+            textModelDirectory: fixture.text.path,
+            repoID: fixture.repoID, requestedRevision: fixture.requestedRevision))
         #expect(throws: RepackError.self) { try activate(fixture) }
         #expect(FileManager.default.fileExists(atPath: fixture.paths.partialDirectory))
     }
@@ -505,10 +518,11 @@ private struct VisionFixture {
     let revision: String
     let sourceIndex: String
 
-    func writeCheckpoint(resolvedCommit: String, sourceIndexSHA256: String) throws {
+    func writeCheckpoint(resolvedCommit: String, sourceIndexSHA256: String,
+                         repoID: String? = nil, requestedRevision: String? = nil) throws {
         try RemoteInstallCheckpoint(
-            repoID: repoID,
-            requestedRevision: requestedRevision,
+            repoID: repoID ?? self.repoID,
+            requestedRevision: requestedRevision ?? self.requestedRevision,
             resolvedCommit: resolvedCommit,
             sourceIndexSHA256: sourceIndexSHA256,
             planFingerprint: String(repeating: "c", count: 64),

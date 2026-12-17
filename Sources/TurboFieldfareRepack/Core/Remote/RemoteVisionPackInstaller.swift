@@ -203,21 +203,54 @@ public final class RemoteVisionPackInstaller {
         try RemoteStreamingRepacker.discardPartial(outputDirectory: outputDirectory)
     }
 
+    /// Whether a prepared pack would pass `activatePrepared` with the same
+    /// source, short of hashing the weights (unless asked to).
     public static func preparedInstallIsValid(
         outputDirectory: String,
         textModelDirectory: String,
+        repoID: String,
+        requestedRevision: String,
         verifyWeights: Bool = false
     ) -> Bool {
         guard let paths = try? RemoteInstallPaths(outputDirectory: outputDirectory),
               (try? Posix.entryKind(paths.partialDirectory)) == .directory,
-              (try? Posix.entryKind(paths.checkpointFile)) == .regular else {
+              (try? Posix.entryKind(paths.checkpointFile)) == .regular,
+              let checkpoint = try? RemoteInstallCheckpoint.load(from: paths.checkpointFile),
+              let verification = try? VisionPackVerifier.verify(
+                directory: URL(fileURLWithPath: paths.partialDirectory, isDirectory: true),
+                installedDirectory: URL(fileURLWithPath: paths.finalDirectory, isDirectory: true),
+                textModelDirectory: URL(fileURLWithPath: textModelDirectory, isDirectory: true),
+                verifyWeights: verifyWeights) else {
             return false
         }
-        return (try? VisionPackVerifier.verify(
-            directory: URL(fileURLWithPath: paths.partialDirectory, isDirectory: true),
-            installedDirectory: URL(fileURLWithPath: paths.finalDirectory, isDirectory: true),
-            textModelDirectory: URL(fileURLWithPath: textModelDirectory, isDirectory: true),
-            verifyWeights: verifyWeights)) != nil
+        // The same identity activation requires, so a pack that looks ready
+        // does not fail only when Activate is pressed.
+        return (try? checkSourceIdentity(
+            checkpoint: checkpoint, verification: verification,
+            repoID: repoID, requestedRevision: requestedRevision)) != nil
+    }
+
+    /// The checkpoint must belong to the source the caller installs, and the
+    /// prepared pack to the source the checkpoint downloaded.
+    static func checkSourceIdentity(
+        checkpoint: RemoteInstallCheckpoint,
+        verification: VisionPackVerification?,
+        repoID: String,
+        requestedRevision: String
+    ) throws {
+        guard checkpoint.repoID == repoID,
+              checkpoint.requestedRevision == requestedRevision else {
+            throw RepackError.installStateIncompatible(
+                detail: "prepared vision pack belongs to a different source")
+        }
+        guard let verification else { return }
+        guard checkpoint.repoID == verification.modelID,
+              checkpoint.resolvedCommit == verification.sourceRevision,
+              checkpoint.sourceIndexSHA256.lowercased()
+                == verification.sourceIndexSha256.lowercased() else {
+            throw RepackError.installStateIncompatible(
+                detail: "prepared vision pack and checkpoint source identity differ")
+        }
     }
 
     public static func activatePrepared(
@@ -227,6 +260,8 @@ public final class RemoteVisionPackInstaller {
         requestedRevision: String,
         onVerifyProgress: ((UInt64, UInt64) throws -> Void)? = nil
     ) throws {
+        try VisionPackDirectoryGuard.checkSeparate(
+            textModelDirectory: textModelDirectory, outputDirectory: outputDirectory)
         let lock = try InstallLock.acquire(outputDirectory: outputDirectory)
         defer { withExtendedLifetime(lock) {} }
         let paths = lock.paths
@@ -234,11 +269,9 @@ public final class RemoteVisionPackInstaller {
             throw RepackError.installStateMissing(path: paths.checkpointFile)
         }
         let checkpoint = try RemoteInstallCheckpoint.load(from: paths.checkpointFile)
-        guard checkpoint.repoID == repoID,
-              checkpoint.requestedRevision == requestedRevision else {
-            throw RepackError.installStateIncompatible(
-                detail: "prepared vision pack belongs to a different source")
-        }
+        try checkSourceIdentity(
+            checkpoint: checkpoint, verification: nil,
+            repoID: repoID, requestedRevision: requestedRevision)
         let partialExists = try Posix.entryKind(paths.partialDirectory) == .directory
         if partialExists {
             // A download that finished but crashed before its own cleanup
@@ -259,12 +292,9 @@ public final class RemoteVisionPackInstaller {
             installedDirectory: URL(fileURLWithPath: paths.finalDirectory, isDirectory: true),
             textModelDirectory: URL(fileURLWithPath: textModelDirectory, isDirectory: true),
             onHashProgress: onVerifyProgress)
-        guard checkpoint.resolvedCommit == verification.sourceRevision,
-              checkpoint.sourceIndexSHA256.lowercased()
-                == verification.sourceIndexSha256.lowercased() else {
-            throw RepackError.installStateIncompatible(
-                detail: "prepared vision pack and checkpoint source identity differ")
-        }
+        try checkSourceIdentity(
+            checkpoint: checkpoint, verification: verification,
+            repoID: repoID, requestedRevision: requestedRevision)
         if !partialExists {
             try FileManager.default.removeItem(atPath: paths.checkpointFile)
             try Posix.fsyncDirectory(paths.parentDirectory)
@@ -352,6 +382,13 @@ public final class RemoteVisionPackInstaller {
             throw RepackError.sourceFingerprintRejected(
                 path: snapshot.metadata.indexPath,
                 sha256: snapshot.metadata.indexSha256Hex)
+        }
+        // The Qwen pack is pinned to one commit; any other would download the
+        // whole tower only for verification to refuse it.
+        guard kind != .qwen36 || snapshot.resolvedCommit == kind.source.revision else {
+            throw RepackError.configurationInvalid(
+                detail: "Qwen 3.6 image pack needs commit \(kind.source.revision), "
+                    + "\(options.revision) resolved to \(snapshot.resolvedCommit)")
         }
         let visionPlan = try RepackPlanner.planVisionCompanion(
             meta: snapshot.metadata,
@@ -446,6 +483,27 @@ public final class RemoteVisionPackInstaller {
                 try InklingVisionProcessorConfig.data(
                     sourceConfigPath: snapshot.metadata.configPath),
                 to: processorPath, durableIn: paths.partialDirectory)
+        case .qwen36:
+            // Derived from the checkpoint's preprocessor_config.json, fetched
+            // at the model commit, and its config.json; both are checked
+            // against the pinned values.
+            let sourceName = QwenVisionProcessorConfig.sourceFile
+            let info = try await pinned.resolveFileInfo(filename: sourceName, audit: audit)
+            guard info.resolvedCommit == snapshot.resolvedCommit else {
+                throw RepackError.remoteProtocolInvalid(
+                    detail: "\(sourceName) commit differs from model commit")
+            }
+            let sourcePath = (paths.metadataDirectory as NSString)
+                .appendingPathComponent(sourceName)
+            try await pinned.fetchSmallFile(
+                filename: sourceName, info: info,
+                capBytes: GTurboVisionFormatV1.metadataMaxBytes,
+                outputPath: sourcePath, audit: audit)
+            try Posix.atomicWrite(
+                try QwenVisionProcessorConfig.data(
+                    sourceConfigPath: snapshot.metadata.configPath,
+                    preprocessorPath: sourcePath),
+                to: processorPath, durableIn: paths.partialDirectory)
         }
 
         let provider = HTTPRangeSourceByteProvider(
@@ -486,6 +544,19 @@ public final class RemoteVisionPackInstaller {
         progress(.hashingOutput(GTurboVisionFormatV1.weightsFile))
         let weightsSHA = try Sha256Stream.hashFile(
             path: weightsPath, noCache: true, noFollow: true)
+        if kind == .qwen36 {
+            // Fail before the pack exists, so a damaged download is repaired
+            // rather than activated.
+            do {
+                try QwenVisionPackIdentity.checkWeights(
+                    size: visionPlan.weightsFileSize, sha256: weightsSHA)
+            } catch {
+                try Self.restartAfterWeightsMismatch(
+                    paths: paths, weightsSize: visionPlan.weightsFileSize,
+                    checkpoint: &checkpoint)
+                throw error
+            }
+        }
         progress(.hashingOutput(GTurboVisionFormatV1.processorFile))
         let processorData = try Posix.readBoundedData(
             processorPath,
@@ -542,6 +613,9 @@ public final class RemoteVisionPackInstaller {
             throw RepackError.configurationInvalid(
                 detail: "bad range retry attempts \(options.rangeRetryAttempts)")
         }
+        try VisionPackDirectoryGuard.checkSeparate(
+            textModelDirectory: options.textModelDirectory,
+            outputDirectory: options.outputDirectory)
     }
 
     private func readTextBinding() throws -> TextBinding {
@@ -560,7 +634,32 @@ public final class RemoteVisionPackInstaller {
             manifestSha256: hash(data))
     }
 
+    /// After weights that are not the pinned ones, the next `--resume` must
+    /// start over: the completed ranges are dropped, the weights file is
+    /// recreated zero-filled (copies only write tensor regions, so damage in
+    /// the alignment padding would otherwise survive every later download),
+    /// and any pack metadata in the partial directory is removed so nothing
+    /// there looks ready to activate.
+    static func restartAfterWeightsMismatch(
+        paths: RemoteInstallPaths, weightsSize: UInt64,
+        checkpoint: inout RemoteInstallCheckpoint
+    ) throws {
+        for name in [GTurboVisionFormatV1.manifestFile, GTurboVisionFormatV1.receiptFile] {
+            let path = (paths.partialDirectory as NSString).appendingPathComponent(name)
+            if try Posix.entryKind(path) != .absent {
+                try FileManager.default.removeItem(atPath: path)
+            }
+        }
+        try createWeightsFile(paths: paths, size: weightsSize)
+        checkpoint.completedRanges = []
+        try checkpoint.write(to: paths.checkpointFile, parentDirectory: paths.parentDirectory)
+    }
+
     private func createWeightsFile(paths: RemoteInstallPaths, size: UInt64) throws {
+        try Self.createWeightsFile(paths: paths, size: size)
+    }
+
+    private static func createWeightsFile(paths: RemoteInstallPaths, size: UInt64) throws {
         try Posix.mkdirP(paths.partialDirectory)
         let path = (paths.partialDirectory as NSString)
             .appendingPathComponent(GTurboVisionFormatV1.weightsFile)

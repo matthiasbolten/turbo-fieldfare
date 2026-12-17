@@ -132,7 +132,7 @@ import TurboFieldfareFormat
         #expect(VisionCompanionKind.forTextFamily(nil) == .gemma4)
         #expect(VisionCompanionKind.forTextFamily("gemma4") == .gemma4)
         #expect(VisionCompanionKind.forTextFamily("inkling2") == .inkling2)
-        #expect(VisionCompanionKind.forTextFamily("qwen36") == nil)
+        #expect(VisionCompanionKind.forTextFamily("qwen36") == .qwen36)
         #expect(VisionCompanionKind.forTextFamily("qwen4") == nil)
         #expect(VisionCompanionKind.inkling2.artifactKind == "inkling2_vision_companion")
         #expect(VisionCompanionKind.gemma4.artifactKind == "gemma4_vision_companion")

@@ -77,7 +77,14 @@ public enum RangeCopyPlanner {
             layoutOrderSha256: textManifestSha256,
             residentIndexSha256: "",
             expectedOutputs: expectedOutputs)
-        let downloaded = coalesced.reduce(UInt64(0)) { $0 + $1.size }
+        let downloaded = try checkedSum(coalesced.map(\.size))
+        // Every tensor is a distinct source range, so the requests cover at
+        // least the payload; fewer bytes mean source intervals overlap.
+        guard downloaded >= visionPackPlan.sourcePayloadBytes else {
+            throw RepackError.configurationInvalid(
+                detail: "vision download plan covers \(downloaded) bytes, less than "
+                    + "the \(visionPackPlan.sourcePayloadBytes)-byte payload")
+        }
         return RangeCopyPlan(
             scalarCopies: copies,
             coalescedCopies: coalesced,
@@ -166,15 +173,27 @@ public enum RangeCopyPlanner {
             layoutOrderSha256: layoutOrderSha256,
             residentIndexSha256: indexSha,
             expectedOutputs: expectedOutputs)
-        let downloaded = coalesced.reduce(UInt64(0)) { $0 + $1.size }
-        let copied = copies.reduce(UInt64(0)) { $0 + $1.size }
+        let downloaded = try checkedSum(coalesced.map(\.size))
+        let copied = try checkedSum(copies.map(\.size))
         return RangeCopyPlan(scalarCopies: copies,
                              coalescedCopies: coalesced,
                              remoteBytesToDownload: downloaded,
-                             remoteGapBytesDownloaded: downloaded - copied,
+                             // A statistic only; a source range copied twice
+                             // would make `copied` the larger one.
+                             remoteGapBytesDownloaded: downloaded >= copied ? downloaded - copied : 0,
                              canonicalFingerprint: fingerprint,
                              residentIndexSha256: indexSha,
                              expectedOutputs: expectedOutputs)
+    }
+
+    private static func checkedSum(_ sizes: [UInt64]) throws -> UInt64 {
+        try sizes.reduce(UInt64(0)) { total, size in
+            let (sum, overflow) = total.addingReportingOverflow(size)
+            guard !overflow else {
+                throw RepackError.configurationInvalid(detail: "download plan size overflows")
+            }
+            return sum
+        }
     }
 
     /// Merges copies of one shard into requests of at most `rangeChunkBytes`,

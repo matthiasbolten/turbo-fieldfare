@@ -29,6 +29,20 @@ import Testing
         ["weight": ["dtype": dtype, "shape": shape, "data_offsets": offsets]]
     }
 
+    /// Two tensors sharing bytes keep every name, dtype and shape valid on
+    /// their own, but a download plan built from them covers less than the
+    /// payload it declares.
+    @Test func overlappingTensorsAreRejected() throws {
+        let a: [String: Any] = ["dtype": "BF16", "shape": [4], "data_offsets": [0, 8]]
+        let b: [String: Any] = ["dtype": "BF16", "shape": [4], "data_offsets": [4, 12]]
+        #expect(throws: RepackError.self) { _ = try Self.parse(["a": a, "b": b]) }
+        // Adjacent and empty tensors are fine.
+        let c: [String: Any] = ["dtype": "BF16", "shape": [4], "data_offsets": [8, 16]]
+        let empty: [String: Any] = ["dtype": "BF16", "shape": [0], "data_offsets": [4, 4]]
+        let header = try Self.parse(["a": a, "c": c, "empty": empty])
+        #expect(header.tensors.count == 3)
+    }
+
     @Test func dataOffsetsEndBeforeBeginIsRejected() throws {
         #expect(throws: RepackError.self) {
             _ = try Self.parse(Self.entry(shape: [2, 2], offsets: [512, 8]))

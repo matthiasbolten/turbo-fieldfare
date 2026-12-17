@@ -7,11 +7,13 @@ import TurboFieldfareFormat
 public enum VisionCompanionKind: String, Sendable, CaseIterable {
     case gemma4
     case inkling2
+    case qwen36
 
     public var source: SupportedModelSource {
         switch self {
         case .gemma4: .gemma4
         case .inkling2: .inkling2
+        case .qwen36: .qwen36
         }
     }
 
@@ -19,6 +21,7 @@ public enum VisionCompanionKind: String, Sendable, CaseIterable {
         switch self {
         case .gemma4: GTurboVisionFormatV1.artifactKind
         case .inkling2: GTurboVisionFormatV1.inkling2ArtifactKind
+        case .qwen36: GTurboVisionFormatV1.qwen36ArtifactKind
         }
     }
 
@@ -28,6 +31,7 @@ public enum VisionCompanionKind: String, Sendable, CaseIterable {
         switch family {
         case nil, "gemma4": .gemma4
         case "inkling2": .inkling2
+        case "qwen36": .qwen36
         default: nil
         }
     }
@@ -51,7 +55,7 @@ public enum VisionCompanionKind: String, Sendable, CaseIterable {
 
     package static func unsupported(directory: String, family: String?) -> RepackError {
         .configurationInvalid(
-            detail: "image packs exist for Gemma 4 and Inkling 2 only; "
+            detail: "image packs exist for Gemma 4, Inkling 2 and Qwen 3.6 only; "
                 + "\(directory) is \(family ?? "gemma4")")
     }
 }

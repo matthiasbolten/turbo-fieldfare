@@ -135,7 +135,7 @@ public final class AppModel {
     /// tell a slow verify from a stuck one.
     public private(set) var visionActivationProgress: Double?
     public private(set) var visionInstallReadiness: AppModelInstallReadiness = .checking
-    public private(set) var visionInstallationStatus: AppVisionPackInstallationStatus
+    public internal(set) var visionInstallationStatus: AppVisionPackInstallationStatus
     /// Family of the model installed at the current path (from its
     /// manifest), nil when none is readable.
     public private(set) var installedFamily: ModelFamily?
@@ -637,7 +637,7 @@ public final class AppModel {
 
     public var canInstallVisionPack: Bool {
         if isChangingModelLocation { return false }
-        guard visionRuntimeEnabled, isVisionRuntimeSupported else { return false }
+        guard visionPackSupported, isVisionRuntimeSupported else { return false }
         // A layout with nowhere to put a companion cannot be repaired by
         // downloading one, so do not offer to.
         guard visionInstallationStatus != .unsupportedLayout else { return false }
@@ -648,7 +648,7 @@ public final class AppModel {
     }
 
     public var canActivateVisionPack: Bool {
-        guard visionRuntimeEnabled, isVisionRuntimeSupported else { return false }
+        guard visionPackSupported, isVisionRuntimeSupported else { return false }
         guard case .readyToActivate = visionInstallState else { return false }
         return canBeginVisionCompanionOperation
     }
@@ -1357,6 +1357,11 @@ public final class AppModel {
     /// support and companion-pack availability are separate so the inspector can
     /// explain either absence.
     public var visionRuntimeEnabled: Bool { activeFamily.supportsImageInput }
+
+    /// Whether the selected model has an image pack the inspector installs.
+    /// Wider than `visionRuntimeEnabled`: Qwen 3.6's pack installs before its
+    /// runtime takes images.
+    public var visionPackSupported: Bool { activeFamily.hasVisionPack }
 
     /// Whether expert prefetch works for the selected model.
     public var supportsExpertPrefetch: Bool { activeFamily.supportsEarlyExpertRead }
@@ -2082,8 +2087,12 @@ public final class AppModel {
             visionInstallReadiness = .installed
             return
         }
-        if visionInstaller.preparedInstallIsValid(
+        if !visionInstaller.preparedInstallIsValid(
             textModelDirectory: textModelDirectory) {
+            // A prepared pack that no longer passes (its checkpoint or files
+            // changed meanwhile) must not keep offering Activate.
+            clearStaleReadyToActivate()
+        } else {
             let output = try? VisionPackLocation.companionURL(
                 forTextModel: textModelDirectory)
             // A pack that failed to activate must not be re-offered for
@@ -2108,6 +2117,12 @@ public final class AppModel {
                 : .insufficientSpace(requirement)
         } catch {
             visionInstallReadiness = .failed("\(error)")
+        }
+    }
+
+    private func clearStaleReadyToActivate() {
+        if case .readyToActivate = visionInstallState {
+            visionInstallState = .idle
         }
     }
 

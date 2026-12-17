@@ -174,11 +174,15 @@ public final class RepackVisionPackInstallerClient: AppVisionPackInstallerClient
     }
 
     public func preparedInstallIsValid(textModelDirectory: URL) -> Bool {
+        let textModelDirectory = textModelDirectory.standardizedFileURL
         guard let output = try? VisionPackLocation.companionURL(
             forTextModel: textModelDirectory) else { return false }
+        let pack = Self.resolved(descriptor, forTextModel: textModelDirectory)
         return RemoteVisionPackInstaller.preparedInstallIsValid(
             outputDirectory: output.path,
-            textModelDirectory: textModelDirectory.path)
+            textModelDirectory: textModelDirectory.path,
+            repoID: pack.repoID,
+            requestedRevision: pack.revision)
     }
 
     public func activatePreparedInstall(

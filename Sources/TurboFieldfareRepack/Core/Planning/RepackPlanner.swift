@@ -238,9 +238,19 @@ enum RepackPlanner {
             throw RepackError.configurationInvalid(
                 detail: "expected \(expected.bytes) vision bytes, found \(sourceBytes)")
         }
-        if kind == .inkling2, let other = tensors.first(where: { $0.dtype != .bf16 }) {
+        if kind != .gemma4, let other = tensors.first(where: { $0.dtype != .bf16 }) {
             throw RepackError.configurationInvalid(
-                detail: "Inkling vision tensor \(other.name) is not BF16")
+                detail: "vision tensor \(other.name) is not BF16")
+        }
+        // Names, data types and shapes as in the pinned revision, not only
+        // their count and total size.
+        if kind == .qwen36 {
+            let layout = QwenVisionPackIdentity.layoutSHA256(of: tensors)
+            guard layout == QwenVisionPackIdentity.layoutSHA256 else {
+                throw RepackError.configurationInvalid(
+                    detail: "Qwen 3.6 vision tensors differ from the pinned revision "
+                        + "(layout sha256 \(layout))")
+            }
         }
 
         let ordered = tensors.sorted { expected.key($0.name) < expected.key($1.name) }
@@ -296,6 +306,14 @@ enum RepackPlanner {
             return VisionExpectation(
                 selects: { $0.hasPrefix(inklingVisionPrefix) }, count: 422,
                 bytes: 636_512_256, key: inklingVisionExecutionKey)
+        case .qwen36:
+            // mlx-community/Qwen3.6-35B-A3B-4bit: the tower in BF16, in shard 1
+            // between text tensors.
+            return VisionExpectation(
+                selects: { $0.hasPrefix(QwenVisionPackIdentity.tensorPrefix) },
+                count: QwenVisionPackIdentity.tensorCount,
+                bytes: QwenVisionPackIdentity.sourceBytes,
+                key: QwenVisionPackIdentity.executionKey)
         }
     }
 

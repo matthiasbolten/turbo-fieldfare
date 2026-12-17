@@ -8,7 +8,10 @@ final class MockVisionPackInstallerClient: AppVisionPackInstallerClient, Sendabl
     let requirement: AppModelInstallRequirement
     let events: [AppModelInstallEvent]
     let holdOpen: Bool
-    let preparedValid: Bool
+    private let prepared: Mutex<Bool>
+    var preparedValid: Bool { prepared.withLock { $0 } }
+    /// A prepared pack that stops passing, as when its checkpoint changes.
+    func setPreparedValid(_ valid: Bool) { prepared.withLock { $0 = valid } }
     let activationError: RepackError?
     /// Fractions the activation reports before it finishes, with a pause after
     /// each so a cancel can land mid-verification.
@@ -34,7 +37,7 @@ final class MockVisionPackInstallerClient: AppVisionPackInstallerClient, Sendabl
         self.requirement = requirement
         self.events = events
         self.holdOpen = holdOpen
-        self.preparedValid = preparedValid
+        self.prepared = Mutex(preparedValid)
         self.activationError = activationError
         self.activationProgress = activationProgress
     }

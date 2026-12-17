@@ -80,12 +80,28 @@ public struct AppModelInstallDescriptor: Equatable, Sendable, Identifiable {
         rangeStagingBytes: UInt64(RemoteChunkPolicy.defaultBytes),
         reserveBytes: 1_073_741_824)
 
+    /// The Qwen 3.6 image pack: the 333 BF16 tower tensors of the pinned
+    /// checkpoint, kept as they are. Image input itself follows in a later
+    /// phase (docs/QWEN36_VISION_PLAN.md). The tower lies between text
+    /// tensors in shard 1, so the coalesced ranges fetch 1,137,999,008 bytes
+    /// (measured install, 17.12.); 4 MiB more covers the metadata.
+    public static let qwenVisionCompanion = AppModelInstallDescriptor(
+        displayName: "Qwen3.6 Image Support",
+        repoID: "mlx-community/Qwen3.6-35B-A3B-4bit",
+        revision: "38740b847e4cb78f352aba30aa41c76e08e6eb46",
+        sourceIndexSHA256: "0b28df60e33753a14e816d3b31577ae2c93884c58430a4a6de6ae9ea483842ea",
+        approximateDownloadBytes: 1_137_999_008 + 4_194_304,
+        installedBytes: 896_600_320 + 4_194_304,
+        rangeStagingBytes: UInt64(RemoteChunkPolicy.defaultBytes),
+        reserveBytes: 1_073_741_824)
+
     /// The image pack of a family, if it has one.
     public static func visionCompanion(for family: ModelFamily) -> AppModelInstallDescriptor? {
         switch family {
         case .gemma4: return .visionCompanion
         case .inkling2: return .inklingVisionCompanion
-        case .qwen36, .qwen4: return nil
+        case .qwen36: return .qwenVisionCompanion
+        case .qwen4: return nil
         }
     }
 

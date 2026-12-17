@@ -144,6 +144,22 @@ enum Safetensors {
                                         shape: shapeU64,
                                         absoluteOffset: abs, sizeBytes: size))
         }
+        // Each interval is checked above on its own; two tensors sharing bytes
+        // would let a header keep every expected name, dtype and shape while
+        // the download plan fetches fewer bytes than the payload it declares.
+        var previousEnd = payloadBase
+        var previousName = ""
+        for tensor in tensors.sorted(by: {
+            ($0.absoluteOffset, $0.sizeBytes) < ($1.absoluteOffset, $1.sizeBytes)
+        }) where tensor.sizeBytes > 0 {
+            guard tensor.absoluteOffset >= previousEnd else {
+                throw RepackError.safetensorsHeaderInvalid(
+                    path: path,
+                    detail: "entry for \(tensor.name) overlaps \(previousName)")
+            }
+            previousEnd = tensor.absoluteOffset + tensor.sizeBytes
+            previousName = tensor.name
+        }
         return Header(path: path, payloadBaseOffset: payloadBase, tensors: tensors)
     }
 

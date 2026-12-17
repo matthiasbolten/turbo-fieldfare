@@ -673,6 +673,12 @@ extension AppModel {
             document = ConversationDocument.load(
                 opened, directory: await store.directoryURL(for: id))
             if document.turns.contains(where: { !$0.images.isEmpty }) {
+                // A model whose pack installs before its runtime takes images
+                // (Qwen 3.6) must stop here too, before the service is asked.
+                guard visionRuntimeEnabled else {
+                    return .replayNotStarted(id: id, error: .conversationRestoreFailed(
+                        "image input is not available for this model"))
+                }
                 recheckVisionPackAtCurrentLocation()
                 guard isVisionPackInstalled else {
                     let directory = URL(

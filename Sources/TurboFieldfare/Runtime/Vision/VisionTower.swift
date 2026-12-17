@@ -124,6 +124,10 @@ extension ModelFamily {
     /// missing.
     public var supportsImageInput: Bool { self == .gemma4 || self == .inkling2 }
 
+    /// Whether the family has an image pack to install. Qwen 3.6 has one
+    /// before its runtime takes images (docs/QWEN36_VISION_PLAN.md, phase 1).
+    public var hasVisionPack: Bool { supportsImageInput || self == .qwen36 }
+
     /// The feature layout of the family's tower.
     public var visionFeatureLayout: VisionFeatureLayout? {
         switch self {

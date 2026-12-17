@@ -9,6 +9,9 @@ public struct ExistingModelCandidate: Identifiable, Equatable, Sendable {
     public let visionStatus: AppVisionPackInstallationStatus
     /// False for a model family that has no vision pack to look for.
     public let supportsImages: Bool
+    /// False for a family whose pack can be installed before its runtime
+    /// takes images (Qwen 3.6 for now).
+    public var imageInputAvailable = true
     public var canSelect: Bool { textStatus == .complete }
 
     public var textSummary: String {
@@ -21,6 +24,15 @@ public struct ExistingModelCandidate: Identifiable, Equatable, Sendable {
 
     public var visionSummary: String {
         guard supportsImages else { return "Text only — image input is available for Gemma 4 and Inkling 2" }
+        guard imageInputAvailable else {
+            let later = "image input for this model follows in a later version"
+            return switch visionStatus {
+            case .complete: "Vision pack ready — \(later)"
+            case .missing: "Text only — no matching vision pack found; \(later)"
+            case .partial(let reason): "Text only — vision pack is invalid or incompatible: \(reason)"
+            case .unsupportedLayout: "Text only — this folder name cannot locate a vision pack"
+            }
+        }
         return switch visionStatus {
         case .complete: "Image support ready"
         case .missing: "Text only — no matching vision pack found"
@@ -78,6 +90,7 @@ public enum ExistingModelSelection {
                                       textStatus: AppModelInstallationProbe.status(at: textURL),
                                       visionURL: try VisionPackLocation.companionURL(forTextModel: textURL),
                                       visionStatus: AppVisionPackInstallationProbe.status(at: textURL),
-                                      supportsImages: family.supportsImageInput)
+                                      supportsImages: family.hasVisionPack,
+                                      imageInputAvailable: family.supportsImageInput)
     }
 }

@@ -241,8 +241,8 @@ und `smart_resize`:
   - Pack und Installation: `GTurboVisionFormatV1` (Artefaktarten),
     `VisionCompanionKind`, `RepackPlanner` (erwartete Tensoren),
     `VisionPackWriter` und `RemoteVisionPackInstaller`
-    (Prozessor-Metadaten), `AppModelInstallDescriptor` (gibt für Qwen `nil`
-    zurück). `RepackVisionPackInstallerClient` und
+    (Prozessor-Metadaten), `AppModelInstallDescriptor` (gab für Qwen vor
+    Phase 1 `nil` zurück). `RepackVisionPackInstallerClient` und
     `ExistingModelSelection` delegieren die Familienwahl schon weitgehend;
     dort sind Integration und Meldungen zu prüfen.
   - Laufzeit: `VisionTower` (Öffnen, Fähigkeit, Feature-Layout),
@@ -505,6 +505,126 @@ Grenzen; das fängt der Toy-Tower am Patch-Embed ab.
   Picker (die Freischaltung der Bildeingabe folgt in Phase 5).
 - Tests: Format, Ablehnung eines fremden, ungültigen oder abgeschnittenen
   Packs, Wiederaufnahme nach Abbruch.
+
+**Stand (17.12., erledigt):**
+
+- Artefakttyp `qwen36_vision_companion`; `VisionCompanionKind.qwen36` folgt
+  aus `arch.family` = `qwen36`. Writer (`--vision-source`), Remote-Installer
+  und Verifier unterstützen ihn analog zum Inkling-2-Pack.
+- Der Planner nimmt genau die 333 BF16-Tensoren unter `vision_tower.*`
+  (893.142.496 Byte) und prüft Namen, Datentypen und Formen über einen
+  festen Hash (`QwenVisionPackIdentity.layoutSHA256`, eine Zeile
+  `name|dtype|form` je Tensor, nach Namen sortiert). Reihenfolge:
+  Patch-Embed, Positionstabelle, Blöcke nach Nummer, Merger.
+  `vision_weights.bin` umfasst mit 16-KiB-Ausrichtung 896.600.320 Byte; sein
+  SHA-256 (`b563946f…`) ist aus den Tower-Tensoren aus Phase 0 berechnet
+  und fest hinterlegt. Writer und Remote-Installer verwerfen andere
+  Gewichte, bevor das Pack entsteht. Der Installer verwirft dabei die
+  gespeicherten Abschnitte und legt die Gewichtedatei neu an, weil Kopien nur
+  Tensorbereiche schreiben und ein Schaden in der Ausrichtungslücke sonst
+  jeden weiteren Download überdauern würde. Vorhandene Manifest- und
+  Quittungsdateien im Teilverzeichnis entfernt er ebenfalls; die
+  Prozessor-Datei bleibt und wird beim Fortsetzen neu geschrieben. Den
+  Commit prüft der Remote-Installer für Qwen gleich nach dem Auflösen der
+  Revision, vor Checkpoint und Download.
+- Der Verifier prüft die Metadaten eines Qwen-Packs auch ohne Hash der
+  Gewichte (`QwenVisionPackIdentity.validate`): Quelle (Repo, Revision,
+  Index), genau 333 Regionen mit dem Namenspräfix `vision_tower.` und
+  ausschließlich Zeichen aus `[a-z0-9_.]`, jeweils in der festgelegten
+  Reihenfolge mit Namen, Offset, Größe, Datentyp und Form (fester Hash
+  `regionsSHA256`; Anzahl und Namensschema verhindern,
+  dass ein Name mit `|` oder Zeilenumbruch mehrere Regionen vortäuscht),
+  den festen Gewichte-Eintrag und die festen Bytes von
+  `processor_config.json`. Für alle Familien muss `processorConfigSha256`
+  dem Dateieintrag entsprechen, und die Summe der Dateigrößen darf nicht
+  überlaufen. Der lokale Writer verlangt für Qwen die festgelegte Revision
+  und prüft das Manifest, bevor er das Pack veröffentlicht.
+- Bereitschaftsprüfung und Aktivierung verwenden dieselbe
+  Herkunftsprüfung: Repo und angeforderte Revision des Checkpoints müssen
+  zur Installation passen, Repo, Commit und Index des Checkpoints zum
+  vorbereiteten Pack. Die App prüft die Bereitschaft standardmäßig ohne
+  erneutes Hashen der Gewichte; das Vorbereiten hasht sie, die Aktivierung
+  prüft sie vollständig. Besteht ein vorbereitetes Pack die Prüfung nicht
+  mehr, nimmt die App „Aktivieren“ zurück.
+- Gemeinsamer Installationscode, alle drei Familien: Der
+  Safetensors-Parser lehnt Tensoren ab, deren Bereiche sich überlappen
+  (sonst könnte ein Header mit richtigen Namen und Formen weniger Bytes
+  anfordern als er verspricht, und der Range-Planer bräche mit einem
+  Unterlauf ab); der Range-Planer summiert mit Überlaufschutz. Writer,
+  Remote-Installer und Aktivierung lehnen ein Pack-Verzeichnis ab, das das
+  Textmodell ist, es enthält oder in ihm liegt, auch über Symlinks oder
+  andere Groß-/Kleinschreibung; `--overwrite` könnte sonst das Textmodell
+  ersetzen.
+- `processor_config.json` entsteht aus `config.json` (ganze `vision_config`
+  und Bild-Token-IDs) und `preprocessor_config.json` (Patch, Merge,
+  Mittelwerte und Standardabweichungen, Pixelgrenzen als `size` oder
+  `min_pixels`/`max_pixels`; falls vorhanden `do_resize`, `do_rescale`,
+  `do_normalize`, `do_convert_rgb`, `rescale_factor`, `resample`
+  (bikubisch), `image_processor_type` und `processor_class`). Geschrieben wird ein festes
+  JSON mit den Werten, die die Laufzeit braucht: Grenzen 65.536 bis
+  1.048.576 Pixel, Faktor 32, maximales Seitenverhältnis 200:1, bikubisch
+  mit Antialiasing, `(x − 127,5)/127,5`, Weiß als Hintergrund, Token-IDs,
+  θ, ε. Die 1.272 Byte (SHA-256 `fe1b04ec…`) stehen als Text im Code, damit
+  eine andere Foundation-Version, die Zahlen anders schreibt (`1e-06` statt
+  `9.9999999999999995e-07`), das Pack nicht ungültig macht; ein Test
+  zeigt, dass sie dieselben Werte enthalten wie das geprüfte Objekt. Der
+  Remote-Installer holt `preprocessor_config.json` am aufgelösten Commit.
+- App: `ModelFamily.hasVisionPack` ist für Qwen 3.6 wahr,
+  `supportsImageInput` bleibt falsch. Download und Aktivieren des Packs
+  hängen an `hasVisionPack`, die Bildeingabe an `supportsImageInput`. Der
+  Inspector sagt, dass die Bildeingabe später folgt, und bietet die
+  Installation nur an, wenn sie tatsächlich möglich ist; der Picker meldet „Vision pack
+  ready — image input for this model follows in a later version“. Die
+  Bildeingabe bleibt in App, CLI und Server gesperrt; ein gespeichertes
+  Gespräch mit Bildern wird für Qwen abgelehnt, bevor der Dienst etwas
+  wiederherstellt.
+- Tests (`QwenVisionCompanionPlanTests.swift`): Reihenfolge und Größen,
+  fehlende Tensoren, falscher Datentyp und transponierte Tensoren, fremde
+  Gewichte; Prozessor-Metadaten kanonisch, beide Schreibweisen der Grenzen,
+  geänderte `vision_config`, Token-IDs und Vorverarbeitung, anderer
+  Prozessor oder andere Skalierung; Verifier mit Qwen-Pack neben Gemma-
+  oder Inkling-Textmodell, Gemma- oder Inkling-Pack neben Qwen-Textmodell,
+  fremde, abgeschnittene oder falsche Gewichte (mit Hash), vertauschte
+  Namen gleich großer Tensoren, zwei zu einer verschmolzene Regionen mit
+  gleichem Fingerabdruck, fehlende Region, leeres JSON-Objekt in
+  `processor_config.json`,
+  andere Revision, falsche Prozessor-Bindung, unlesbares Manifest; feste
+  Prozessor-Bytes (Größe, Hash, Inhalt); Neustart nach falschen Gewichten
+  (Liste der abgeschlossenen Abschnitte danach leer, Gewichtedatei
+  genullt, Manifest und Quittung entfernt); Pack-Verzeichnis gleich, in,
+  um, per Symlink oder in anderer Schreibung auf dem Textmodell
+  (`VisionPackDirectoryGuardTests`); überlappende Tensoren
+  (`SafetensorsHostileHeaderTests`).
+  Dazu Bereitschaftsprüfung und Aktivieren bei fremdem Repo (beim Aufrufer
+  oder im Pack), anderer angeforderter Revision, anderem Commit oder Index
+  (`VisionPackPrepareActivationTests`) und in der App, dass Download und
+  Aktivieren für Qwen angeboten werden, die Bildeingabe aber auch mit
+  installiertem Pack gesperrt bleibt, während dasselbe Pack sie für Gemma
+  öffnet, und dass „Aktivieren“ verschwindet, wenn das vorbereitete Pack
+  die Prüfung nicht mehr besteht (`AppVisionPackLayoutProbeTests`). Nur mit
+  der echten Installation bzw. im Review geprüft: Abbruch und
+  Wiederaufnahme, die Revisionsprüfungen von lokalem Writer und
+  Remote-Installer (brauchen die echte Quelle) und die Sperre beim
+  Wiederherstellen gespeicherter Gespräche.
+- Echte Installation (`TurboFieldfareRepack --vision-output
+  scratch/qwen36.vision.gturbo --text-model scratch/qwen36.gturbo`): Die
+  `preprocessor_config.json` der Revision nennt die Grenzen als `size` und
+  besteht die Prüfung. Der Tower liegt zwischen Text-Tensoren, deshalb
+  holen die zusammengefassten Abschnitte 1.137.999.008 Byte (1,1 GiB) statt
+  852 MiB. Nach 50 s mit `SIGINT` abgebrochen (25 Abschnitte gespeichert),
+  mit `--resume` in 12 s fertig. Dabei entfiel der erneute Download von
+  975,1 MiB. Der maximale Speicherbedarf lag bei 34 MB. Der SHA-256-Hash von
+  `vision_weights.bin` entspricht dem fest hinterlegten Wert;
+  `--verify-vision-install` besteht.
+- Abgelehnt (`--verify-vision-install`): Qwen-Pack neben Gemma- oder
+  Inkling-Textmodell, Gemma-Pack neben Qwen-Textmodell, ein gekipptes Bit in
+  den Gewichten, um 16 KiB gekürzte Gewichte, geänderte
+  `processor_config.json` (an einem APFS-Klon, das Original blieb
+  unverändert). Nach den Nachbesserungen aus drei Codex-Reviews bestehen
+  das echte Qwen-Pack sowie die Gemma- und Inkling-Packs die strengere
+  Prüfung mit vollem Hash.
+- App-Deskriptor: Download 1.137.999.008 Byte plus 4 MiB Metadaten,
+  Installation 896.600.320 Byte plus 4 MiB.
 
 ### Phase 2 – Encoder
 

@@ -6,8 +6,10 @@ package enum GTurboVisionFormatV1 {
     /// The Inkling 2 tower. Same layout and checks; the kind keeps a pack
     /// from being opened by the other family's runtime.
     package static let inkling2ArtifactKind = "inkling2_vision_companion"
+    /// The Qwen 3.6 tower, likewise.
+    package static let qwen36ArtifactKind = "qwen36_vision_companion"
     package static let supportedArtifactKinds: Set<String> = [
-        artifactKind, inkling2ArtifactKind,
+        artifactKind, inkling2ArtifactKind, qwen36ArtifactKind,
     ]
     package static let versionMajor = 1
     package static let versionMinor = 0

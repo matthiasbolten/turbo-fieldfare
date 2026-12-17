@@ -34,6 +34,9 @@ public enum VisionPackWriter {
         options: VisionPackWriteOptions,
         audit: RepackAudit = RepackAudit()
     ) throws -> VisionPackWriteResult {
+        try VisionPackDirectoryGuard.checkSeparate(
+            textModelDirectory: options.textModelDirectory,
+            outputDirectory: options.outputDirectory)
         let meta = try IndexLoader.load(snapshotDir: options.inputDirectory)
         // The text model decides the family; the source must be that
         // family's pinned checkpoint.
@@ -44,6 +47,13 @@ public enum VisionPackWriter {
                 path: meta.indexPath, sha256: meta.indexSha256Hex)
         }
         let modelID = kind.source.repoID
+        // The Qwen pack is pinned to one revision; any other would write a
+        // pack its own verifier refuses, possibly over a working one.
+        guard kind != .qwen36 || options.sourceRevision == kind.source.revision else {
+            throw RepackError.configurationInvalid(
+                detail: "Qwen 3.6 image pack must name revision \(kind.source.revision), "
+                    + "not \(options.sourceRevision)")
+        }
 
         var headers: [Safetensors.Header] = []
         for filename in meta.shardFilenames {
@@ -76,6 +86,11 @@ public enum VisionPackWriter {
                 followCallerSymlink: true)
         case .inkling2:
             processorData = try InklingVisionProcessorConfig.data(sourceConfigPath: meta.configPath)
+        case .qwen36:
+            processorData = try QwenVisionProcessorConfig.data(
+                sourceConfigPath: meta.configPath,
+                preprocessorPath: (options.inputDirectory as NSString)
+                    .appendingPathComponent(QwenVisionProcessorConfig.sourceFile))
         }
         let processorSHA = Sha256Stream.hash(data: processorData)
 
@@ -143,6 +158,9 @@ public enum VisionPackWriter {
 
             let weightsSHA = try WriterCore.hashEntireFile(
                 path: weightsPath, size: plan.weightsFileSize, audit: audit)
+            if kind == .qwen36 {
+                try QwenVisionPackIdentity.checkWeights(size: plan.weightsFileSize, sha256: weightsSHA)
+            }
             let files = [
                 GTurboVisionFormatV1.weightsFile: GTurboManifestFileV1(
                     size: plan.weightsFileSize, sha256: weightsSHA),
@@ -174,6 +192,10 @@ public enum VisionPackWriter {
                 compatibleTextManifestSha256: textManifestSHA,
                 files: files,
                 tensors: tensors)
+            if kind == .qwen36 {
+                // Checked before anything is published.
+                try QwenVisionPackIdentity.validate(manifest: manifest)
+            }
             let manifestData = try GTurboVisionManifestCodec.encode(manifest)
             let manifestPath = (partial as NSString)
                 .appendingPathComponent(GTurboVisionFormatV1.manifestFile)

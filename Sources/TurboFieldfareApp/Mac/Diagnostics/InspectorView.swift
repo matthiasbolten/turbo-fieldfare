@@ -31,7 +31,7 @@ struct InspectorView: View {
     /// image support is discoverable before the larger download starts.
      private var showsVisionSection: Bool {
         VisionSectionVisibility.shows(
-            visionRuntimeEnabled: model.visionRuntimeEnabled,
+            visionRuntimeEnabled: model.visionPackSupported,
             visionRuntimeSupported: model.isVisionRuntimeSupported,
             isModelInstalled: model.isModelInstalled,
             isVisionPackInstalled: model.isVisionPackInstalled,
@@ -75,6 +75,14 @@ struct InspectorView: View {
                         .foregroundStyle(.secondary)
                 }
             }
+            if model.isVisionRuntimeSupported && !model.visionRuntimeEnabled {
+                Text(model.canInstallVisionPack
+                     ? "Image input for this model follows in a later version; "
+                        + "the pack can be installed now."
+                     : "Image input for this model follows in a later version.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
             if !model.isVisionRuntimeSupported {
                 Text("Image support requires an M2 or newer Mac. "
                     + "Text generation remains available on this Mac.")
@@ -113,8 +121,8 @@ struct InspectorView: View {
                     + "Your prompt, images, and transcript are kept.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-            } else if !model.isVisionPackInstalled && model.loadState.isReady {
-                Text("Unload the model before preparing image support.")
+            } else if case .readyToActivate = model.visionInstallState, model.loadState.isReady {
+                Text("Unload the model before activating image support.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else if model.isVisionPackInstalled && model.loadState.isReady {

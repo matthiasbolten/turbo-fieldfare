@@ -4,6 +4,8 @@ import TurboFieldfareFormat
 
 public struct VisionPackVerification: Sendable, Equatable {
     public let manifestSha256: String
+    /// The source repository the pack names.
+    public let modelID: String
     public let weightsBytes: UInt64
     public let sourceRevision: String
     public let sourceIndexSha256: String
@@ -80,6 +82,18 @@ public enum VisionPackVerifier {
                 detail: "vision companion is \(manifest.artifactKind), which does not "
                     + "fit the \(textManifest.arch.family ?? "gemma4") text model")
         }
+        // The processor hash the runtime checks must be the file's own.
+        guard let processorEntry = manifest.files[GTurboVisionFormatV1.processorFile],
+              manifest.processorConfigSha256.lowercased() == processorEntry.sha256.lowercased(),
+              processorEntry.size <= GTurboVisionFormatV1.metadataMaxBytes else {
+            throw RepackError.configurationInvalid(
+                detail: "vision manifest processor binding mismatch")
+        }
+        if kind == .qwen36 {
+            // Only the pinned tower, laid out and described as the installer
+            // writes it from that revision.
+            try QwenVisionPackIdentity.validate(manifest: manifest)
+        }
         let textManifestSHA = hash(textManifestData)
         guard manifest.compatibleTextManifestSha256.lowercased() == textManifestSHA,
               receipt.compatibleTextManifestSha256.lowercased() == textManifestSHA else {
@@ -106,9 +120,13 @@ public enum VisionPackVerifier {
                 detail: "vision companion receipt source binding mismatch")
         }
 
-        let totalBytes = manifest.files.reduce(UInt64(0)) { total, entry in
-            verifyWeights || entry.key != GTurboVisionFormatV1.weightsFile
-                ? total + entry.value.size : total
+        let totalBytes = try manifest.files.reduce(UInt64(0)) { total, entry in
+            guard verifyWeights || entry.key != GTurboVisionFormatV1.weightsFile else { return total }
+            let (sum, overflow) = total.addingReportingOverflow(entry.value.size)
+            guard !overflow else {
+                throw RepackError.configurationInvalid(detail: "vision manifest file sizes overflow")
+            }
+            return sum
         }
         var hashedBytes: UInt64 = 0
         for (relativePath, expected) in manifest.files {
@@ -147,6 +165,7 @@ public enum VisionPackVerifier {
         }
         return VisionPackVerification(
             manifestSha256: manifestSHA,
+            modelID: manifest.modelID,
             weightsBytes: manifest.files[GTurboVisionFormatV1.weightsFile]!.size,
             sourceRevision: manifest.sourceRevision,
             sourceIndexSha256: manifest.sourceIndexSha256,

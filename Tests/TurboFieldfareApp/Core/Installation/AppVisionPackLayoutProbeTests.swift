@@ -81,6 +81,81 @@ import Testing
                 "unsupported hardware started companion activation")
     }
 
+    /// Qwen 3.6 offers its pack before its runtime takes images: the pack
+    /// section is shown, image input is not available.
+    @MainActor
+    @Test func qwenOffersThePackButNotImageInput() throws {
+        let model = try makeCompleteModelInstall("qwen-pack-gating")
+        defer { try? FileManager.default.removeItem(at: model) }
+        let manifestURL = model.appendingPathComponent("manifest.json")
+        var json = try #require(JSONSerialization.jsonObject(
+            with: Data(contentsOf: manifestURL)) as? [String: Any])
+        var arch = try #require(json["arch"] as? [String: Any])
+        arch["family"] = "qwen36"
+        json["arch"] = arch
+        try JSONSerialization.data(withJSONObject: json).write(to: manifestURL)
+        let installer = MockVisionPackInstallerClient(events: [.checking])
+        let app = AppModel(modelDirectory: model, visionInstaller: installer,
+                           visionRuntimeSupported: true)
+
+        #expect(app.activeFamily == .qwen36)
+        #expect(app.visionPackSupported)
+        #expect(!app.visionRuntimeEnabled)
+        #expect(!app.isImageInputAvailable)
+        // The Gemma-shaped fixture is not a complete Qwen text install, so
+        // the probe result is replaced; what is checked is that download and
+        // activation follow the pack, not the image runtime.
+        app.installationStatus = .complete
+        app.refreshVisionInstallReadiness()
+        #expect(app.canInstallVisionPack, "the Qwen pack was not offered for download")
+        app.visionInstallState = .readyToActivate(model)
+        #expect(app.canActivateVisionPack, "a prepared Qwen pack could not be activated")
+        #expect(!app.isImageInputAvailable)
+        // With the pack installed, image input still waits for the runtime.
+        app.visionInstallationStatus = .complete
+        #expect(app.isVisionPackInstalled)
+        #expect(!app.isImageInputAvailable, "Qwen image input opened with its pack installed")
+    }
+
+    /// The same installed pack opens image input for Gemma, so the Qwen
+    /// case above fails on the runtime gate and nothing else.
+    @MainActor
+    @Test func gemmaWithItsPackInstalledTakesImages() throws {
+        let model = try makeCompleteModelInstall("gemma-pack-gating")
+        defer { try? FileManager.default.removeItem(at: model) }
+        let app = AppModel(modelDirectory: model,
+                           visionInstaller: MockVisionPackInstallerClient(events: [.checking]),
+                           visionRuntimeSupported: true)
+        app.visionInstallationStatus = .complete
+        #expect(app.isImageInputAvailable)
+    }
+
+    /// A prepared pack that stops passing its check (its checkpoint or files
+    /// changed while the app was in the background) no longer offers
+    /// Activate.
+    @MainActor
+    @Test func aprepareThatNoLongerPassesWithdrawsActivate() throws {
+        let model = try makeCompleteModelInstall("stale-ready")
+        defer { try? FileManager.default.removeItem(at: model) }
+        let installer = MockVisionPackInstallerClient(events: [.checking], preparedValid: true)
+        let app = AppModel(modelDirectory: model, visionInstaller: installer,
+                           visionRuntimeSupported: true)
+        app.refreshVisionInstallReadiness()
+        guard case .readyToActivate = app.visionInstallState else {
+            Issue.record("a valid prepared pack was not offered for activation")
+            return
+        }
+        #expect(app.canActivateVisionPack)
+
+        installer.setPreparedValid(false)
+        app.refreshVisionInstallReadiness()
+
+        #expect(!app.canActivateVisionPack)
+        if case .readyToActivate = app.visionInstallState {
+            Issue.record("Activate stayed offered for a pack that no longer passes")
+        }
+    }
+
     private static func makeTemporaryDirectory() throws -> URL {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("vision-layout-probe-\(UUID().uuidString)",
