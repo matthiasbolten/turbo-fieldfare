@@ -219,6 +219,18 @@ import Testing
         #expect(try data(preprocessor: bicubic) == first)
     }
 
+    /// The runtime checks packs against `GTurboQwenVisionPinsV1`; those pins
+    /// must name the source the installer pins and the bytes it writes.
+    @Test func runtimePinsMatchTheInstaller() throws {
+        let source = SupportedModelSource.qwen36
+        #expect(GTurboQwenVisionPinsV1.repoID == source.repoID)
+        #expect(GTurboQwenVisionPinsV1.revision == source.revision)
+        #expect(GTurboQwenVisionPinsV1.sourceIndexSHA256 == source.sourceIndexSHA256)
+        let canonical = try QwenVisionProcessorConfig.canonicalData()
+        #expect(UInt64(canonical.count) == GTurboQwenVisionPinsV1.processorBytes)
+        #expect(QwenVisionPackIdentity.sha256(canonical) == GTurboQwenVisionPinsV1.processorSHA256)
+    }
+
     @Test func rejectsAChangedVisionConfig() {
         defer { try? FileManager.default.removeItem(at: dir) }
         for (key, value) in [("depth", 28), ("hidden_act", "gelu"),

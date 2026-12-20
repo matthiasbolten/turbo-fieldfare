@@ -142,6 +142,7 @@ let package = Package(
                 .copy("Tokenization/Fixtures"),
                 .copy("Runtime/Vision/Fixtures/images"),
                 .copy("Runtime/Vision/Fixtures/Inkling2"),
+                .copy("Runtime/Vision/Fixtures/Qwen36"),
             ]
         ),
         .testTarget(

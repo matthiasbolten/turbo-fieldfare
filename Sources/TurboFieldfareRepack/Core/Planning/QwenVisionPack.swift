@@ -6,23 +6,17 @@ import TurboFieldfareFormat
 /// tower fetched and checked in phase 0 (`Scripts/qwen36`,
 /// docs/QWEN36_VISION_PLAN.md).
 package enum QwenVisionPackIdentity {
-    package static let tensorPrefix = "vision_tower."
-    package static let tensorCount = 333
+    package static let tensorPrefix = GTurboQwenVisionPinsV1.tensorPrefix
+    package static let tensorCount = GTurboQwenVisionPinsV1.tensorCount
     package static let sourceBytes: UInt64 = 893_142_496
     /// SHA-256 of one line `name|dtype|d0,d1,...\n` per tensor, sorted by
     /// name: binds names, data types and shapes, and with them every size.
     package static let layoutSHA256 =
         "a8aa97ce400e4472e644c89f366ec993b51799a88c3229b02acd42ec4c980f76"
-    /// `vision_weights.bin` as the planner lays it out (execution order,
-    /// 16 KiB alignment, zero padding).
-    package static let weightsBytes: UInt64 = 896_600_320
-    package static let weightsSHA256 =
-        "b563946f1feac831382a38059fbe044e4be672e79dd3d1b87d86ac698de8c2ca"
-    /// SHA-256 of one line `position|name|offset|size|dtype|d0,d1,...\n` per
-    /// manifest region, in manifest order: binds what each byte range of
-    /// the weights means.
-    package static let regionsSHA256 =
-        "7161b7e199c49cda59b627ec09a65c9981f36a10d6507f1120594a953751c273"
+    /// The pins the runtime checks too (`GTurboQwenVisionPinsV1`).
+    package static let weightsBytes = GTurboQwenVisionPinsV1.weightsBytes
+    package static let weightsSHA256 = GTurboQwenVisionPinsV1.weightsSHA256
+    package static let regionsSHA256 = GTurboQwenVisionPinsV1.regionsSHA256
 
     /// Order of the tower: patch embedding, position table, blocks by number,
     /// merger.
@@ -42,62 +36,26 @@ package enum QwenVisionPackIdentity {
             "\(tensor.name)|\(tensor.dtype.safetensorsName)|"
                 + tensor.shape.map(String.init).joined(separator: ",") + "\n"
         }.joined()
-        var stream = Sha256Stream()
-        Data(lines.utf8).withUnsafeBytes { stream.update($0) }
-        return stream.finalizeHexString()
+        return sha256(Data(lines.utf8))
     }
 
     static func regionsSHA256(of tensors: [GTurboVisionTensorRegionV1]) -> String {
-        let lines = tensors.map { t in
-            "\(t.executionPosition)|\(t.name)|\(t.offset)|\(t.size)|\(t.dtype.rawValue)|"
-                + t.shape.map(String.init).joined(separator: ",") + "\n"
-        }.joined()
-        var stream = Sha256Stream()
-        Data(lines.utf8).withUnsafeBytes { stream.update($0) }
-        return stream.finalizeHexString()
+        sha256(GTurboQwenVisionPinsV1.regionsFingerprint(tensors))
     }
 
     /// The metadata of a Qwen 3.6 pack, without reading the weights: source
     /// identity, every region, the pinned weights entry and the canonical
-    /// processor file. Cheap, so it runs whether or not weights are hashed.
+    /// processor file. Cheap, so it runs whether or not weights are hashed;
+    /// the runtime runs the same check before it maps a pack.
     package static func validate(manifest: GTurboVisionManifestV1) throws {
-        let source = SupportedModelSource.qwen36
-        guard manifest.modelID == source.repoID,
-              manifest.sourceRevision == source.revision,
-              manifest.sourceIndexSha256.lowercased() == source.sourceIndexSHA256 else {
-            throw RepackError.configurationInvalid(
-                detail: "Qwen 3.6 image pack names another source")
-        }
-        // Count and name grammar first: the fingerprint joins fields with `|`
-        // and lines with `\n`, so a name holding either could stand for
-        // several regions and still hash the same.
-        guard manifest.tensors.count == tensorCount,
-              manifest.tensors.allSatisfy({ isPlainTensorName($0.name) }),
-              manifest.tensors.allSatisfy({ $0.quantization == nil }),
-              regionsSHA256(of: manifest.tensors) == regionsSHA256 else {
-            throw RepackError.configurationInvalid(
-                detail: "Qwen 3.6 image pack regions differ from the pinned layout")
-        }
-        guard let weights = manifest.files[GTurboVisionFormatV1.weightsFile],
-              let processor = manifest.files[GTurboVisionFormatV1.processorFile] else {
-            throw RepackError.configurationInvalid(detail: "vision manifest lists no weights")
-        }
-        try checkWeights(size: weights.size, sha256: weights.sha256)
-        let canonical = try QwenVisionProcessorConfig.canonicalData()
-        guard processor.size == UInt64(canonical.count),
-              processor.sha256.lowercased() == sha256(canonical) else {
-            throw RepackError.configurationInvalid(
-                detail: "Qwen 3.6 image pack processor_config.json is not the canonical one")
+        if let problem = GTurboQwenVisionPinsV1.metadataProblem(manifest, sha256: sha256) {
+            throw RepackError.configurationInvalid(detail: problem)
         }
     }
 
     /// `vision_tower.` followed by lowercase ASCII letters, digits, `_` and `.`.
     static func isPlainTensorName(_ name: String) -> Bool {
-        name.hasPrefix(tensorPrefix) && name.utf8.allSatisfy { byte in
-            (byte >= UInt8(ascii: "a") && byte <= UInt8(ascii: "z"))
-                || (byte >= UInt8(ascii: "0") && byte <= UInt8(ascii: "9"))
-                || byte == UInt8(ascii: "_") || byte == UInt8(ascii: ".")
-        }
+        GTurboQwenVisionPinsV1.isPlainTensorName(name)
     }
 
     static func sha256(_ data: Data) -> String {

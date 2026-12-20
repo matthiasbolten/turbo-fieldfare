@@ -159,6 +159,7 @@ public final class MetalContext: @unchecked Sendable {
         "moe": "Metal/MoE",
         "prefill": "Metal/Prefill",
         "qwen4": "Metal/Qwen4",
+        "qwen_vision": "Metal/Vision",
         "rmsnorm": "Metal/Primitives",
         "rope": "Metal/Primitives",
         "tensorops": "Metal/TensorCore",

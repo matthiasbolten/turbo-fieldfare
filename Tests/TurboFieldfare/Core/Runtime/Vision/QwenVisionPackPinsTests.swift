@@ -1,0 +1,241 @@
+import Foundation
+import Metal
+import Testing
+@testable import TurboFieldfare
+@testable import TurboFieldfareRepackCore
+import TurboFieldfareFormat
+
+/// The pinned Qwen 3.6 pack metadata (`GTurboQwenVisionPinsV1`), which the
+/// installer and the runtime both check, on the manifest the phase 1
+/// installer wrote (`Fixtures/Qwen36/pack-manifest.json`), one change at a time.
+@Suite struct QwenVisionPackPinsTests {
+    static func fixture() throws -> [String: Any] {
+        let dir = try #require(Bundle.module.url(forResource: "Qwen36", withExtension: nil))
+        let data = try Data(contentsOf: dir.appendingPathComponent("pack-manifest.json"))
+        return try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+    }
+
+    static func manifest(_ edit: (inout [String: Any]) -> Void = { _ in }) throws -> GTurboVisionManifestV1 {
+        var object = try fixture()
+        edit(&object)
+        return try GTurboVisionManifestCodec.decode(
+            try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]))
+    }
+
+    /// Swaps the names of two regions of equal size and shape.
+    static func swapNames(_ a: String, _ b: String, in object: inout [String: Any]) {
+        var tensors = object["tensors"] as! [[String: Any]]
+        let i = tensors.firstIndex { $0["name"] as? String == a }!
+        let j = tensors.firstIndex { $0["name"] as? String == b }!
+        tensors[i]["name"] = b
+        tensors[j]["name"] = a
+        object["tensors"] = tensors
+    }
+
+    private func problem(_ manifest: GTurboVisionManifestV1) -> String? {
+        GTurboQwenVisionPinsV1.metadataProblem(manifest, sha256: Sha256Verifier.hashData)
+    }
+
+    @Test func acceptsThePinnedManifest() throws {
+        let manifest = try Self.manifest()
+        #expect(manifest.tensors.count == 333)
+        #expect(problem(manifest) == nil)
+    }
+
+    @Test func refusesEachChangedField() throws {
+        let cases: [(String, String, (inout [String: Any]) -> Void)] = [
+            ("artifact kind", "not a Qwen 3.6 image pack", {
+                $0["artifactKind"] = GTurboVisionFormatV1.inkling2ArtifactKind }),
+            ("revision", "names another source", {
+                $0["sourceRevision"] = String(repeating: "a", count: 40) }),
+            ("repository", "names another source", { $0["modelID"] = "someone/Qwen3.6" }),
+            ("source index", "names another source", {
+                $0["sourceIndexSha256"] = String(repeating: "0", count: 64) }),
+            // Same sizes and shapes, so only the region fingerprint sees it.
+            ("swapped norm names", "regions differ", {
+                Self.swapNames("vision_tower.blocks.0.norm1.weight",
+                               "vision_tower.blocks.0.norm1.bias", in: &$0) }),
+            ("swapped blocks", "regions differ", {
+                Self.swapNames("vision_tower.blocks.3.attn.qkv.weight",
+                               "vision_tower.blocks.4.attn.qkv.weight", in: &$0) }),
+            ("dropped region", "regions differ", {
+                var tensors = $0["tensors"] as! [[String: Any]]
+                tensors.removeLast()
+                $0["tensors"] = tensors }),
+            ("weights hash", "weights differ", {
+                var files = $0["files"] as! [String: [String: Any]]
+                files[GTurboVisionFormatV1.weightsFile]!["sha256"] = String(repeating: "1", count: 64)
+                $0["files"] = files }),
+            ("processor hash", "processor_config.json is not the canonical one", {
+                let other = String(repeating: "2", count: 64)
+                var files = $0["files"] as! [String: [String: Any]]
+                files[GTurboVisionFormatV1.processorFile]!["sha256"] = other
+                $0["files"] = files
+                $0["processorConfigSha256"] = other }),
+        ]
+        for (label, expected, edit) in cases {
+            let found = problem(try Self.manifest(edit))
+            #expect(found?.contains(expected) == true, "\(label): \(found ?? "accepted")")
+        }
+    }
+
+    @Test func installerAndRuntimeShareThePins() throws {
+        let manifest = try Self.manifest()
+        try QwenVisionPackIdentity.validate(manifest: manifest)
+        let swapped = try Self.manifest {
+            Self.swapNames("vision_tower.blocks.0.norm1.weight", "vision_tower.blocks.0.norm1.bias", in: &$0)
+        }
+        #expect(throws: RepackError.self) { try QwenVisionPackIdentity.validate(manifest: swapped) }
+    }
+}
+
+enum QwenPackOpenInputs {
+    static let textModel = URL(fileURLWithPath: "scratch/qwen36.gturbo")
+    static var textModelExists: Bool {
+        FileManager.default.fileExists(atPath: textModel.path + "/manifest.json")
+    }
+}
+
+/// `QwenVisionPack.open` on synthetic companions bound to the installed Qwen
+/// 3.6 text model: a sparse weights file of the pinned size, the canonical
+/// processor file, the fixture manifest and a matching receipt. Needs only
+/// `scratch/qwen36.gturbo/manifest.json`; skipped without it.
+@Suite(.serialized, .enabled(if: QwenPackOpenInputs.textModelExists))
+struct QwenVisionPackOpenTests {
+    static let textModel = QwenPackOpenInputs.textModel
+
+    /// A companion in a fresh directory; `edit` changes the manifest before
+    /// the receipt is written, so the store's own checks still pass.
+    private func companion(processor: Data? = nil,
+                           _ edit: (inout [String: Any]) -> Void = { _ in }) throws -> (parent: URL, pack: URL) {
+        let parent = FileManager.default.temporaryDirectory
+            .appendingPathComponent("qwen-pack-open-\(UUID().uuidString)")
+        let root = parent.appendingPathComponent("qwen36.vision.gturbo")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+
+        let textData = try Data(contentsOf: Self.textModel.appendingPathComponent("manifest.json"))
+        let text = try GTurboManifestCodec.decode(textData)
+        let textSHA = Sha256Verifier.hashData(textData)
+        let processorData = try processor ?? QwenVisionProcessorConfig.canonicalData()
+        let processorSHA = Sha256Verifier.hashData(processorData)
+
+        var object = try QwenVisionPackPinsTests.fixture()
+        object["compatibleTextSourceSnapshotHash"] = try #require(text.sourceSnapshotHash)
+        object["compatibleTextManifestSha256"] = textSHA
+        if processor != nil {
+            var files = object["files"] as! [String: [String: Any]]
+            files[GTurboVisionFormatV1.processorFile] = ["size": processorData.count, "sha256": processorSHA]
+            object["files"] = files
+            object["processorConfigSha256"] = processorSHA
+        }
+        edit(&object)
+        let manifest = try GTurboVisionManifestCodec.decode(
+            try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]))
+        let manifestData = try GTurboVisionManifestCodec.encode(manifest)
+        let manifestSHA = Sha256Verifier.hashData(manifestData)
+
+        // Sparse: the store checks the size, not the bytes.
+        let weightsURL = root.appendingPathComponent(GTurboVisionFormatV1.weightsFile)
+        try #require(FileManager.default.createFile(atPath: weightsURL.path, contents: nil))
+        let handle = try FileHandle(forWritingTo: weightsURL)
+        try handle.truncate(atOffset: try #require(manifest.files[GTurboVisionFormatV1.weightsFile]).size)
+        try handle.close()
+        try processorData.write(to: root.appendingPathComponent(GTurboVisionFormatV1.processorFile))
+        try manifestData.write(to: root.appendingPathComponent(GTurboVisionFormatV1.manifestFile))
+        let receipt = GTurboVisionReceiptV1(
+            artifactKind: manifest.artifactKind,
+            manifestSha256: manifestSHA,
+            companionDirectoryPath: root.standardizedFileURL.path,
+            compatibleTextManifestSha256: textSHA,
+            sourceRepoID: manifest.modelID, sourceRevision: manifest.sourceRevision,
+            verificationTimestamp: "2026-12-17T00:00:00Z", toolVersion: "fixture",
+            files: [
+                GTurboVisionFormatV1.manifestFile: .init(size: UInt64(manifestData.count), sha256: manifestSHA),
+                GTurboVisionFormatV1.weightsFile: manifest.files[GTurboVisionFormatV1.weightsFile]!,
+                GTurboVisionFormatV1.processorFile: manifest.files[GTurboVisionFormatV1.processorFile]!,
+            ])
+        try GTurboVisionReceiptCodec.encode(receipt).write(
+            to: root.appendingPathComponent(GTurboVisionFormatV1.receiptFile))
+        return (parent, root)
+    }
+
+    private func openError(_ pack: URL, text: URL = textModel) -> Error? {
+        do {
+            let ctx = try MetalContext()
+            _ = try QwenVisionPack.open(textModelURL: text, context: ctx, visionPackURL: pack)
+            return nil
+        } catch {
+            return error
+        }
+    }
+
+    @Test func opensThePinnedCompanion() throws {
+        let (parent, pack) = try companion()
+        defer { try? FileManager.default.removeItem(at: parent) }
+        let opened = try QwenVisionPack.open(textModelURL: Self.textModel, context: try MetalContext(),
+                                             visionPackURL: pack)
+        #expect(opened.config == .qwen36)
+        #expect(try opened.tensor("pos_embed.weight").bytes == 2_304 * 1_152 * 2)
+    }
+
+    /// Each companion passes the store's structural checks and fails only at
+    /// the pins, with the matching reason.
+    @Test func refusesCompanionsOffThePins() throws {
+        let cases: [(String, String, Data?, (inout [String: Any]) -> Void)] = [
+            ("swapped norm names", "regions differ", nil, {
+                QwenVisionPackPinsTests.swapNames("vision_tower.blocks.0.norm1.weight",
+                                                  "vision_tower.blocks.0.norm1.bias", in: &$0) }),
+            ("other revision", "names another source", nil, {
+                $0["sourceRevision"] = String(repeating: "b", count: 40) }),
+            ("other processor file", "processor_config.json is not the canonical one",
+             Data(#"{"processor":"qwen36"}"#.utf8), { _ in }),
+        ]
+        for (label, expected, processor, edit) in cases {
+            let (parent, pack) = try companion(processor: processor, edit)
+            defer { try? FileManager.default.removeItem(at: parent) }
+            let error = openError(pack)
+            guard case .invalidMetadata(let reason)? = error as? VisionPackError else {
+                Issue.record("\(label): \(error.map { "\($0)" } ?? "opened")")
+                continue
+            }
+            #expect(reason.contains(expected), "\(label): \(reason)")
+        }
+    }
+
+    @Test func refusesAnotherFamilysPackAndTextModel() throws {
+        // A pack of another kind is refused by kind, before the pins.
+        let (parent, pack) = try companion { $0["artifactKind"] = GTurboVisionFormatV1.inkling2ArtifactKind }
+        defer { try? FileManager.default.removeItem(at: parent) }
+        let error = openError(pack)
+        #expect(error as? VisionPackError == .wrongModelFamily(
+            expected: GTurboVisionFormatV1.qwen36ArtifactKind,
+            actual: GTurboVisionFormatV1.inkling2ArtifactKind), "\(String(describing: error))")
+        // Another family's text model is refused before the pack is read.
+        for other in ["scratch/gemma4.gturbo", "scratch/inkling2.gturbo"]
+        where FileManager.default.fileExists(atPath: other + "/manifest.json") {
+            let (parent, pack) = try companion()
+            defer { try? FileManager.default.removeItem(at: parent) }
+            let error = openError(pack, text: URL(fileURLWithPath: other))
+            guard case .invalidInput(let reason)? = error as? VisionRuntimeError else {
+                Issue.record("\(other): \(String(describing: error))")
+                continue
+            }
+            #expect(reason.contains("needs a Qwen 3.6 text model"), "\(other): \(reason)")
+        }
+    }
+
+    @Test func foldedWeightNeedsThePacksShape() throws {
+        let (parent, pack) = try companion()
+        defer { try? FileManager.default.removeItem(at: parent) }
+        let ctx = try MetalContext()
+        let opened = try QwenVisionPack.open(textModelURL: Self.textModel, context: ctx, visionPackURL: pack)
+        // Same element count, other meaning: one frame of six channels.
+        var reshaped = QwenVisionConfig.qwen36
+        reshaped.temporalPatchSize = 1
+        reshaped.channels = 6
+        let encoder = try QwenVisionEncoder(context: ctx, config: reshaped)
+        #expect(throws: QwenVisionError.foreignFoldedWeight) {
+            _ = try opened.foldedPatchWeight(using: encoder)
+        }
+    }
+}

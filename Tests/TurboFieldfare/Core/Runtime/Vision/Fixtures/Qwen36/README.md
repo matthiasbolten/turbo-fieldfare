@@ -74,6 +74,12 @@ base64 little-endian float32, row-major.
     `mrope_cases`; for the 2,069-token case only rows around the image
     edges and at the absolute token indices that are multiples of 256 or
     512 (possible chunk boundaries; the runner itself chunks at most 256).
+- `pack-manifest.json`: the `manifest.json` of a Qwen 3.6 image pack as the
+  phase 1 installer wrote it from the pinned revision (333 regions, the
+  pinned weights and processor entries, bound to the installed text model).
+  The runtime's pin check (`GTurboQwenVisionPinsV1`) accepts exactly this
+  metadata; the tests change one field at a time and expect the matching
+  refusal.
 
 `Scripts/qwen36/vision_numpy_check.py` recomputes the toy patches and tower,
 the normalization of `pattern-1024x1024`, all positions, deltas and image

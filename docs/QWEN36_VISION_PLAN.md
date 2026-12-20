@@ -292,8 +292,7 @@ und `smart_resize`:
 5.24.1 mit PyTorch 2.15.0 und torchvision 0.29.2 (CPU, float32) in
 `scratch/qwen36-ref-venv`. Goldens in
 [`Tests/…/Vision/Fixtures/Qwen36`](../Tests/TurboFieldfare/Core/Runtime/Vision/Fixtures/Qwen36/README.md),
-noch nicht als Testressource in `Package.swift` eingetragen (das folgt mit
-den ersten Tests in Phase 2). Nach zwei Codex-Reviews am 17.12.
+seit Phase 2 als Testressource in `Package.swift` eingetragen. Nach zwei Codex-Reviews am 17.12.
 nachgebessert: Transparenz, Schlüsselreihenfolge in Werkzeugdeklarationen,
 Toy-Pixel, zusätzliche Fälle, gefaltete Gewichte, KV-Grenze der
 Fortsetzungen und Herkunftsprüfung.
@@ -671,6 +670,125 @@ Grenzen; das fängt der Toy-Tower am Patch-Embed ab.
     Merger, kopierte oder vertauschte Nachbarzeilen.
   - Der echte Tower gegen die Referenz aus Phase 0 mit den vier Grenzen
     des Maßstabs, sofern Pack und Referenzdaten vorhanden sind.
+
+**Stand (17.12., Encoder erledigt, `QwenVisionRuntime` folgt mit Phase 3):**
+Nach einem Codex-Review am 17.12. nachgebessert: Pin-Prüfung beim Öffnen,
+Prozessor-Datei, Tensorgrenzen, Bindung der Faltung, Konfigurations- und
+Bildgrenzen, Dispatch-Fehler, Stützstellen, Tests und dieser Abschnitt.
+
+- Eigene Kernels in `Metal/Vision/qwen_vision.metal` (`QwenVisionKernels`):
+  Faltung, Patch-Embed als FP32-GEMM, das die Pixel (C, H, W) direkt in
+  Fensterreihenfolge liest, Positionsaddition über vier vorberechnete
+  Stützstellen, QKV mit Bias und RoPE, Attention, Residual mit Bias,
+  Bias allein, Bias mit tanh-GELU. LayerNorm mit BF16-Ausgang, die lineare
+  Schicht (BF16 mal BF16, FP32-Akkumulation) und Bias mit erf-GELU für
+  den Merger sind Funktionen des Inkling-Shaders, unverändert;
+  `QwenVisionKernels` baut für sie eigene Pipelines und eigene
+  Dispatcher, die wie alle Qwen-Dispatcher einen Fehler werfen, wenn kein
+  Encoder entsteht, statt den Schritt still auszulassen. Gemma- und
+  Inkling-Shader und -Dispatcher sind nicht angefasst; neu ist nur der
+  Eintrag `qwen_vision` in `MetalContext`.
+- Attention: Gemmas 72er-Kernel rechnet mit BF16-Eingängen, auf 80
+  aufgefüllt; der Plan sieht FP32 für Q, K und V vor. Deshalb die
+  Inkling-Attention als Kopie mit Kopfgröße 72 (Online-Softmax, eine
+  Anfrage je Thread, 32 Schlüssel je Kachel).
+- Geometrie auf der CPU (`QwenPatchLayout`): Fensterreihenfolge,
+  Stützstellen und Gewichte wie Transformers 5.24.1 in FP32
+  (`_interpolation_axis_taps_weights`: Index · (Seite − 1)/(Anzahl − 1),
+  Gewichte 1 − |Abstand|, Außenprodukt Zeile vor Spalte), RoPE-Positionen
+  ab null. Die Faltung (beide Zeitscheiben in FP32 addiert, FP32
+  behalten, 3,4 MiB) entsteht beim ersten Gebrauch des Packs
+  (`QwenVisionPack.foldedPatchWeight`) und ist an Gewichte und
+  Tower-Form gebunden; der Encoder lehnt eine fremde Faltung ab.
+- Grenzen des Encoders: Konfiguration mit endlichen, positiven ε und θ und
+  Größen, deren Puffer für `maxTokens` (1.024) in die 32-Bit-Indizes der
+  Kernels passen; Bilder mit mehr als 1.024 Token, Layouts falscher Länge
+  und Tensoren außerhalb ihres Puffers (Offset, Ausrichtung, Länge) werden
+  abgelehnt, bevor etwas auf die GPU geht.
+- `QwenVisionPack` öffnet das Pack nur zu einem Qwen-3.6-Textmodell, hält
+  die Lease und prüft vor dem Abbilden dieselben festen Metadaten wie der
+  Installer (`GTurboQwenVisionPinsV1` im Format-Modul: Quelle, alle
+  333 Regionen über ihren Fingerabdruck, Gewichtseintrag, kanonische
+  Prozessor-Datei). Ein Pack mit vertauschten, gleich großen Tensoren
+  oder aus einer anderen Revision wird damit abgelehnt. Die Bytes der
+  Gewichte hasht es nicht; wie bei Gemma und Inkling gelten dafür
+  Installation, Quittung und Dateigröße. Die Prozessor-Datei liest es
+  einmal mit Längengrenze, verlangt die kanonischen Bytes und parst genau
+  diese; ganze Zahlen müssen ganzzahlig sein.
+- **Befund:** Die gemeinsame lineare Schicht liest bei K, das kein
+  Vielfaches von 64 ist, in der letzten K-Kachel bis zu 63 Werte über das
+  Zeilenende hinaus und multipliziert sie mit Nullgewichten. Innerhalb des
+  Puffers sind das die endlichen Werte der nächsten Zeile, das Ergebnis
+  ändert sich nicht. Hinter der letzten Zeile liest sie, was nach dem
+  Puffer liegt; im Toy-Tower war das einmal NaN, und 0 · NaN ist NaN.
+  Betroffen bei Qwen: fc2 (K = 4.304), im Toy-Tower K = 144 und 96. Der
+  Qwen-Encoder hängt an jeden BF16-Eingang der linearen Schicht eine
+  genullte Kachel an, und der Dispatcher lehnt einen Eingang ohne sie ab.
+  Inkling hat dieselbe Lage am Patch-Embed (K = 1.200); das ist dort
+  bisher nicht aufgefallen und nicht geändert.
+- Tests:
+  - `QwenVisionEncoderTests`, Kernels gegen Double auf den Pfaden, die der
+    Encoder nutzt: Faltung bitgenau, Patch-Embed mit Fenster-Gather,
+    Positionsaddition, RoPE mit Positionen ab null und Paaren *i*/*i*+36
+    (Zeile vor Spalte), Attention, Bias mit tanh-GELU und Bias mit
+    erf-GELU mit BF16-Ausgang (jede Variante verfehlt die Schranke der
+    anderen an über 190 der 1.344 Werte), LayerNorm mit BF16-Ausgang
+    und ε = 10⁻⁶ auf Zeilen mit Varianz um 3·10⁻⁹ (ε = 10⁻⁵ verfehlt die
+    Schranke an mehr als der Hälfte der Werte). Die Stützstellen gleichen
+    einer unabhängigen FP32-Rechnung bitgenau.
+  - Toy-Tower innerhalb von `phase2_limits`: Merger rel. RMS 0,0027,
+    Kosinus 0,999994, Zeilenfehler 0,0035 (Grenzen 0,0054, 0,99998715,
+    0,0072); Patch-Embed und Position 1,6·10⁻⁷.
+  - Eingebaute Fehler wie in `vision_numpy_check.py --mutate`, jeder an
+    der Stufe, die er zuerst ändert: Pixel in Zeilenreihenfolge, BF16-Pixel
+    und BF16-Faltung am Patch-Embed; halbe Pixel, vertauschte Achsen,
+    vertauschte Patches im Fenster nach der Merger-LayerNorm, kopierte und
+    vertauschte Nachbarzeile am Merger, während das Patch-Embed in seinen
+    Grenzen bleibt (beim Fenstertausch sind alle Zustände vor dem Merger
+    bitgleich mit dem unveränderten Lauf). Benachbarte RoPE-Paare,
+    Positionen ab eins, ε und erf in den Blöcken bleiben im Toy-Tower
+    unter den Grenzen (Phase 0); sie fängt der jeweilige Kerneltest.
+  - `QwenVisionPackPinsTests` an `Fixtures/Qwen36/pack-manifest.json`:
+    das Manifest des Installers besteht, je eine Änderung (Typ, Revision,
+    Repository, Index-Hash, vertauschte Namen, fehlende Region,
+    Gewichts-Hash, Prozessor-Hash) scheitert mit dem passenden Grund.
+    `QwenVisionPackOpenTests` öffnen synthetische Packs (dünn belegte
+    Gewichtsdatei der festen Größe) zum installierten Textmodell und
+    erwarten jeweils den bestimmten Fehler; dafür genügt
+    `scratch/qwen36.gturbo/manifest.json`.
+- Echter Tower aus dem installierten Pack gegen FP32 (`QwenVisionRealTowerTests`):
+
+  | Ausschnitt | Merger rel. RMS | min. Kosinus | max. Zeilenfehler | kleinster Abstand zur nächsten Zeile | geplante Rechnung (CPU) |
+  | --- | --- | --- | --- | --- | --- |
+  | 224×224 | 0,0076 | 0,99992 | 0,018 | 0,080 | 0,0082 / 0,99916 / 0,055 |
+  | 640×480 | 0,0127 | 0,99843 | 0,121 | 0,033 | 0,0116 / 0,99865 / 0,081 |
+  | 1280×800 | 0,0095 | 0,97667 | 0,222 | 0,020 | 0,0092 / 0,98066 / 0,207 |
+
+  Alle vier Grenzen halten (0,025, 0,95, 0,46, jede Zeile ihrer eigenen
+  Referenzzeile am ähnlichsten). Auf 640×480 liegt der größte
+  Zeilenfehler mit 0,121 über beiden Messungen aus Phase 0 (0,081
+  gefaltet, 0,104 ungefaltet); die Grenze 0,46 hält er ein. Ein zweiter
+  Lauf ergibt bitgleiche Werte (verglichen über die Bitmuster).
+- Zeit: Commit `ad29b98` mit den Änderungen dieser Phase (nicht
+  committet), Apple M3 Max mit 48 GB, macOS 26.7.3 (25G342), Swift 6.4.4.
+  Befehl `Scripts/test.sh --filter QwenVisionRealTowerTests` (Debug-Build
+  der Tests, Shader mit sicherer Mathematik), Exit-Code 0. Gemessen ohne
+  Beobachtung der Zwischenstände, aber mit 29 Befehlspuffern je Bild
+  (Einbettung, 27 Blöcke, Merger), auf deren Ende jeweils gewartet wird:
+  64 Token 64 ms, 300 Token 448 ms, 1.000 Token 3.749 ms als Summe der
+  GPU-Zeiten der Befehlspuffer; Wanduhr 79, 482 und 3.795 ms. Kein
+  Benchmark nach `docs/COMMUNITY_BENCHMARKS.md`, nur eine Messung. Die Zeit
+  wächst etwa quadratisch mit den Patches, die Attention überwiegt also.
+  Das entspricht der Inkling-Attention gleicher Bauart (Inkling 768
+  Patches: 182 ms). Für 1.024 Token (4.096 Patches) sind rund 4 s zu
+  erwarten; schneller wird es erst mit einer anderen Attention, nicht Teil
+  dieser Phase.
+- Gemma und Inkling unverändert: deren Vision-Suiten laufen grün,
+  Inkling-Tower 43,5 / 41,8 / 182,5 ms GPU wie zuvor (51 / 42 / 182 ms).
+  Die Gleichheit der Laufzeit beruht auf dieser einen Messung.
+- Offen für Phase 3: `QwenVisionRuntime` als `VisionTower` (Planung,
+  gespeicherte Bilder, Vorladen, Freigabe der Mappings und der Faltung)
+  braucht die Vorverarbeitung.
 
 ### Phase 3 – Vorverarbeitung und Prompt
 

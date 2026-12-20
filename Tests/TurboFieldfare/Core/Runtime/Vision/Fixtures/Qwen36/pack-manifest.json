@@ -1,0 +1,3802 @@
+{
+  "artifactKind" : "qwen36_vision_companion",
+  "compatibleTextManifestSha256" : "bfaa17cbca7755969c9a1e02216b5bb28f55701529c0f07dafbc07080517badd",
+  "compatibleTextSourceSnapshotHash" : "sha256:0b28df60e33753a14e816d3b31577ae2c93884c58430a4a6de6ae9ea483842ea",
+  "files" : {
+    "processor_config.json" : {
+      "sha256" : "fe1b04ec5ad5cfcba4564f05c3326108ba8c8c79ee0dd46bdb3fc43b4301fdd1",
+      "size" : 1272
+    },
+    "vision_weights.bin" : {
+      "sha256" : "b563946f1feac831382a38059fbe044e4be672e79dd3d1b87d86ac698de8c2ca",
+      "size" : 896600320
+    }
+  },
+  "magic" : "GTURBO-VISION",
+  "modelID" : "mlx-community/Qwen3.6-35B-A3B-4bit",
+  "processorConfigSha256" : "fe1b04ec5ad5cfcba4564f05c3326108ba8c8c79ee0dd46bdb3fc43b4301fdd1",
+  "sourceIndexSha256" : "0b28df60e33753a14e816d3b31577ae2c93884c58430a4a6de6ae9ea483842ea",
+  "sourceRevision" : "38740b847e4cb78f352aba30aa41c76e08e6eb46",
+  "tensors" : [
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 0,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.patch_embed.proj.bias",
+      "offset" : 0,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 1,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.patch_embed.proj.weight",
+      "offset" : 16384,
+      "shape" : [
+        1152,
+        2,
+        16,
+        16,
+        3
+      ],
+      "size" : 3538944
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 2,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.pos_embed.weight",
+      "offset" : 3555328,
+      "shape" : [
+        2304,
+        1152
+      ],
+      "size" : 5308416
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 3,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.0.attn.proj.bias",
+      "offset" : 8863744,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 4,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.0.attn.proj.weight",
+      "offset" : 8880128,
+      "shape" : [
+        1152,
+        1152
+      ],
+      "size" : 2654208
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 5,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.0.attn.qkv.bias",
+      "offset" : 11534336,
+      "shape" : [
+        3456
+      ],
+      "size" : 6912
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 6,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.0.attn.qkv.weight",
+      "offset" : 11550720,
+      "shape" : [
+        3456,
+        1152
+      ],
+      "size" : 7962624
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 7,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.0.mlp.linear_fc1.bias",
+      "offset" : 19513344,
+      "shape" : [
+        4304
+      ],
+      "size" : 8608
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 8,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.0.mlp.linear_fc1.weight",
+      "offset" : 19529728,
+      "shape" : [
+        4304,
+        1152
+      ],
+      "size" : 9916416
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 9,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.0.mlp.linear_fc2.bias",
+      "offset" : 29458432,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 10,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.0.mlp.linear_fc2.weight",
+      "offset" : 29474816,
+      "shape" : [
+        1152,
+        4304
+      ],
+      "size" : 9916416
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 11,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.0.norm1.bias",
+      "offset" : 39403520,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 12,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.0.norm1.weight",
+      "offset" : 39419904,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 13,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.0.norm2.bias",
+      "offset" : 39436288,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 14,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.0.norm2.weight",
+      "offset" : 39452672,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 15,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.1.attn.proj.bias",
+      "offset" : 39469056,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 16,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.1.attn.proj.weight",
+      "offset" : 39485440,
+      "shape" : [
+        1152,
+        1152
+      ],
+      "size" : 2654208
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 17,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.1.attn.qkv.bias",
+      "offset" : 42139648,
+      "shape" : [
+        3456
+      ],
+      "size" : 6912
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 18,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.1.attn.qkv.weight",
+      "offset" : 42156032,
+      "shape" : [
+        3456,
+        1152
+      ],
+      "size" : 7962624
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 19,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.1.mlp.linear_fc1.bias",
+      "offset" : 50118656,
+      "shape" : [
+        4304
+      ],
+      "size" : 8608
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 20,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.1.mlp.linear_fc1.weight",
+      "offset" : 50135040,
+      "shape" : [
+        4304,
+        1152
+      ],
+      "size" : 9916416
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 21,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.1.mlp.linear_fc2.bias",
+      "offset" : 60063744,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 22,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.1.mlp.linear_fc2.weight",
+      "offset" : 60080128,
+      "shape" : [
+        1152,
+        4304
+      ],
+      "size" : 9916416
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 23,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.1.norm1.bias",
+      "offset" : 70008832,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 24,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.1.norm1.weight",
+      "offset" : 70025216,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 25,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.1.norm2.bias",
+      "offset" : 70041600,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 26,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.1.norm2.weight",
+      "offset" : 70057984,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 27,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.2.attn.proj.bias",
+      "offset" : 70074368,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 28,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.2.attn.proj.weight",
+      "offset" : 70090752,
+      "shape" : [
+        1152,
+        1152
+      ],
+      "size" : 2654208
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 29,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.2.attn.qkv.bias",
+      "offset" : 72744960,
+      "shape" : [
+        3456
+      ],
+      "size" : 6912
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 30,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.2.attn.qkv.weight",
+      "offset" : 72761344,
+      "shape" : [
+        3456,
+        1152
+      ],
+      "size" : 7962624
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 31,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.2.mlp.linear_fc1.bias",
+      "offset" : 80723968,
+      "shape" : [
+        4304
+      ],
+      "size" : 8608
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 32,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.2.mlp.linear_fc1.weight",
+      "offset" : 80740352,
+      "shape" : [
+        4304,
+        1152
+      ],
+      "size" : 9916416
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 33,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.2.mlp.linear_fc2.bias",
+      "offset" : 90669056,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 34,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.2.mlp.linear_fc2.weight",
+      "offset" : 90685440,
+      "shape" : [
+        1152,
+        4304
+      ],
+      "size" : 9916416
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 35,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.2.norm1.bias",
+      "offset" : 100614144,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 36,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.2.norm1.weight",
+      "offset" : 100630528,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 37,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.2.norm2.bias",
+      "offset" : 100646912,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 38,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.2.norm2.weight",
+      "offset" : 100663296,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 39,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.3.attn.proj.bias",
+      "offset" : 100679680,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 40,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.3.attn.proj.weight",
+      "offset" : 100696064,
+      "shape" : [
+        1152,
+        1152
+      ],
+      "size" : 2654208
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 41,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.3.attn.qkv.bias",
+      "offset" : 103350272,
+      "shape" : [
+        3456
+      ],
+      "size" : 6912
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 42,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.3.attn.qkv.weight",
+      "offset" : 103366656,
+      "shape" : [
+        3456,
+        1152
+      ],
+      "size" : 7962624
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 43,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.3.mlp.linear_fc1.bias",
+      "offset" : 111329280,
+      "shape" : [
+        4304
+      ],
+      "size" : 8608
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 44,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.3.mlp.linear_fc1.weight",
+      "offset" : 111345664,
+      "shape" : [
+        4304,
+        1152
+      ],
+      "size" : 9916416
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 45,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.3.mlp.linear_fc2.bias",
+      "offset" : 121274368,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 46,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.3.mlp.linear_fc2.weight",
+      "offset" : 121290752,
+      "shape" : [
+        1152,
+        4304
+      ],
+      "size" : 9916416
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 47,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.3.norm1.bias",
+      "offset" : 131219456,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 48,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.3.norm1.weight",
+      "offset" : 131235840,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 49,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.3.norm2.bias",
+      "offset" : 131252224,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 50,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.3.norm2.weight",
+      "offset" : 131268608,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 51,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.4.attn.proj.bias",
+      "offset" : 131284992,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 52,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.4.attn.proj.weight",
+      "offset" : 131301376,
+      "shape" : [
+        1152,
+        1152
+      ],
+      "size" : 2654208
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 53,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.4.attn.qkv.bias",
+      "offset" : 133955584,
+      "shape" : [
+        3456
+      ],
+      "size" : 6912
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 54,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.4.attn.qkv.weight",
+      "offset" : 133971968,
+      "shape" : [
+        3456,
+        1152
+      ],
+      "size" : 7962624
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 55,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.4.mlp.linear_fc1.bias",
+      "offset" : 141934592,
+      "shape" : [
+        4304
+      ],
+      "size" : 8608
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 56,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.4.mlp.linear_fc1.weight",
+      "offset" : 141950976,
+      "shape" : [
+        4304,
+        1152
+      ],
+      "size" : 9916416
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 57,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.4.mlp.linear_fc2.bias",
+      "offset" : 151879680,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 58,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.4.mlp.linear_fc2.weight",
+      "offset" : 151896064,
+      "shape" : [
+        1152,
+        4304
+      ],
+      "size" : 9916416
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 59,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.4.norm1.bias",
+      "offset" : 161824768,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 60,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.4.norm1.weight",
+      "offset" : 161841152,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 61,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.4.norm2.bias",
+      "offset" : 161857536,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 62,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.4.norm2.weight",
+      "offset" : 161873920,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 63,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.5.attn.proj.bias",
+      "offset" : 161890304,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 64,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.5.attn.proj.weight",
+      "offset" : 161906688,
+      "shape" : [
+        1152,
+        1152
+      ],
+      "size" : 2654208
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 65,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.5.attn.qkv.bias",
+      "offset" : 164560896,
+      "shape" : [
+        3456
+      ],
+      "size" : 6912
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 66,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.5.attn.qkv.weight",
+      "offset" : 164577280,
+      "shape" : [
+        3456,
+        1152
+      ],
+      "size" : 7962624
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 67,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.5.mlp.linear_fc1.bias",
+      "offset" : 172539904,
+      "shape" : [
+        4304
+      ],
+      "size" : 8608
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 68,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.5.mlp.linear_fc1.weight",
+      "offset" : 172556288,
+      "shape" : [
+        4304,
+        1152
+      ],
+      "size" : 9916416
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 69,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.5.mlp.linear_fc2.bias",
+      "offset" : 182484992,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 70,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.5.mlp.linear_fc2.weight",
+      "offset" : 182501376,
+      "shape" : [
+        1152,
+        4304
+      ],
+      "size" : 9916416
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 71,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.5.norm1.bias",
+      "offset" : 192430080,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 72,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.5.norm1.weight",
+      "offset" : 192446464,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 73,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.5.norm2.bias",
+      "offset" : 192462848,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 74,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.5.norm2.weight",
+      "offset" : 192479232,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 75,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.6.attn.proj.bias",
+      "offset" : 192495616,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 76,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.6.attn.proj.weight",
+      "offset" : 192512000,
+      "shape" : [
+        1152,
+        1152
+      ],
+      "size" : 2654208
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 77,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.6.attn.qkv.bias",
+      "offset" : 195166208,
+      "shape" : [
+        3456
+      ],
+      "size" : 6912
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 78,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.6.attn.qkv.weight",
+      "offset" : 195182592,
+      "shape" : [
+        3456,
+        1152
+      ],
+      "size" : 7962624
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 79,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.6.mlp.linear_fc1.bias",
+      "offset" : 203145216,
+      "shape" : [
+        4304
+      ],
+      "size" : 8608
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 80,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.6.mlp.linear_fc1.weight",
+      "offset" : 203161600,
+      "shape" : [
+        4304,
+        1152
+      ],
+      "size" : 9916416
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 81,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.6.mlp.linear_fc2.bias",
+      "offset" : 213090304,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 82,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.6.mlp.linear_fc2.weight",
+      "offset" : 213106688,
+      "shape" : [
+        1152,
+        4304
+      ],
+      "size" : 9916416
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 83,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.6.norm1.bias",
+      "offset" : 223035392,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 84,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.6.norm1.weight",
+      "offset" : 223051776,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 85,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.6.norm2.bias",
+      "offset" : 223068160,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 86,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.6.norm2.weight",
+      "offset" : 223084544,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 87,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.7.attn.proj.bias",
+      "offset" : 223100928,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 88,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.7.attn.proj.weight",
+      "offset" : 223117312,
+      "shape" : [
+        1152,
+        1152
+      ],
+      "size" : 2654208
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 89,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.7.attn.qkv.bias",
+      "offset" : 225771520,
+      "shape" : [
+        3456
+      ],
+      "size" : 6912
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 90,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.7.attn.qkv.weight",
+      "offset" : 225787904,
+      "shape" : [
+        3456,
+        1152
+      ],
+      "size" : 7962624
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 91,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.7.mlp.linear_fc1.bias",
+      "offset" : 233750528,
+      "shape" : [
+        4304
+      ],
+      "size" : 8608
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 92,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.7.mlp.linear_fc1.weight",
+      "offset" : 233766912,
+      "shape" : [
+        4304,
+        1152
+      ],
+      "size" : 9916416
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 93,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.7.mlp.linear_fc2.bias",
+      "offset" : 243695616,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 94,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.7.mlp.linear_fc2.weight",
+      "offset" : 243712000,
+      "shape" : [
+        1152,
+        4304
+      ],
+      "size" : 9916416
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 95,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.7.norm1.bias",
+      "offset" : 253640704,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 96,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.7.norm1.weight",
+      "offset" : 253657088,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 97,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.7.norm2.bias",
+      "offset" : 253673472,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 98,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.7.norm2.weight",
+      "offset" : 253689856,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 99,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.8.attn.proj.bias",
+      "offset" : 253706240,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 100,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.8.attn.proj.weight",
+      "offset" : 253722624,
+      "shape" : [
+        1152,
+        1152
+      ],
+      "size" : 2654208
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 101,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.8.attn.qkv.bias",
+      "offset" : 256376832,
+      "shape" : [
+        3456
+      ],
+      "size" : 6912
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 102,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.8.attn.qkv.weight",
+      "offset" : 256393216,
+      "shape" : [
+        3456,
+        1152
+      ],
+      "size" : 7962624
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 103,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.8.mlp.linear_fc1.bias",
+      "offset" : 264355840,
+      "shape" : [
+        4304
+      ],
+      "size" : 8608
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 104,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.8.mlp.linear_fc1.weight",
+      "offset" : 264372224,
+      "shape" : [
+        4304,
+        1152
+      ],
+      "size" : 9916416
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 105,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.8.mlp.linear_fc2.bias",
+      "offset" : 274300928,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 106,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.8.mlp.linear_fc2.weight",
+      "offset" : 274317312,
+      "shape" : [
+        1152,
+        4304
+      ],
+      "size" : 9916416
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 107,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.8.norm1.bias",
+      "offset" : 284246016,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 108,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.8.norm1.weight",
+      "offset" : 284262400,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 109,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.8.norm2.bias",
+      "offset" : 284278784,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 110,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.8.norm2.weight",
+      "offset" : 284295168,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 111,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.9.attn.proj.bias",
+      "offset" : 284311552,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 112,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.9.attn.proj.weight",
+      "offset" : 284327936,
+      "shape" : [
+        1152,
+        1152
+      ],
+      "size" : 2654208
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 113,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.9.attn.qkv.bias",
+      "offset" : 286982144,
+      "shape" : [
+        3456
+      ],
+      "size" : 6912
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 114,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.9.attn.qkv.weight",
+      "offset" : 286998528,
+      "shape" : [
+        3456,
+        1152
+      ],
+      "size" : 7962624
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 115,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.9.mlp.linear_fc1.bias",
+      "offset" : 294961152,
+      "shape" : [
+        4304
+      ],
+      "size" : 8608
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 116,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.9.mlp.linear_fc1.weight",
+      "offset" : 294977536,
+      "shape" : [
+        4304,
+        1152
+      ],
+      "size" : 9916416
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 117,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.9.mlp.linear_fc2.bias",
+      "offset" : 304906240,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 118,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.9.mlp.linear_fc2.weight",
+      "offset" : 304922624,
+      "shape" : [
+        1152,
+        4304
+      ],
+      "size" : 9916416
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 119,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.9.norm1.bias",
+      "offset" : 314851328,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 120,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.9.norm1.weight",
+      "offset" : 314867712,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 121,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.9.norm2.bias",
+      "offset" : 314884096,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 122,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.9.norm2.weight",
+      "offset" : 314900480,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 123,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.10.attn.proj.bias",
+      "offset" : 314916864,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 124,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.10.attn.proj.weight",
+      "offset" : 314933248,
+      "shape" : [
+        1152,
+        1152
+      ],
+      "size" : 2654208
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 125,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.10.attn.qkv.bias",
+      "offset" : 317587456,
+      "shape" : [
+        3456
+      ],
+      "size" : 6912
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 126,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.10.attn.qkv.weight",
+      "offset" : 317603840,
+      "shape" : [
+        3456,
+        1152
+      ],
+      "size" : 7962624
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 127,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.10.mlp.linear_fc1.bias",
+      "offset" : 325566464,
+      "shape" : [
+        4304
+      ],
+      "size" : 8608
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 128,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.10.mlp.linear_fc1.weight",
+      "offset" : 325582848,
+      "shape" : [
+        4304,
+        1152
+      ],
+      "size" : 9916416
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 129,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.10.mlp.linear_fc2.bias",
+      "offset" : 335511552,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 130,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.10.mlp.linear_fc2.weight",
+      "offset" : 335527936,
+      "shape" : [
+        1152,
+        4304
+      ],
+      "size" : 9916416
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 131,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.10.norm1.bias",
+      "offset" : 345456640,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 132,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.10.norm1.weight",
+      "offset" : 345473024,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 133,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.10.norm2.bias",
+      "offset" : 345489408,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 134,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.10.norm2.weight",
+      "offset" : 345505792,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 135,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.11.attn.proj.bias",
+      "offset" : 345522176,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 136,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.11.attn.proj.weight",
+      "offset" : 345538560,
+      "shape" : [
+        1152,
+        1152
+      ],
+      "size" : 2654208
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 137,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.11.attn.qkv.bias",
+      "offset" : 348192768,
+      "shape" : [
+        3456
+      ],
+      "size" : 6912
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 138,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.11.attn.qkv.weight",
+      "offset" : 348209152,
+      "shape" : [
+        3456,
+        1152
+      ],
+      "size" : 7962624
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 139,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.11.mlp.linear_fc1.bias",
+      "offset" : 356171776,
+      "shape" : [
+        4304
+      ],
+      "size" : 8608
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 140,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.11.mlp.linear_fc1.weight",
+      "offset" : 356188160,
+      "shape" : [
+        4304,
+        1152
+      ],
+      "size" : 9916416
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 141,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.11.mlp.linear_fc2.bias",
+      "offset" : 366116864,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 142,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.11.mlp.linear_fc2.weight",
+      "offset" : 366133248,
+      "shape" : [
+        1152,
+        4304
+      ],
+      "size" : 9916416
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 143,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.11.norm1.bias",
+      "offset" : 376061952,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 144,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.11.norm1.weight",
+      "offset" : 376078336,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 145,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.11.norm2.bias",
+      "offset" : 376094720,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 146,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.11.norm2.weight",
+      "offset" : 376111104,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 147,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.12.attn.proj.bias",
+      "offset" : 376127488,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 148,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.12.attn.proj.weight",
+      "offset" : 376143872,
+      "shape" : [
+        1152,
+        1152
+      ],
+      "size" : 2654208
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 149,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.12.attn.qkv.bias",
+      "offset" : 378798080,
+      "shape" : [
+        3456
+      ],
+      "size" : 6912
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 150,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.12.attn.qkv.weight",
+      "offset" : 378814464,
+      "shape" : [
+        3456,
+        1152
+      ],
+      "size" : 7962624
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 151,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.12.mlp.linear_fc1.bias",
+      "offset" : 386777088,
+      "shape" : [
+        4304
+      ],
+      "size" : 8608
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 152,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.12.mlp.linear_fc1.weight",
+      "offset" : 386793472,
+      "shape" : [
+        4304,
+        1152
+      ],
+      "size" : 9916416
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 153,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.12.mlp.linear_fc2.bias",
+      "offset" : 396722176,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 154,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.12.mlp.linear_fc2.weight",
+      "offset" : 396738560,
+      "shape" : [
+        1152,
+        4304
+      ],
+      "size" : 9916416
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 155,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.12.norm1.bias",
+      "offset" : 406667264,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 156,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.12.norm1.weight",
+      "offset" : 406683648,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 157,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.12.norm2.bias",
+      "offset" : 406700032,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 158,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.12.norm2.weight",
+      "offset" : 406716416,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 159,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.13.attn.proj.bias",
+      "offset" : 406732800,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 160,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.13.attn.proj.weight",
+      "offset" : 406749184,
+      "shape" : [
+        1152,
+        1152
+      ],
+      "size" : 2654208
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 161,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.13.attn.qkv.bias",
+      "offset" : 409403392,
+      "shape" : [
+        3456
+      ],
+      "size" : 6912
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 162,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.13.attn.qkv.weight",
+      "offset" : 409419776,
+      "shape" : [
+        3456,
+        1152
+      ],
+      "size" : 7962624
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 163,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.13.mlp.linear_fc1.bias",
+      "offset" : 417382400,
+      "shape" : [
+        4304
+      ],
+      "size" : 8608
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 164,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.13.mlp.linear_fc1.weight",
+      "offset" : 417398784,
+      "shape" : [
+        4304,
+        1152
+      ],
+      "size" : 9916416
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 165,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.13.mlp.linear_fc2.bias",
+      "offset" : 427327488,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 166,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.13.mlp.linear_fc2.weight",
+      "offset" : 427343872,
+      "shape" : [
+        1152,
+        4304
+      ],
+      "size" : 9916416
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 167,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.13.norm1.bias",
+      "offset" : 437272576,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 168,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.13.norm1.weight",
+      "offset" : 437288960,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 169,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.13.norm2.bias",
+      "offset" : 437305344,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 170,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.13.norm2.weight",
+      "offset" : 437321728,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 171,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.14.attn.proj.bias",
+      "offset" : 437338112,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 172,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.14.attn.proj.weight",
+      "offset" : 437354496,
+      "shape" : [
+        1152,
+        1152
+      ],
+      "size" : 2654208
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 173,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.14.attn.qkv.bias",
+      "offset" : 440008704,
+      "shape" : [
+        3456
+      ],
+      "size" : 6912
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 174,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.14.attn.qkv.weight",
+      "offset" : 440025088,
+      "shape" : [
+        3456,
+        1152
+      ],
+      "size" : 7962624
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 175,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.14.mlp.linear_fc1.bias",
+      "offset" : 447987712,
+      "shape" : [
+        4304
+      ],
+      "size" : 8608
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 176,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.14.mlp.linear_fc1.weight",
+      "offset" : 448004096,
+      "shape" : [
+        4304,
+        1152
+      ],
+      "size" : 9916416
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 177,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.14.mlp.linear_fc2.bias",
+      "offset" : 457932800,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 178,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.14.mlp.linear_fc2.weight",
+      "offset" : 457949184,
+      "shape" : [
+        1152,
+        4304
+      ],
+      "size" : 9916416
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 179,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.14.norm1.bias",
+      "offset" : 467877888,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 180,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.14.norm1.weight",
+      "offset" : 467894272,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 181,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.14.norm2.bias",
+      "offset" : 467910656,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 182,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.14.norm2.weight",
+      "offset" : 467927040,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 183,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.15.attn.proj.bias",
+      "offset" : 467943424,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 184,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.15.attn.proj.weight",
+      "offset" : 467959808,
+      "shape" : [
+        1152,
+        1152
+      ],
+      "size" : 2654208
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 185,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.15.attn.qkv.bias",
+      "offset" : 470614016,
+      "shape" : [
+        3456
+      ],
+      "size" : 6912
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 186,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.15.attn.qkv.weight",
+      "offset" : 470630400,
+      "shape" : [
+        3456,
+        1152
+      ],
+      "size" : 7962624
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 187,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.15.mlp.linear_fc1.bias",
+      "offset" : 478593024,
+      "shape" : [
+        4304
+      ],
+      "size" : 8608
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 188,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.15.mlp.linear_fc1.weight",
+      "offset" : 478609408,
+      "shape" : [
+        4304,
+        1152
+      ],
+      "size" : 9916416
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 189,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.15.mlp.linear_fc2.bias",
+      "offset" : 488538112,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 190,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.15.mlp.linear_fc2.weight",
+      "offset" : 488554496,
+      "shape" : [
+        1152,
+        4304
+      ],
+      "size" : 9916416
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 191,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.15.norm1.bias",
+      "offset" : 498483200,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 192,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.15.norm1.weight",
+      "offset" : 498499584,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 193,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.15.norm2.bias",
+      "offset" : 498515968,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 194,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.15.norm2.weight",
+      "offset" : 498532352,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 195,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.16.attn.proj.bias",
+      "offset" : 498548736,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 196,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.16.attn.proj.weight",
+      "offset" : 498565120,
+      "shape" : [
+        1152,
+        1152
+      ],
+      "size" : 2654208
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 197,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.16.attn.qkv.bias",
+      "offset" : 501219328,
+      "shape" : [
+        3456
+      ],
+      "size" : 6912
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 198,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.16.attn.qkv.weight",
+      "offset" : 501235712,
+      "shape" : [
+        3456,
+        1152
+      ],
+      "size" : 7962624
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 199,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.16.mlp.linear_fc1.bias",
+      "offset" : 509198336,
+      "shape" : [
+        4304
+      ],
+      "size" : 8608
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 200,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.16.mlp.linear_fc1.weight",
+      "offset" : 509214720,
+      "shape" : [
+        4304,
+        1152
+      ],
+      "size" : 9916416
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 201,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.16.mlp.linear_fc2.bias",
+      "offset" : 519143424,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 202,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.16.mlp.linear_fc2.weight",
+      "offset" : 519159808,
+      "shape" : [
+        1152,
+        4304
+      ],
+      "size" : 9916416
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 203,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.16.norm1.bias",
+      "offset" : 529088512,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 204,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.16.norm1.weight",
+      "offset" : 529104896,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 205,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.16.norm2.bias",
+      "offset" : 529121280,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 206,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.16.norm2.weight",
+      "offset" : 529137664,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 207,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.17.attn.proj.bias",
+      "offset" : 529154048,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 208,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.17.attn.proj.weight",
+      "offset" : 529170432,
+      "shape" : [
+        1152,
+        1152
+      ],
+      "size" : 2654208
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 209,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.17.attn.qkv.bias",
+      "offset" : 531824640,
+      "shape" : [
+        3456
+      ],
+      "size" : 6912
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 210,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.17.attn.qkv.weight",
+      "offset" : 531841024,
+      "shape" : [
+        3456,
+        1152
+      ],
+      "size" : 7962624
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 211,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.17.mlp.linear_fc1.bias",
+      "offset" : 539803648,
+      "shape" : [
+        4304
+      ],
+      "size" : 8608
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 212,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.17.mlp.linear_fc1.weight",
+      "offset" : 539820032,
+      "shape" : [
+        4304,
+        1152
+      ],
+      "size" : 9916416
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 213,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.17.mlp.linear_fc2.bias",
+      "offset" : 549748736,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 214,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.17.mlp.linear_fc2.weight",
+      "offset" : 549765120,
+      "shape" : [
+        1152,
+        4304
+      ],
+      "size" : 9916416
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 215,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.17.norm1.bias",
+      "offset" : 559693824,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 216,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.17.norm1.weight",
+      "offset" : 559710208,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 217,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.17.norm2.bias",
+      "offset" : 559726592,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 218,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.17.norm2.weight",
+      "offset" : 559742976,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 219,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.18.attn.proj.bias",
+      "offset" : 559759360,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 220,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.18.attn.proj.weight",
+      "offset" : 559775744,
+      "shape" : [
+        1152,
+        1152
+      ],
+      "size" : 2654208
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 221,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.18.attn.qkv.bias",
+      "offset" : 562429952,
+      "shape" : [
+        3456
+      ],
+      "size" : 6912
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 222,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.18.attn.qkv.weight",
+      "offset" : 562446336,
+      "shape" : [
+        3456,
+        1152
+      ],
+      "size" : 7962624
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 223,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.18.mlp.linear_fc1.bias",
+      "offset" : 570408960,
+      "shape" : [
+        4304
+      ],
+      "size" : 8608
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 224,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.18.mlp.linear_fc1.weight",
+      "offset" : 570425344,
+      "shape" : [
+        4304,
+        1152
+      ],
+      "size" : 9916416
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 225,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.18.mlp.linear_fc2.bias",
+      "offset" : 580354048,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 226,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.18.mlp.linear_fc2.weight",
+      "offset" : 580370432,
+      "shape" : [
+        1152,
+        4304
+      ],
+      "size" : 9916416
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 227,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.18.norm1.bias",
+      "offset" : 590299136,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 228,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.18.norm1.weight",
+      "offset" : 590315520,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 229,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.18.norm2.bias",
+      "offset" : 590331904,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 230,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.18.norm2.weight",
+      "offset" : 590348288,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 231,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.19.attn.proj.bias",
+      "offset" : 590364672,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 232,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.19.attn.proj.weight",
+      "offset" : 590381056,
+      "shape" : [
+        1152,
+        1152
+      ],
+      "size" : 2654208
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 233,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.19.attn.qkv.bias",
+      "offset" : 593035264,
+      "shape" : [
+        3456
+      ],
+      "size" : 6912
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 234,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.19.attn.qkv.weight",
+      "offset" : 593051648,
+      "shape" : [
+        3456,
+        1152
+      ],
+      "size" : 7962624
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 235,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.19.mlp.linear_fc1.bias",
+      "offset" : 601014272,
+      "shape" : [
+        4304
+      ],
+      "size" : 8608
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 236,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.19.mlp.linear_fc1.weight",
+      "offset" : 601030656,
+      "shape" : [
+        4304,
+        1152
+      ],
+      "size" : 9916416
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 237,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.19.mlp.linear_fc2.bias",
+      "offset" : 610959360,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 238,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.19.mlp.linear_fc2.weight",
+      "offset" : 610975744,
+      "shape" : [
+        1152,
+        4304
+      ],
+      "size" : 9916416
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 239,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.19.norm1.bias",
+      "offset" : 620904448,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 240,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.19.norm1.weight",
+      "offset" : 620920832,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 241,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.19.norm2.bias",
+      "offset" : 620937216,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 242,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.19.norm2.weight",
+      "offset" : 620953600,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 243,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.20.attn.proj.bias",
+      "offset" : 620969984,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 244,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.20.attn.proj.weight",
+      "offset" : 620986368,
+      "shape" : [
+        1152,
+        1152
+      ],
+      "size" : 2654208
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 245,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.20.attn.qkv.bias",
+      "offset" : 623640576,
+      "shape" : [
+        3456
+      ],
+      "size" : 6912
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 246,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.20.attn.qkv.weight",
+      "offset" : 623656960,
+      "shape" : [
+        3456,
+        1152
+      ],
+      "size" : 7962624
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 247,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.20.mlp.linear_fc1.bias",
+      "offset" : 631619584,
+      "shape" : [
+        4304
+      ],
+      "size" : 8608
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 248,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.20.mlp.linear_fc1.weight",
+      "offset" : 631635968,
+      "shape" : [
+        4304,
+        1152
+      ],
+      "size" : 9916416
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 249,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.20.mlp.linear_fc2.bias",
+      "offset" : 641564672,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 250,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.20.mlp.linear_fc2.weight",
+      "offset" : 641581056,
+      "shape" : [
+        1152,
+        4304
+      ],
+      "size" : 9916416
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 251,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.20.norm1.bias",
+      "offset" : 651509760,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 252,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.20.norm1.weight",
+      "offset" : 651526144,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 253,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.20.norm2.bias",
+      "offset" : 651542528,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 254,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.20.norm2.weight",
+      "offset" : 651558912,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 255,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.21.attn.proj.bias",
+      "offset" : 651575296,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 256,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.21.attn.proj.weight",
+      "offset" : 651591680,
+      "shape" : [
+        1152,
+        1152
+      ],
+      "size" : 2654208
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 257,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.21.attn.qkv.bias",
+      "offset" : 654245888,
+      "shape" : [
+        3456
+      ],
+      "size" : 6912
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 258,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.21.attn.qkv.weight",
+      "offset" : 654262272,
+      "shape" : [
+        3456,
+        1152
+      ],
+      "size" : 7962624
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 259,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.21.mlp.linear_fc1.bias",
+      "offset" : 662224896,
+      "shape" : [
+        4304
+      ],
+      "size" : 8608
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 260,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.21.mlp.linear_fc1.weight",
+      "offset" : 662241280,
+      "shape" : [
+        4304,
+        1152
+      ],
+      "size" : 9916416
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 261,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.21.mlp.linear_fc2.bias",
+      "offset" : 672169984,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 262,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.21.mlp.linear_fc2.weight",
+      "offset" : 672186368,
+      "shape" : [
+        1152,
+        4304
+      ],
+      "size" : 9916416
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 263,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.21.norm1.bias",
+      "offset" : 682115072,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 264,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.21.norm1.weight",
+      "offset" : 682131456,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 265,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.21.norm2.bias",
+      "offset" : 682147840,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 266,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.21.norm2.weight",
+      "offset" : 682164224,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 267,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.22.attn.proj.bias",
+      "offset" : 682180608,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 268,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.22.attn.proj.weight",
+      "offset" : 682196992,
+      "shape" : [
+        1152,
+        1152
+      ],
+      "size" : 2654208
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 269,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.22.attn.qkv.bias",
+      "offset" : 684851200,
+      "shape" : [
+        3456
+      ],
+      "size" : 6912
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 270,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.22.attn.qkv.weight",
+      "offset" : 684867584,
+      "shape" : [
+        3456,
+        1152
+      ],
+      "size" : 7962624
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 271,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.22.mlp.linear_fc1.bias",
+      "offset" : 692830208,
+      "shape" : [
+        4304
+      ],
+      "size" : 8608
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 272,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.22.mlp.linear_fc1.weight",
+      "offset" : 692846592,
+      "shape" : [
+        4304,
+        1152
+      ],
+      "size" : 9916416
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 273,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.22.mlp.linear_fc2.bias",
+      "offset" : 702775296,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 274,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.22.mlp.linear_fc2.weight",
+      "offset" : 702791680,
+      "shape" : [
+        1152,
+        4304
+      ],
+      "size" : 9916416
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 275,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.22.norm1.bias",
+      "offset" : 712720384,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 276,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.22.norm1.weight",
+      "offset" : 712736768,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 277,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.22.norm2.bias",
+      "offset" : 712753152,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 278,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.22.norm2.weight",
+      "offset" : 712769536,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 279,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.23.attn.proj.bias",
+      "offset" : 712785920,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 280,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.23.attn.proj.weight",
+      "offset" : 712802304,
+      "shape" : [
+        1152,
+        1152
+      ],
+      "size" : 2654208
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 281,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.23.attn.qkv.bias",
+      "offset" : 715456512,
+      "shape" : [
+        3456
+      ],
+      "size" : 6912
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 282,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.23.attn.qkv.weight",
+      "offset" : 715472896,
+      "shape" : [
+        3456,
+        1152
+      ],
+      "size" : 7962624
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 283,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.23.mlp.linear_fc1.bias",
+      "offset" : 723435520,
+      "shape" : [
+        4304
+      ],
+      "size" : 8608
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 284,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.23.mlp.linear_fc1.weight",
+      "offset" : 723451904,
+      "shape" : [
+        4304,
+        1152
+      ],
+      "size" : 9916416
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 285,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.23.mlp.linear_fc2.bias",
+      "offset" : 733380608,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 286,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.23.mlp.linear_fc2.weight",
+      "offset" : 733396992,
+      "shape" : [
+        1152,
+        4304
+      ],
+      "size" : 9916416
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 287,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.23.norm1.bias",
+      "offset" : 743325696,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 288,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.23.norm1.weight",
+      "offset" : 743342080,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 289,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.23.norm2.bias",
+      "offset" : 743358464,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 290,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.23.norm2.weight",
+      "offset" : 743374848,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 291,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.24.attn.proj.bias",
+      "offset" : 743391232,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 292,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.24.attn.proj.weight",
+      "offset" : 743407616,
+      "shape" : [
+        1152,
+        1152
+      ],
+      "size" : 2654208
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 293,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.24.attn.qkv.bias",
+      "offset" : 746061824,
+      "shape" : [
+        3456
+      ],
+      "size" : 6912
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 294,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.24.attn.qkv.weight",
+      "offset" : 746078208,
+      "shape" : [
+        3456,
+        1152
+      ],
+      "size" : 7962624
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 295,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.24.mlp.linear_fc1.bias",
+      "offset" : 754040832,
+      "shape" : [
+        4304
+      ],
+      "size" : 8608
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 296,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.24.mlp.linear_fc1.weight",
+      "offset" : 754057216,
+      "shape" : [
+        4304,
+        1152
+      ],
+      "size" : 9916416
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 297,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.24.mlp.linear_fc2.bias",
+      "offset" : 763985920,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 298,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.24.mlp.linear_fc2.weight",
+      "offset" : 764002304,
+      "shape" : [
+        1152,
+        4304
+      ],
+      "size" : 9916416
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 299,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.24.norm1.bias",
+      "offset" : 773931008,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 300,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.24.norm1.weight",
+      "offset" : 773947392,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 301,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.24.norm2.bias",
+      "offset" : 773963776,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 302,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.24.norm2.weight",
+      "offset" : 773980160,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 303,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.25.attn.proj.bias",
+      "offset" : 773996544,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 304,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.25.attn.proj.weight",
+      "offset" : 774012928,
+      "shape" : [
+        1152,
+        1152
+      ],
+      "size" : 2654208
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 305,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.25.attn.qkv.bias",
+      "offset" : 776667136,
+      "shape" : [
+        3456
+      ],
+      "size" : 6912
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 306,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.25.attn.qkv.weight",
+      "offset" : 776683520,
+      "shape" : [
+        3456,
+        1152
+      ],
+      "size" : 7962624
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 307,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.25.mlp.linear_fc1.bias",
+      "offset" : 784646144,
+      "shape" : [
+        4304
+      ],
+      "size" : 8608
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 308,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.25.mlp.linear_fc1.weight",
+      "offset" : 784662528,
+      "shape" : [
+        4304,
+        1152
+      ],
+      "size" : 9916416
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 309,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.25.mlp.linear_fc2.bias",
+      "offset" : 794591232,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 310,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.25.mlp.linear_fc2.weight",
+      "offset" : 794607616,
+      "shape" : [
+        1152,
+        4304
+      ],
+      "size" : 9916416
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 311,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.25.norm1.bias",
+      "offset" : 804536320,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 312,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.25.norm1.weight",
+      "offset" : 804552704,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 313,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.25.norm2.bias",
+      "offset" : 804569088,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 314,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.25.norm2.weight",
+      "offset" : 804585472,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 315,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.26.attn.proj.bias",
+      "offset" : 804601856,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 316,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.26.attn.proj.weight",
+      "offset" : 804618240,
+      "shape" : [
+        1152,
+        1152
+      ],
+      "size" : 2654208
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 317,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.26.attn.qkv.bias",
+      "offset" : 807272448,
+      "shape" : [
+        3456
+      ],
+      "size" : 6912
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 318,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.26.attn.qkv.weight",
+      "offset" : 807288832,
+      "shape" : [
+        3456,
+        1152
+      ],
+      "size" : 7962624
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 319,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.26.mlp.linear_fc1.bias",
+      "offset" : 815251456,
+      "shape" : [
+        4304
+      ],
+      "size" : 8608
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 320,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.26.mlp.linear_fc1.weight",
+      "offset" : 815267840,
+      "shape" : [
+        4304,
+        1152
+      ],
+      "size" : 9916416
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 321,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.26.mlp.linear_fc2.bias",
+      "offset" : 825196544,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 322,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.26.mlp.linear_fc2.weight",
+      "offset" : 825212928,
+      "shape" : [
+        1152,
+        4304
+      ],
+      "size" : 9916416
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 323,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.26.norm1.bias",
+      "offset" : 835141632,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 324,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.26.norm1.weight",
+      "offset" : 835158016,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 325,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.26.norm2.bias",
+      "offset" : 835174400,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 326,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.blocks.26.norm2.weight",
+      "offset" : 835190784,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 327,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.merger.linear_fc1.bias",
+      "offset" : 835207168,
+      "shape" : [
+        4608
+      ],
+      "size" : 9216
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 328,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.merger.linear_fc1.weight",
+      "offset" : 835223552,
+      "shape" : [
+        4608,
+        4608
+      ],
+      "size" : 42467328
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 329,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.merger.linear_fc2.bias",
+      "offset" : 877690880,
+      "shape" : [
+        2048
+      ],
+      "size" : 4096
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 330,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.merger.linear_fc2.weight",
+      "offset" : 877707264,
+      "shape" : [
+        2048,
+        4608
+      ],
+      "size" : 18874368
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 331,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.merger.norm.bias",
+      "offset" : 896581632,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    },
+    {
+      "dtype" : "bf16",
+      "executionPosition" : 332,
+      "file" : "vision_weights.bin",
+      "name" : "vision_tower.merger.norm.weight",
+      "offset" : 896598016,
+      "shape" : [
+        1152
+      ],
+      "size" : 2304
+    }
+  ],
+  "versionMajor" : 1,
+  "versionMinor" : 0
+}
