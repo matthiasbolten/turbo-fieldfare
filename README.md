@@ -73,6 +73,7 @@ your prompt, and press **Generate**.
 | M2 measured decode | [5.5–6.8 tok/s](docs/BENCHMARKS.md#full-generation-measurements) on an 8 GB M2 MacBook Air, expert prefetch on |
 | M5 measured decode | [35.3–39.2 tok/s](docs/BENCHMARKS.md#full-generation-measurements) on a 24 GB M5 Pro, expert prefetch off |
 | M5 measured decode, Qwen 3.6 | [18.8-23.1 tok/s](docs/BENCHMARKS.md#qwen-36-35b-a3b-measured-decode) at ~1.45 GB footprint |
+| M1 measured decode, Qwen 3.6 | [4.0–4.9 tok/s](docs/BENCHMARKS.md#on-a-physical-8-gb-m1-macbook-air) on an 8 GB M1 MacBook Air at ~1.47 GB footprint, expert prefetch off |
 | M3 Max measured decode, Inkling 2 Mini | [20.0 tok/s](docs/RUNTIME_CONTROLS.md#inkling-2-mini-measurement) at 2.9 GB peak memory (16 expert slots), one Mac, outside the community protocol |
 | M3 Max measured decode, Qwen4 | [18.5-23.8 tok/s](#qwen4-35b-a3b) at ~1.5 GB peak footprint (thinking off), one 48 GB Mac |
 | Community Reports | [Here](docs/COMMUNITY_BENCHMARKS.md#community-results) |
@@ -462,7 +463,10 @@ process, every footer reporting `stop=endOfTurn`:
 Rerunning all three with 16 GB pinned elsewhere — leaving an ~8 GB working set
 — gave 22.95, 21.35, and 18.62 tok/s at 1,388-1,464 MiB with byte-identical
 output, so Qwen 3.6 holds the same bounded-memory contract as Gemma 4 while
-using about 0.7 GB less. Its install needs about 19.6 GB of disk.
+using about 0.7 GB less. On a physical 8 GB M1 MacBook Air the same three cases
+decoded at 4.94, 4.74, and 4.02 tok/s with a 1,465-1,467 MiB peak footprint
+([details](docs/BENCHMARKS.md#on-a-physical-8-gb-m1-macbook-air)). Its install
+needs about 19.6 GB of disk.
 
 ### Inkling 2 Mini
 

@@ -1,9 +1,10 @@
 # Benchmarks
 
 This page records TurboFieldfare measurements on an 8 GB M2 MacBook Air and a
-24 GB M5 Pro. Each number belongs to the workload shown. Prompt length,
-generated length, cache state, and hardware all change throughput, so ranges
-across workloads are not run-to-run variation.
+24 GB M5 Pro, plus Qwen 3.6 on an 8 GB M1 MacBook Air. Each number belongs to
+the workload shown. Prompt length, generated length, cache state, and hardware
+all change throughput, so ranges across workloads are not run-to-run
+variation.
 
 Each table states its workload and decoding settings. TurboFieldfare uses the
 model installed by the [command-line instructions](../README.md#command-line-interface).
@@ -17,6 +18,7 @@ Decode rate excludes model installation, model loading, and prompt prefill.
 | 24 GB M5 Pro, TurboFieldfare, prefetch off | 35.3–39.2 tok/s | 2,163–2,168 MiB footprint |
 | 24 GB M5 Pro, [mlx-lm](#same-host-mlx-comparison) | 76.3–82.1 tok/s | 8.3–9.8 GB RSS; 14.7–15.3 GB GPU allocation |
 | M5, TurboFieldfare, Qwen 3.6 35B-A3B | 18.8-23.1 tok/s | ~1.45 GB footprint |
+| [8 GB M1 MacBook Air](#on-a-physical-8-gb-m1-macbook-air), TurboFieldfare, Qwen 3.6 35B-A3B, prefetch off | 4.0–4.9 tok/s | 1,465–1,467 MiB footprint |
 
 Prefetch defaults off. TurboFieldfare uses the full-generation workloads below;
 MLX uses the separate [comparison workloads](#same-host-mlx-comparison).
@@ -167,7 +169,43 @@ shrinking available memory does not change what the runtime reads.
 
 This is emulated pressure on M5 hardware, not a measurement on a physical 8 GB
 Mac; a real 8 GB machine has a slower SSD and GPU and should be expected to
-decode more slowly, as the M2 rows above show for Gemma 4.
+decode more slowly, as the M2 rows above show for Gemma 4. The next section
+measures one.
+
+### On a physical 8 GB M1 MacBook Air
+
+These rows ran on 2026-12-18 on a `MacBookAir10,1` M1 MacBook Air with 8 GB of
+memory and an internal 512 GB SSD, connected to power with Low Power Mode off.
+`sw_vers` reported macOS 27.2.1 with build 26B131; Swift 6.4.4; release build
+of commit `2fe5b6e`. The model's `manifest.json` SHA-256 is
+`bfaa17cb…0517badd`, matching the maintainer installation. They follow the
+[community protocol](COMMUNITY_BENCHMARKS.md): prefetch off
+(`--early-expert-read off`), 16 expert-cache slots, 4K context, app sampling
+defaults, the frozen per-case seeds, three discarded warmups, then one measured
+run per case in a fresh process under `/usr/bin/time -l`.
+
+| Case | Prompt / generated tokens | Prefill | Decode | Peak RSS / footprint |
+| --- | --- | ---: | ---: | ---: |
+| short-explanation | 62 / 555 | 10.36 s | 4.941 tok/s | 1,071 / 1,467 MiB |
+| medium-review | 426 / 736 | 23.07 s | 4.738 tok/s | 1,102 / 1,465 MiB |
+| long-synthesis | 2,940 / 597 | 144.15 s | 4.024 tok/s | 1,051 / 1,467 MiB |
+
+- All six processes exited 0 with `stop=endOfTurn`. Each warmup produced
+  byte-identical output to its measured run, and the measured answers are
+  complete, without loops or repeated blocks. Warmup decode was 1–4% slower
+  (4.836, 4.662 and 3.869 tok/s).
+- The footprint matches the M5 and emulated 8 GB rows above, so the ~1.45 GB
+  bound holds on a physical 8 GB Mac.
+- Generated-token counts differ from the M5 rows (493, 697 and 700), which ran
+  an earlier commit on other hardware. The outputs differ, so the 4.5–4.7×
+  speed ratio is not a same-workload comparison.
+- System swap was 501 MB before the first warmup and grew to 1,588 MB during
+  the warmups, 684 MB of it in long-synthesis; it eased to 1,460 MB during the
+  measured runs. `/usr/bin/time` reported zero swaps for the model process.
+- System time is a large share of each run (185 of 295 s in long-synthesis),
+  consistent with streaming experts from SSD.
+- How the model reached the Mac (download or copy) was not recorded. Each
+  number is one measured run, not an average.
 
 ## Same-host MLX comparison
 

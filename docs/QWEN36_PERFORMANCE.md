@@ -58,6 +58,22 @@ This is emulated pressure on M5 hardware, not a physical 8 GB Mac. A real
 there — compare the 8 GB M2 and 24 GB M5 Gemma 4 rows in
 [Benchmarks](BENCHMARKS.md).
 
+### Measured on a physical 8 GB Mac
+
+An 8 GB M1 MacBook Air ran the same protocol on 2026-12-18 (commit `2fe5b6e`,
+prefetch off, 16 slots, 4K context):
+
+| Case | Prompt / generated | Decode | Peak footprint |
+| --- | --- | ---: | ---: |
+| short-explanation | 62 / 555 | 4.94 tok/s | 1,467 MiB |
+| medium-review | 426 / 736 | 4.74 tok/s | 1,465 MiB |
+| long-synthesis | 2,940 / 597 | 4.02 tok/s | 1,467 MiB |
+
+All runs ended with `stop=endOfTurn`. The footprint matches the emulated
+measurement; decode is 4.5–4.7× slower than on the M5, on outputs that
+differ from the M5 runs. Details, swap and deviations are in
+[Benchmarks](BENCHMARKS.md#on-a-physical-8-gb-m1-macbook-air).
+
 The practical 8 GB requirement is therefore disk, not memory: the install
 needs about 19.6 GB free, against Gemma's 14.3 GB.
 

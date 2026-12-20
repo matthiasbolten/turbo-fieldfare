@@ -492,7 +492,8 @@ gated-DeltaNet linear-attention layers and 10 gated full-attention layers, with
 bounded-memory contract as Gemma 4 and in fact uses less: a measured 1,448 MiB
 peak process footprint at 4K context against Gemma's ~2,126 MiB, because its
 experts are half the size and only a quarter of its layers keep a KV cache.
-That was verified with the working set constrained to about 8 GB. Its install
+That was verified with the working set constrained to about 8 GB and on a
+physical 8 GB M1 MacBook Air (1,465-1,467 MiB). Its install
 needs about 19.6 GB of disk against Gemma's 14.3 GB. Acceptance evidence covers
 4K context. See [Qwen 3.6 performance notes](QWEN36_PERFORMANCE.md) and
 [Benchmarks](BENCHMARKS.md#qwen-36-35b-a3b-measured-decode).
