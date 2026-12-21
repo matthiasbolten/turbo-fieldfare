@@ -13,6 +13,7 @@ public struct QwenImageGeometry: Sendable, Equatable {
     public static let minimumPixels = 65_536
     public static let maximumPixels = 1_048_576
     public static let maximumAspectRatio = 200.0
+    public static let minimumTokens = minimumPixels / (factor * factor)
     public static let maximumTokens = maximumPixels / (factor * factor)
     /// The longest source side accepted, far above what an image file can
     /// hold; it keeps every product below in range.

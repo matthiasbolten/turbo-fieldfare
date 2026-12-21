@@ -21,7 +21,11 @@ public actor TurboFieldfareHTTPServer {
     private let backend: any ServerInferenceBackend
     private let coordinator: ServerCoordinator
     private let heartbeatInterval: TimeAmount
-    private let visionCapability: String
+    /// The image capability without touching the disk: the startup state,
+    /// or what the pack watch last found. The event loop reads only this; the
+    /// backend rechecks the files for every image request.
+    private let visionCapability: @Sendable () -> String
+    private let visionWatch: VisionPackWatch?
     private let attachmentRoot: URL
     private let idleTimeout: TimeAmount
     private let childChannels = ChildChannelRegistry()
@@ -34,6 +38,7 @@ public actor TurboFieldfareHTTPServer {
                 chatDialect: ChatDialect = .gemma,
                 heartbeatInterval: TimeAmount = .seconds(5),
                 visionCapability: String = "missing",
+                visionWatch: VisionPackWatch? = nil,
                 attachmentRoot: URL = ServerAttachmentDirectory.root,
                 idleTimeout: TimeAmount = TurboFieldfareHTTPServer.idleTimeout,
                 group: MultiThreadedEventLoopGroup = .init(numberOfThreads: 1)) {
@@ -43,7 +48,12 @@ public actor TurboFieldfareHTTPServer {
         self.backend = backend
         self.coordinator = ServerCoordinator(queueLimit: queueLimit)
         self.heartbeatInterval = heartbeatInterval
-        self.visionCapability = visionCapability
+        self.visionWatch = visionWatch
+        if let visionWatch {
+            self.visionCapability = { visionWatch.lastKnown }
+        } else {
+            self.visionCapability = { visionCapability }
+        }
         self.attachmentRoot = attachmentRoot
         self.idleTimeout = idleTimeout
         ServerAttachmentDirectory.sweepAbandoned(in: attachmentRoot)
@@ -57,6 +67,7 @@ public actor TurboFieldfareHTTPServer {
         let heartbeatInterval = self.heartbeatInterval
         let childChannels = self.childChannels
         let visionCapability = self.visionCapability
+        let visionWatch = self.visionWatch
         let attachmentRoot = self.attachmentRoot
         let idleTimeout = self.idleTimeout
         let bootstrap = ServerBootstrap(group: group)
@@ -83,6 +94,7 @@ public actor TurboFieldfareHTTPServer {
                         coordinator: coordinator,
                         heartbeatInterval: heartbeatInterval,
                         visionCapability: visionCapability,
+                        visionWatch: visionWatch,
                         attachmentRoot: attachmentRoot,
                         childChannels: childChannels))
                 }
@@ -154,7 +166,8 @@ private final class ServerHTTPHandler: ChannelInboundHandler, @unchecked Sendabl
     private let coordinator: ServerCoordinator
     private let heartbeatInterval: TimeAmount
     private let childChannels: ChildChannelRegistry
-    private let visionCapability: String
+    private let visionCapability: @Sendable () -> String
+    private let visionWatch: VisionPackWatch?
     private let attachmentRoot: URL
     private var bodyParser: StreamingChatRequestBody?
     private var bodyError: (any Error)?
@@ -174,7 +187,8 @@ private final class ServerHTTPHandler: ChannelInboundHandler, @unchecked Sendabl
          backend: any ServerInferenceBackend,
          coordinator: ServerCoordinator,
          heartbeatInterval: TimeAmount,
-         visionCapability: String,
+         visionCapability: @escaping @Sendable () -> String,
+         visionWatch: VisionPackWatch? = nil,
          attachmentRoot: URL,
          childChannels: ChildChannelRegistry) {
         self.modelID = modelID
@@ -183,6 +197,7 @@ private final class ServerHTTPHandler: ChannelInboundHandler, @unchecked Sendabl
         self.coordinator = coordinator
         self.heartbeatInterval = heartbeatInterval
         self.visionCapability = visionCapability
+        self.visionWatch = visionWatch
         self.attachmentRoot = attachmentRoot
         self.childChannels = childChannels
     }
@@ -212,7 +227,7 @@ private final class ServerHTTPHandler: ChannelInboundHandler, @unchecked Sendabl
             // elsewhere is counted and dropped.
             bodyParser = Self.carriesChatBody(head)
                 ? StreamingChatRequestBody(attachmentRoot: attachmentRoot,
-                                           visionCapability: visionCapability)
+                                           visionCapability: visionCapability())
                 : nil
             bodyError = nil
             receivedBodyBytes = 0
@@ -305,20 +320,24 @@ private final class ServerHTTPHandler: ChannelInboundHandler, @unchecked Sendabl
                                   omittingEmptySubsequences: false).first.map(String.init) ?? head.uri
         switch (head.method, path) {
         case (.GET, "/health"):
-            writeJSON(context, status: .ok, object: [
-                "status": "ok",
-                "vision": visionCapability,
-            ])
+            withCheckedCapability(context) { context, vision in
+                self.writeJSON(context, status: .ok, object: [
+                    "status": "ok",
+                    "vision": vision,
+                ])
+            }
         case (.GET, "/v1/models"):
-            let response = OpenAIModelList(
-                object: "list",
-                data: [.init(id: modelID,
-                             object: "model",
-                             created: 0,
-                             ownedBy: "turbofieldfare",
-                             capabilities: visionCapability == "ready"
-                                ? ["text", "image"] : ["text"])])
-            writeCodable(context, status: .ok, response)
+            withCheckedCapability(context) { context, vision in
+                let response = OpenAIModelList(
+                    object: "list",
+                    data: [.init(id: self.modelID,
+                                 object: "model",
+                                 created: 0,
+                                 ownedBy: "turbofieldfare",
+                                 capabilities: vision == "ready"
+                                    ? ["text", "image"] : ["text"])])
+                self.writeCodable(context, status: .ok, response)
+            }
         case (.POST, "/v1/chat/completions"):
             guard head.headers.first(name: "content-type")?
                 .lowercased().hasPrefix("application/json") == true else {
@@ -339,6 +358,27 @@ private final class ServerHTTPHandler: ChannelInboundHandler, @unchecked Sendabl
         }
     }
 
+    /// Answers with the capability after a fresh look at the pack's files.
+    /// The look runs off the event loop, which every connection shares: a
+    /// stalled volume delays this answer and nothing else.
+    private func withCheckedCapability(
+        _ context: ChannelHandlerContext,
+        _ respond: @escaping @Sendable (ChannelHandlerContext, String) -> Void
+    ) {
+        guard let visionWatch else {
+            respond(context, visionCapability())
+            return
+        }
+        let contextBox = SendableContext(context)
+        let eventLoop = context.eventLoop
+        visionWatch.refresh { vision in
+            eventLoop.execute {
+                guard contextBox.value.channel.isActive else { return }
+                respond(contextBox.value, vision)
+            }
+        }
+    }
+
     private func handleCompletion(body: ParsedChatRequestBody,
                                   context: ChannelHandlerContext) {
         do {
@@ -347,6 +387,7 @@ private final class ServerHTTPHandler: ChannelInboundHandler, @unchecked Sendabl
                 decoded,
                 modelID: modelID,
                 dialect: chatDialect,
+                imagesReady: visionCapability() == "ready",
                 preStagedImages: body.stagedImages,
                 attachmentLease: body.lease)
             let responseID = "chatcmpl-" + UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")

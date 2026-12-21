@@ -43,7 +43,8 @@ do {
         queueLimit: arguments.queueLimit,
         backend: backend,
         chatDialect: backend.chatDialect,
-        visionCapability: backend.visionCapability)
+        visionCapability: backend.visionCapability,
+        visionWatch: backend.visionWatch)
     _ = try await server.start(port: arguments.port)
     print("TurboFieldfareServer ready at http://127.0.0.1:\(arguments.port) model=\(modelID) context=\(arguments.maxContext) prompt_cache=\(arguments.promptCacheMode.rawValue) vision=\(backend.visionCapability) vision_residency=\(arguments.visionResidency.rawValue)")
 

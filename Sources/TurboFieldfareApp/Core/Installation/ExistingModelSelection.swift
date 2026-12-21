@@ -10,7 +10,7 @@ public struct ExistingModelCandidate: Identifiable, Equatable, Sendable {
     /// False for a model family that has no vision pack to look for.
     public let supportsImages: Bool
     /// False for a family whose pack can be installed before its runtime
-    /// takes images (Qwen 3.6 for now).
+    /// takes images. Every family with a pack takes images today.
     public var imageInputAvailable = true
     public var canSelect: Bool { textStatus == .complete }
 
@@ -23,7 +23,9 @@ public struct ExistingModelCandidate: Identifiable, Equatable, Sendable {
     }
 
     public var visionSummary: String {
-        guard supportsImages else { return "Text only — image input is available for Gemma 4 and Inkling 2" }
+        guard supportsImages else {
+            return "Text only — image input is available for \(ModelFamily.imageInputFamilyNames)"
+        }
         guard imageInputAvailable else {
             let later = "image input for this model follows in a later version"
             return switch visionStatus {

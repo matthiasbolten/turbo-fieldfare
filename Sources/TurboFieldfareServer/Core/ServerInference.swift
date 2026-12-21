@@ -518,6 +518,13 @@ enum ServerRequestImages {
     /// the caller's; a failed allocation, the tower, or the GPU stay the
     /// server's own.
     static func requestError(forEncodeFailure error: any Error) -> any Error {
+        // The pack failing to open or verify mid-run is image support being
+        // unavailable, not a server fault.
+        if error is VisionPackError {
+            return ServerRequestError.invalid(
+                message: "image support is unavailable",
+                param: "messages", code: "vision_unavailable")
+        }
         guard let imageError = error as? VisionImageError else { return error }
         if case .allocationFailed = imageError { return error }
         return requestError(forUnreadable: imageError)
@@ -549,6 +556,9 @@ public actor ServerModelSession: ServerInferenceBackend {
     private let promptCacheDomain: ServerPromptCacheDomain
     private var promptCache = ServerPromptCache()
     public nonisolated let visionCapability: String
+    /// The startup pack, rechecked before every image request and by
+    /// `/health` and `/v1/models`.
+    public nonisolated let visionWatch: VisionPackWatch
     private let visionRuntime: (any VisionTower)?
     private let visionResidencyPolicy: VisionResidencyPolicy
 
@@ -637,12 +647,15 @@ public actor ServerModelSession: ServerInferenceBackend {
         // text-serving load must fail.
         let resolvedVisionPackURL = visionPackURL
             ?? (try? VisionPackLocation.companionURL(forTextModel: modelDirectory))
+        // Taken before the tower opens the pack, so the watch's comparison
+        // afterwards covers the very files that were verified.
+        let packBeforeOpen = resolvedVisionPackURL.map(VisionPackWatch.inspect)
         if !model.config.family.supportsImageInput {
-            // Only Gemma 4 and Inkling 2 have an image tower. A pack named on
-            // the command line must fail loudly here too.
+            // Only Gemma 4, Inkling 2 and Qwen 3.6 have an image tower. A
+            // pack named on the command line must fail loudly here too.
             guard visionPackURL == nil else {
                 throw VisionRuntimeError.invalidInput(
-                    "image input is only available for Gemma 4 and Inkling 2, "
+                    "image input is only available for \(ModelFamily.imageInputFamilyNames), "
                         + "not \(model.config.family.rawValue)")
             }
             visionRuntime = nil
@@ -674,6 +687,9 @@ public actor ServerModelSession: ServerInferenceBackend {
             visionRuntime = nil
             visionCapability = "missing"
         }
+        let visionWatch = VisionPackWatch(capability: visionCapability,
+                                          packURL: resolvedVisionPackURL,
+                                          baseline: packBeforeOpen)
         return ServerModelSession(context: context,
                                   model: model,
                                   tokenizer: tokenizer,
@@ -684,7 +700,8 @@ public actor ServerModelSession: ServerInferenceBackend {
                                   promptCacheMode: promptCacheMode,
                                   promptCacheDomain: promptCacheDomain,
                                   visionRuntime: visionRuntime,
-                                  visionCapability: visionCapability,
+                                  visionCapability: visionWatch.lastKnown,
+                                  visionWatch: visionWatch,
                                   visionResidencyPolicy: visionResidencyPolicy)
     }
 
@@ -715,6 +732,7 @@ public actor ServerModelSession: ServerInferenceBackend {
                  promptCacheDomain: ServerPromptCacheDomain,
                  visionRuntime: (any VisionTower)?,
                  visionCapability: String,
+                 visionWatch: VisionPackWatch,
                  visionResidencyPolicy: VisionResidencyPolicy) {
         self.context = context
         self.model = model
@@ -730,6 +748,20 @@ public actor ServerModelSession: ServerInferenceBackend {
         self.visionRuntime = visionRuntime
         self.visionResidencyPolicy = visionResidencyPolicy
         self.visionCapability = visionCapability
+        self.visionWatch = visionWatch
+    }
+
+    /// Refuses an image request unless the tower is open and its pack is
+    /// still the one checked at startup. Runs before any cache match, so a
+    /// cached image turn is not continued past a deleted or replaced pack,
+    /// and again after encoding, so features from a pack exchanged in between
+    /// never reach the model.
+    private func requireVisionPack() throws {
+        guard visionRuntime != nil, visionWatch.current() == "ready" else {
+            throw ServerRequestError.invalid(
+                message: "image support is unavailable",
+                param: "messages", code: "vision_unavailable")
+        }
     }
 
     public func generate(
@@ -742,6 +774,8 @@ public actor ServerModelSession: ServerInferenceBackend {
 
     public func prepare(_ request: ValidatedChatRequest) async throws -> ServerPreparedRequest {
         if !request.imageFiles.isEmpty {
+            try requireVisionPack()
+            try Self.requireNoReservedMarker(request, dialect: tokenizer.dialect)
             let softTokens = try imageSoftTokenCounts(request)
             try validateImageTokenBudget(request, softTokens: softTokens)
         }
@@ -977,6 +1011,23 @@ public actor ServerModelSession: ServerInferenceBackend {
         }
     }
 
+    /// Refuses vision-marker text in a Qwen image conversation. The cache
+    /// continues a hit by tokenizing only the new turn's text, which would let
+    /// marker text through that a full render refuses. Part of `prepare`, so
+    /// the refusal does not depend on the cache and still has its HTTP status:
+    /// a streamed answer starts only after it.
+    static func requireNoReservedMarker(
+        _ request: ValidatedChatRequest, dialect: ChatDialect
+    ) throws {
+        guard dialect == .chatml, let messages = request.multimodalMessages else { return }
+        do {
+            try QwenMultimodalPromptRenderer.requireNoReservedMarker(
+                messages: messages, tools: request.tools)
+        } catch let error as MultimodalPromptRendererError {
+            throw clientError(for: error) ?? error
+        }
+    }
+
     /// Renderer failures a client can cause with its own message content are
     /// request rejections, not server errors; the rest stay opaque and surface
     /// as 500s because they mean the server's own layout went wrong.
@@ -1029,10 +1080,8 @@ public actor ServerModelSession: ServerInferenceBackend {
         }
         let needsToolTemplate = usesToolTemplate(request)
         let isMultimodal = request.multimodalMessages != nil
-        if isMultimodal, visionRuntime == nil {
-            throw ServerRequestError.invalid(
-                message: "image support is unavailable",
-                param: "messages", code: "vision_unavailable")
+        if isMultimodal {
+            try requireVisionPack()
         }
 
         // Matched before any image is encoded. A multimodal hit continues from
@@ -1099,6 +1148,12 @@ public actor ServerModelSession: ServerInferenceBackend {
                 // the cached prefix is untouched and stays valid for the retry.
                 throw CancellationError()
             } catch {
+                // Without its pack the full render fails the same way; the
+                // cached prefix is untouched, so the refusal goes out as is.
+                if case ServerRequestError.invalid(_, _, "vision_unavailable") = error {
+                    throw error
+                }
+                try requireVisionPack()
                 ServerLog.promptCacheMiss(reason: .continuationBridgeUnavailable)
                 promptCache.invalidate()
                 let rendered = try await renderMultimodal(request)
@@ -1123,6 +1178,9 @@ public actor ServerModelSession: ServerInferenceBackend {
                 multimodalInput = rendered
             }
             completionStart = .reset
+        }
+        if multimodalInput != nil {
+            try requireVisionPack()
         }
         // What the template renders versus what actually prefills: on a text
         // cache hit the two genuinely differ, and that difference is the point

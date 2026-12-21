@@ -472,11 +472,11 @@ references lead to the supporting code and tests.
 
 The runtime supports four pinned instruction checkpoints: Gemma 4 26B-A4B,
 Qwen 3.6 35B-A3B, Inkling 2 Mini and Qwen4 35B-A3B. Image input works with
-Gemma 4 and Inkling 2 Mini and is optional: each model's vision tower and
+Gemma 4, Qwen 3.6 and Inkling 2 Mini and is optional: each model's vision tower and
 projector live in a separate companion pack, so an installation without that
 pack has the footprint it had before. The image tower requires M2 or newer;
-text-only inference remains available on M1. See [Images](#images). The two
-Qwen models run text only, and a request with an image is refused. Speculative expert prefetch is available for
+text-only inference remains available on M1. See [Images](#images). Qwen4
+runs text only, and a request with an image is refused. Speculative expert prefetch is available for
 Gemma 4 and Qwen 3.6.
 
 Inkling 2 Mini is a looped transformer (layers 6-17 run three times, 48 layer
@@ -654,6 +654,50 @@ measurements are in
 Both residency policies apply unchanged: under load on demand the routed
 experts are released before the tower runs and the tower's mapping is dropped
 after each encode.
+
+### Qwen 3.6
+
+Qwen's pack (about 0.9 GB) holds a 27-block ViT and a 2×2 merger. Images are
+resized to multiples of 32 pixels (`smart_resize`, 65,536 to 1,048,576 pixels,
+aspect ratio at most 200); each 32×32 block becomes one token, so an image
+takes 64 to 1,024 tokens. Preprocessing on the CPU and on the GPU gives the
+same bytes, which is what the app stores for a replay.
+
+Each image renders in place as `<|vision_start|>`, one `<|image_pad|>` row per
+token, `<|vision_end|>`. The merger's FP32 rows replace the pad rows in the
+chunk's FP16 hidden state. The text model's 10 attention layers rotate 64 of
+256 dimensions per head with interleaved MRoPE: an image row at grid position
+(r, c) gets (t, h, w) = (b, b + r, b + c), where b is the image's start plus
+the lineage offset Δ. After the image the position advances by max(H, W), not
+H·W, so Δ falls by H·W − max(H, W); text rows and decode rotate at KV index +
+Δ. Positions and mask stay causal, so an image may cross chunk boundaries.
+Text-only prompts keep Δ = 0 and rotate exactly as before.
+
+Δ belongs to the KV lineage: it is kept across continuations and rebuilt by
+a replay. The gated-DeltaNet state cannot rewind, so a chunk or decode step
+that fails after its first command buffer resets the runner and callers
+replay; a stop between two chunks of one image resets as well. Earlier
+failures keep the lineage.
+
+The server matches Qwen image conversations by their messages, as for Gemma:
+a text follow-up continues on the KV without encoding any image again, and a
+new image is rendered as a continuation of the cached turn. Each image's
+identity is its content hash and the exact bytes of message text before it,
+so [image, text] and [text, image] differ. Anything else prefills in full.
+The server rechecks the pack's files before every image request, a cache hit
+included, and again after encoding, against a snapshot from before it opened
+the pack; once a check finds the pack deleted or changed, image support is off
+until restart. The check never runs on the event loop.
+
+A stored conversation keeps each image's model-input copy, its size and token
+count. On reopening, every whole image run must have its record, and a user turn
+without records must not hold as many image tokens as the smallest image. A
+lone marker the model generated is not an image, also when an interrupted
+answer left it at the start of the next turn. The size gives
+the grid (height/32 × width/32), which must equal the token count, the run
+must sit between its two markers, and the re-encoded copy must give the same
+grid and digest; otherwise the conversation is readable but cannot be
+continued.
 
 ### Measured costs (Gemma 4)
 

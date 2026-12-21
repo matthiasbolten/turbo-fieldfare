@@ -1353,14 +1353,14 @@ public final class AppModel {
         visionRuntimeEnabled && isVisionRuntimeSupported && isVisionPackInstalled
     }
 
-    /// Image support is part of this build for Gemma 4 and Inkling 2. Hardware
+    /// Image support is part of this build for Gemma 4, Inkling 2 and
+    /// Qwen 3.6. Hardware
     /// support and companion-pack availability are separate so the inspector can
     /// explain either absence.
     public var visionRuntimeEnabled: Bool { activeFamily.supportsImageInput }
 
     /// Whether the selected model has an image pack the inspector installs.
-    /// Wider than `visionRuntimeEnabled`: Qwen 3.6's pack installs before its
-    /// runtime takes images.
+    /// The same families as `visionRuntimeEnabled` today.
     public var visionPackSupported: Bool { activeFamily.hasVisionPack }
 
     /// Whether expert prefetch works for the selected model.

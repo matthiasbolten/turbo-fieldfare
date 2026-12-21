@@ -12,6 +12,29 @@ import UniformTypeIdentifiers
 /// policy. Needs `scratch/qwen36.gturbo` and its image pack.
 @Suite(.serialized, .enabled(if: QwenRuntimeInputs.exist))
 struct QwenVisionRuntimeTests {
+    /// `openVisionTower` opens Qwen 3.6's tower for its text model, and
+    /// fails closed when the pack it is pointed at is missing or not a pack.
+    @Test func openVisionTowerOpensQwensTower() throws {
+        let context = try MetalContext()
+        let tower = try openVisionTower(textModelURL: QwenRuntimeInputs.textModel, context: context)
+        #expect(tower is QwenVisionRuntime)
+        #expect(tower.featureLayout == .qwen36)
+        let missing = FileManager.default.temporaryDirectory
+            .appendingPathComponent("no-pack-\(UUID()).vision.gturbo")
+        #expect(throws: (any Error).self) {
+            _ = try openVisionTower(textModelURL: QwenRuntimeInputs.textModel, context: context,
+                                    visionPackURL: missing)
+        }
+        let empty = FileManager.default.temporaryDirectory
+            .appendingPathComponent("empty-\(UUID()).vision.gturbo", isDirectory: true)
+        try FileManager.default.createDirectory(at: empty, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: empty) }
+        #expect(throws: (any Error).self) {
+            _ = try openVisionTower(textModelURL: QwenRuntimeInputs.textModel, context: context,
+                                    visionPackURL: empty)
+        }
+    }
+
     @Test func encodesAFileAndReplaysItsStoredCopy() async throws {
         let context = try MetalContext()
         let runtime = try QwenVisionRuntime.open(textModelURL: QwenRuntimeInputs.textModel, context: context)

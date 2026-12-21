@@ -1205,8 +1205,8 @@ Bildgrenzen, Dispatch-Fehler, Stützstellen, Tests und dieser Abschnitt.
   (Q/K-Normen, GDN-Kernels, Greedy-Kopf) kehren still zurück, wenn kein
   Compute-Encoder entsteht. Das betrifft alle Modelle und Textanfragen
   genauso und wäre eine eigene Änderung an Kernels, die auch Gemma nutzt.
-- Noch nicht verdrahtet (Phase 5): `ModelFamily.visionFeatureLayout` bleibt
-  für qwen36 nil, App, Server und CLI nehmen noch keine Qwen-Bilder an.
+- Noch nicht verdrahtet (in Phase 5 erledigt): `ModelFamily.visionFeatureLayout`
+  blieb für qwen36 nil, App, Server und CLI nahmen noch keine Qwen-Bilder an.
 
 ### Phase 5 – CLI, Server und App
 
@@ -1261,6 +1261,161 @@ Bildgrenzen, Dispatch-Fehler, Stützstellen, Tests und dieser Abschnitt.
     Bilder; Abbruch, Fehler, Austausch und Löschen des Packs.
   - Bildnachrichten mit und ohne Werkzeuge, gestreamt, unterbrochen, mit
     nachfolgenden textuellen Werkzeugergebnissen.
+
+**Stand (21.12., umgesetzt, nach drei Codex-Reviews nachgebessert):**
+
+- Laufzeit:
+  - `ModelFamily.visionFeatureLayout` liefert für qwen36 `.qwen36`;
+    `openVisionTower` öffnet `QwenVisionRuntime`. Damit gelten
+    `supportsImageInput` und `hasVisionPack` für Qwen 3.6. Fehlermeldungen
+    nennen die Familien über `ModelFamily.imageInputFamilyNames`.
+  - `MultimodalReplayImage` trägt das Raster. `restore` prüft vor dem
+    Kodieren (`checkReplaySpan`): Qwen verlangt ein Raster mit Seiten > 0 und
+    H·W = Spanlänge, und der Span muss genau die Pad-Folge zwischen
+    `<|vision_start|>` und `<|vision_end|>` sein. Andere Familien dürfen
+    kein Raster mitbringen. Nach dem Kodieren (`checkReplayFeatures`) müssen
+    Token-Zahl und Raster der Features zum Datensatz passen; der Digest
+    bindet nur die Pixel, nicht ihre Form.
+- CLI: `--image` und `image_file` laufen über den gemeinsamen Pfad
+  `vision.encodeImage(at:)`. Die Chunk-Schätzung für `auto` rechnet für Qwen
+  mit `QwenImagePreprocessor.geometry` (Token plus zwei Marker). Ein
+  Textteil mit `path` und ein `image_file`-Teil mit `text` werden abgelehnt;
+  vorher ging das Bild beziehungsweise der Text still verloren.
+- Server:
+  - `validate` nimmt `imagesReady` an. Bilder in Benutzernachrichten gelten
+    für Gemma und Inkling wie bisher und für ChatML nur bei
+    `vision == ready`; Bilder in Werkzeug- und Assistentennachrichten bleiben
+    abgelehnt (HTTP 400 `unsupported_content`).
+  - Bildidentität je Nachricht: `Bytes:Text-SHA-256:Bild-SHA-256`
+    (`ServerImageIdentity`), also Länge und Hash der UTF-8-Bytes des
+    Nachrichtentexts davor und der Bildinhalt. Damit unterscheiden sich
+    `[Bild, Text]` und `[Text, Bild]`, ein verschobenes Bild und vertauschte
+    Bilder; Byte-genau, weil Swift Strings kanonisch vergleicht („é“ gleich
+    „e“ + U+0301). Raster und Vorverarbeitung
+    sind durch die Bytes bestimmt (gleiche Bytes ergeben dasselbe Raster);
+    ein Wechsel der Vorverarbeitung ändert die Laufzeitidentität und damit
+    die Cache-Domäne.
+  - Keine eigene Qwen-Logik im Cache: Textfolgefragen treffen über
+    `matchTextContinuation`, neue Bilder laufen über `.renderThenResume`
+    und `encodeMultimodalUserContinuation`, alles andere wird voll neu
+    eingespielt. ChatML-Werkzeugfortsetzungen verfehlen den Cache mit
+    `unsupportedContinuation`: ChatML endet auch nach einem Werkzeugaufruf
+    mit `<|im_end|>`, der rohe Stoppgrund ist also Rundenende, nicht
+    Werkzeugaufruf, und die Brücke wird gar nicht versucht.
+  - Nach den Codex-Reviews:
+    - `VisionPackWatch` vergleicht Ordner (Gerät, Inode) und Dateien (Name,
+      Gerät, Inode, Größe, Änderungszeit) mit einer Aufnahme von *vor* dem
+      Öffnen des Packs. Geprüft wird vor jeder Bildanfrage (auch bei einem
+      Cache-Treffer), nach dem Kodieren sowie bei `/health` und
+      `/v1/models`. Findet eine Prüfung das Pack gelöscht, ergibt das
+      `missing`, abgeschnitten, ersetzt oder ergänzt `invalid`, beides bis
+      zum Neustart; ein nur gerade nicht lesbarer Ordner lehnt allein diese Anfrage ab. Welche Dateien nicht
+      zählen, entscheidet dieselbe Regel wie beim Öffnen
+      (`isSidecarEntry`). Ein `VisionPackError` beim Kodieren wird
+      `vision_unavailable` statt HTTP 500, ohne zweiten Versuch als voller
+      Neuaufbau.
+    - Die Dateizugriffe laufen nie auf der Event-Loop: Sie liest nur den
+      zuletzt bekannten Zustand, die Prüfung liegt in `prepare` und
+      `generate` oder auf einer eigenen Queue.
+    - Bei ChatML prüft der Server reservierte Vision-Marker in allen
+      Nachrichten und Werkzeugfeldern in `prepare`
+      (`QwenMultimodalPromptRenderer.requireNoReservedMarker`), also vor dem
+      Cache-Abgleich und vor dem Beginn eines Streams: Dieselbe Anfrage wird
+      mit und ohne Cache-Treffer gleich und mit HTTP 400 abgelehnt.
+    - Ein Inhaltsteil mit `text` und `image_url` zugleich wird abgelehnt,
+      ebenso ein vom Body-Parser abgelegtes Bild, das kein `image_url`-Teil
+      verwendet (für alle Familien).
+- App:
+  - `ConversationImageWriter` speichert für Qwen die Ausgabe von
+    `QwenImagePreprocessor.preprocess(fileURL:)` (CPU-Kopie, bitgleich mit
+    der GPU-Vorverarbeitung aus Phase 3) samt Maßen und Token-Zahl.
+  - `ConversationDocument` ordnet die Familie über die Template-Identität
+    zu, prüft die Markerfolge und leitet das Raster aus den Maßen ab
+    (Vielfache von 32, H·W = Token). Ein Widerspruch ergibt
+    `imageGridMismatch`; das Gespräch bleibt lesbar, lässt sich aber nicht
+    fortsetzen. In einer Benutzerrunde mit Bildern müssen Marker und
+    Bildzeilen genau zu den Datensätzen passen; jede andere Runde und das
+    Grenz-Token dürfen keine vollständige Bildfolge (Start, Pads, Ende)
+    enthalten, sonst `imageRecordMissing` (nach den Codex-Reviews: vorher
+    konnte ein fehlender Datensatz ein Bild in die falsche Folge rücken oder
+    die Runde als Text wiederherstellen). Einzelne Marker sind erlaubt: Das
+    Modell kann sie unsichtbar erzeugen, und das Gespräch lief damit weiter.
+    Eine Benutzerrunde ohne Datensätze darf aber keine 64 Bildzeilen
+    (`minimumTokens`, das kleinste Bild) enthalten: Das ist eine Bildrunde,
+    der Datensätze und ein Teil der Folge fehlen. Das Grenz-Token einer
+    abgebrochenen Antwort steht am Anfang der nächsten Runde und zählt dort
+    nicht mit; sonst machte ein dort erzeugter Marker die folgende Bildrunde
+    unfortsetzbar.
+    `restore` vergleicht die vollständigen Bildfolgen der ganzen Linie samt
+    Grenz-Token mit den Datensätzen (`checkQwenImageRunsRecorded`), bevor
+    das Pack angefragt wird.
+  - Das Raster läuft als optionales `gridRows`/`gridColumns` durch
+    `AppConversationReplayImage`, `DecodeReplayImage` (alte Nachrichten
+    dekodieren mit nil) und `RealInferenceClient` bis
+    `MultimodalReplayImage`. Eine halbe oder ungültige Angabe lehnt
+    `RealInferenceClient` ab.
+- Tests (neu): `QwenImageServerTests`, `QwenConversationDocumentTests`,
+  `QwenReplayImageTests`, `VisionFamilyFlagsTests`,
+  `CLIQwenImageEstimateTests`, `DecodeReplayImageGridTests`,
+  `VisionPackWatchTests`, `QwenReservedMarkerCheckTests`, dazu
+  `openVisionTowerOpensQwensTower` (fehlendes und leeres Pack schlagen fehl)
+  in `QwenVisionRuntimeTests`; angepasst `ExistingModelSelectionTests`,
+  `AppModelSelectionTests` und `AppVisionPackLayoutProbeTests` (Qwen nimmt
+  Bilder erst mit installiertem Pack und unterstützter Hardware an).
+- Echte Läufe (M3 Max 48 GB, macOS 26.7.3, Swift 6.4.4, Basis `8e4f1bf` mit
+  den Änderungen dieser Phase, `--temperature 0`):
+  - CLI, Zebra-Bild 512×512 (aus `/Library/User Pictures`): „The animal in
+    this picture is a zebra.“, 282 Prompt-Token, Encode 0,80 s.
+    Kopfrichtung „right“ stimmt; ein 512×256-Ausschnitt ebenso.
+  - Server (`--max-context 8192`, `vision=ready`, `/v1/models` mit
+    `["text","image"]`): Bild → „This is a zebra.“ (cached 0); Textfolgefrage
+    cached 284 von 312, pp 0,44 s ohne Tower; neues Bild als Fortsetzung
+    cached 313 von 597 („electric guitar“); Folgefrage nennt beide Dinge,
+    cached 608 von 634. Gestreamt gleiche Antwort. Bild im Werkzeugergebnis:
+    HTTP 400. Ein nach 11 s abgebrochener Stream wird als „cancelled by
+    client“ beendet; die nächste Anfrage läuft normal (voller Prefill).
+  - Server nach dem zweiten Codex-Review, mit einer Kopie des Packs, deren
+    Nachweis auf ihren Ort umgeschrieben war (eine unveränderte Kopie lehnt
+    der Server als `invalid` ab): Antworten und Cache-Treffer wie oben
+    (284 von 312, 313 von 597). Markertext in einer gestreamten Anfrage:
+    HTTP 400 vor dem Stream. Nach dem Entfernen des Packs im Betrieb:
+    Folgefrage auf das Bild im Cache und neues Bild `vision_unavailable`,
+    `/health` `missing`, `/v1/models` nur `text`; das zurückgelegte Pack
+    bleibt bis zum Neustart aus, Textanfragen laufen weiter.
+- Noch offen:
+  - Die App selbst (Bild senden, Verlauf schließen und wieder öffnen,
+    mehrere Bildrunden) ist nur auf Dokument- und Protokollebene getestet,
+    nicht in der laufenden App.
+  - Austausch und Abschneiden des Packs sind nur an `VisionPackWatch` mit
+    kleinen Testdateien geprüft, das Löschen im Betrieb auch am echten
+    Server mit `on-demand`, nicht mit `keep-ready`. Ein Austausch genau
+    zwischen Prüfung und Kodieren hat keinen automatischen Test. CLI und App
+    verlassen sich auf die Prüfungen beim Öffnen des Packs.
+  - Bildnachrichten gefolgt von textuellen Werkzeugergebnissen sind nur
+    über den Cache-Fehlgriff (`unsupportedContinuation`, volle
+    Neueinspielung) abgedeckt, nicht mit dem echten Modell.
+  - Dass ein Cache-Treffer den Tower nicht erneut startet, zeigt der echte
+    Serverlauf (0,44 s Prefill für 28 Token, kein Encode); ein
+    automatischer Test mit zählendem Tower fehlt, weil die Server-Sitzung
+    ein geladenes Modell braucht. Der Cache-Test prüft nur die
+    Cache-Entscheidung.
+  - Ein Qwen-Textverlauf mit einer *vollständigen* Bildfolge aus wörtlich
+    getippten oder erzeugten Markern lässt sich nicht fortsetzen
+    (fail-closed), ebenso einer mit 64 oder mehr wörtlich getippten
+    `<|image_pad|>` in einer Nachricht; beides ist von einem Bild ohne
+    Datensatz nicht zu unterscheiden.
+  - Aus dem dritten Codex-Review, nicht geändert: Verschwindet das Pack
+    während des Kodierens und liegt es vor der nächsten Prüfung unverändert
+    wieder da, bleibt die Bildunterstützung an (die betroffene Anfrage wird
+    abgelehnt, und das Pack wird beim Öffnen neu geprüft). Eine hängende
+    Prüfung für `/health` oder `/v1/models` kann nach dem Herunterfahren
+    enden; SwiftNIO meldet das als Fehler. Schon vor Phase 5 vorhanden:
+    `--score-tokens` ignoriert ein `--image` ohne Meldung, und die frühe
+    Kontextprüfung für Bilder ist eine Näherung.
+  - Aus dem zweiten Codex-Review, schon vor Phase 5 vorhanden und nicht
+    geändert: Bei Gemma und Inkling fallen fehlende Bild-Datensätze beim
+    Wiederherstellen nicht auf, und manche Fehler beim Öffnen des Packs
+    (`ModelError`, Foundation) enden weiter als HTTP 500.
 
 ### Phase 6 – Validierung und Messung
 

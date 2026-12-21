@@ -18,6 +18,9 @@ public enum ConversationRecordError: Error, Equatable, Sendable,
     /// The turn reported that a picture's stored copy could not be written,
     /// while its recorded IDs still hold that picture's placeholders.
     case imageRecordMissing
+    /// Qwen 3.6: a stored image's recorded size does not give the grid its
+    /// recorded image tokens need, so its rows would be placed wrongly.
+    case imageGridMismatch
 
     public var description: String {
         switch self {
@@ -27,6 +30,8 @@ public enum ConversationRecordError: Error, Equatable, Sendable,
             return "a stored image's soft tokens are not in the turn that cites it"
         case .imageRecordMissing:
             return "a stored image was never written, and its turn still cites it"
+        case .imageGridMismatch:
+            return "a stored image's size does not fit its recorded image tokens"
         }
     }
 }
@@ -62,6 +67,9 @@ public struct ConversationDocument: Sendable {
         var tokenIDs: [Int32] = []
         var images: [AppConversationReplayImage] = []
         var committedTurns = 0
+        // What the last answer left outside the KV. The next turn was
+        // prefilled with it in front, and its recorded tokens start with it.
+        var replayedBoundary: [Int32] = []
         var failure: ConversationRecordError?
 
         for record in opened.records {
@@ -100,6 +108,20 @@ public struct ConversationDocument: Sendable {
                 failure = .turnWithoutTokens
                 continue
             }
+            let family = Self.imageFamily(for: opened.meta.identity)
+            // Those tokens are the answer's: a marker the model generated
+            // there is not one of this turn's images.
+            let inherited = family == .qwen36 && turn.role == .user
+                && tokens.starts(with: replayedBoundary) ? replayedBoundary.count : 0
+            let ownTokens = Array(tokens.dropFirst(inherited))
+            replayedBoundary = turn.boundary.map { $0.needsReplay ? $0.tokens : [] } ?? []
+            if family == .qwen36, !Self.qwenRunsMatchRecords(
+                role: turn.role, tokens: ownTokens, images: turn.images) {
+                // A run with no record would replay as ordinary tokens, or
+                // take another image's pixels; neither is this conversation.
+                failure = .imageRecordMissing
+                continue
+            }
             for (indexInTurn, image) in turn.images.enumerated() {
                 // Counted within this turn, because that is what the search
                 // walks. Passing the conversation-wide count made the second
@@ -108,20 +130,42 @@ public struct ConversationDocument: Sendable {
                 // turn, so any chat with pictures in two different turns could
                 // never be continued again.
                 guard let span = imageSpan(
-                    in: tokens, softTokens: image.softTokens,
-                    offset: tokenIDs.count, alreadyPlaced: indexInTurn,
-                    placeholder: imagePlaceholderID(for: opened.meta.identity)) else {
+                    in: ownTokens, softTokens: image.softTokens,
+                    offset: tokenIDs.count + inherited, alreadyPlaced: indexInTurn,
+                    placeholder: imagePlaceholderID(for: opened.meta.identity),
+                    markers: family == .qwen36
+                        ? (QwenMultimodalPromptRenderer.visionStartID,
+                           QwenMultimodalPromptRenderer.visionEndID)
+                        : nil) else {
                     failure = .imageSpanNotInItsTurn
                     break
+                }
+                var grid: (rows: Int, columns: Int)?
+                if family == .qwen36 {
+                    guard let derived = Self.qwenGrid(width: image.width, height: image.height,
+                                                      softTokens: image.softTokens) else {
+                        failure = .imageGridMismatch
+                        break
+                    }
+                    grid = derived
                 }
                 images.append(AppConversationReplayImage(
                     tokenLowerBound: span,
                     tokenCount: image.softTokens,
                     fileURL: directory.appendingPathComponent(image.pixelsFile),
-                    expectedDigest: image.modelInputDigest))
+                    expectedDigest: image.modelInputDigest,
+                    gridRows: grid?.rows,
+                    gridColumns: grid?.columns))
             }
             tokenIDs += tokens
             if turn.role == .user { committedTurns += 1 }
+        }
+
+        if failure == nil, Self.imageFamily(for: opened.meta.identity) == .qwen36,
+           QwenMultimodalPromptRenderer.imageRuns(
+               in: tokenIDs + opened.meta.boundary.tokens).count != images.count {
+            // A run in the boundary, which no turn's record can cover.
+            failure = .imageRecordMissing
         }
 
         let lineage: Result<AppConversationLineage, ConversationRecordError>
@@ -143,9 +187,63 @@ public struct ConversationDocument: Sendable {
     /// its template identity. Gemma's id is an ordinary text token in
     /// Inkling's vocabulary and the other way round, so it must not be guessed.
     static func imagePlaceholderID(for identity: ConversationIdentity) -> Int32 {
-        identity.templateIdentity == GFTokenizer.chatTemplateIdentity(for: .inkling2)
-            ? InklingMultimodalPromptRenderer.imageTokenID
-            : MultimodalPromptRenderer.imageTokenID
+        switch imageFamily(for: identity) {
+        case .inkling2: InklingMultimodalPromptRenderer.imageTokenID
+        case .qwen36: QwenMultimodalPromptRenderer.imageTokenID
+        default: MultimodalPromptRenderer.imageTokenID
+        }
+    }
+
+    /// The family whose image tokens the conversation holds, told by its
+    /// template identity; Gemma 4 for any other identity, as before.
+    static func imageFamily(for identity: ConversationIdentity) -> ModelFamily {
+        switch identity.templateIdentity {
+        case GFTokenizer.chatTemplateIdentity(for: .inkling2): .inkling2
+        case GFTokenizer.chatTemplateIdentity(for: .qwen36): .qwen36
+        default: .gemma4
+        }
+    }
+
+    /// Whether a Qwen turn's image runs are exactly its records.
+    ///
+    /// A user turn with images takes its markers from them alone (the prompt
+    /// renderer refuses marker text beside an image), so every marker and row
+    /// must be accounted for; the span search then pins each record to its own
+    /// run in order. Any other turn has no records and must hold no whole run.
+    /// It may hold a lone marker or pad: the model can generate one, which no
+    /// visible text shows, and a text turn can spell one out. A user turn with
+    /// as many rows as the smallest image has is not such a text: it is an
+    /// image turn that lost its records and part of its run.
+    static func qwenRunsMatchRecords(role: ConversationTurnRecord.Role, tokens: [Int32],
+                                     images: [ConversationImageRecord]) -> Bool {
+        let runs = QwenMultimodalPromptRenderer.imageRuns(in: tokens)
+        func count(_ id: Int32) -> Int { tokens.count { $0 == id } }
+        guard !images.isEmpty else {
+            return runs.isEmpty && (role != .user
+                || count(QwenMultimodalPromptRenderer.imageTokenID)
+                    < QwenImageGeometry.minimumTokens)
+        }
+        guard role == .user else { return false }
+        guard images.allSatisfy({ $0.softTokens > 0 }) else { return false }
+        return count(QwenMultimodalPromptRenderer.visionStartID) == images.count
+            && count(QwenMultimodalPromptRenderer.visionEndID) == images.count
+            && count(QwenMultimodalPromptRenderer.imageTokenID)
+                == images.reduce(0) { $0.addingReportingOverflow($1.softTokens).partialValue }
+    }
+
+    /// Qwen 3.6's merged grid from the stored copy's recorded size: one
+    /// image token per 32×32 block, so both sides must be multiples of 32
+    /// and the blocks must be exactly the recorded image tokens.
+    static func qwenGrid(width: Int, height: Int,
+                         softTokens: Int) -> (rows: Int, columns: Int)? {
+        let factor = QwenImageGeometry.factor
+        guard width > 0, height > 0, width % factor == 0, height % factor == 0 else {
+            return nil
+        }
+        let rows = height / factor, columns = width / factor
+        let (product, overflow) = rows.multipliedReportingOverflow(by: columns)
+        guard !overflow, product == softTokens else { return nil }
+        return (rows, columns)
     }
 
     /// Finds the nth run of image placeholders inside one turn's tokens, where
@@ -153,9 +251,12 @@ public struct ConversationDocument: Sendable {
     ///
     /// Located rather than stored: a recorded offset and a recorded token
     /// sequence can disagree, and then the tower's features land on text.
+    /// With `markers`, the run must sit directly between the opening and the
+    /// closing marker, as Qwen's template writes it.
     private static func imageSpan(in tokens: [Int32], softTokens: Int,
                                   offset: Int, alreadyPlaced: Int,
-                                  placeholder: Int32) -> Int? {
+                                  placeholder: Int32,
+                                  markers: (open: Int32, close: Int32)? = nil) -> Int? {
         var index = 0
         var seen = 0
         while index < tokens.count {
@@ -167,6 +268,10 @@ public struct ConversationDocument: Sendable {
             while end < tokens.count, tokens[end] == placeholder { end += 1 }
             if seen == alreadyPlaced {
                 guard end - index == softTokens else { return nil }
+                if let markers {
+                    guard index > 0, tokens[index - 1] == markers.open,
+                          end < tokens.count, tokens[end] == markers.close else { return nil }
+                }
                 return offset + index
             }
             seen += 1

@@ -48,13 +48,20 @@ public struct AppConversationReplayImage: Sendable, Equatable {
     public let tokenCount: Int
     public let fileURL: URL
     public let expectedDigest: String
+    /// Qwen 3.6: the merged grid (rows, columns) derived from the stored
+    /// copy's recorded size. Nil for the other families.
+    public let gridRows: Int?
+    public let gridColumns: Int?
 
     public init(tokenLowerBound: Int, tokenCount: Int,
-                fileURL: URL, expectedDigest: String) {
+                fileURL: URL, expectedDigest: String,
+                gridRows: Int? = nil, gridColumns: Int? = nil) {
         self.tokenLowerBound = tokenLowerBound
         self.tokenCount = tokenCount
         self.fileURL = fileURL
         self.expectedDigest = expectedDigest
+        self.gridRows = gridRows
+        self.gridColumns = gridColumns
     }
 }
 

@@ -137,11 +137,25 @@ public final class RealInferenceClient: AppModelLifecycleClient, @unchecked Send
                                 + "offset \($0.tokenLowerBound) of a "
                                 + "\(lineage.tokenIDs.count)-token conversation")
                     }
+                    // Both halves or neither; the restore refuses a grid
+                    // that does not fit the span or the model.
+                    let grid: VisionImageGrid?
+                    switch ($0.gridRows, $0.gridColumns) {
+                    case (nil, nil):
+                        grid = nil
+                    case let (rows?, columns?) where rows > 0 && columns > 0
+                        && rows <= $0.tokenCount && columns <= $0.tokenCount:
+                        grid = VisionImageGrid(rows: rows, columns: columns)
+                    default:
+                        throw AppInferenceError.conversationRestoreFailed(
+                            "a stored image has an incomplete or invalid grid")
+                    }
                     return MultimodalReplayImage(
                         tokenRange: $0.tokenLowerBound
                             ..< ($0.tokenLowerBound + $0.tokenCount),
                         pixelsURL: $0.fileURL,
-                        expectedDigest: $0.expectedDigest)
+                        expectedDigest: $0.expectedDigest,
+                        grid: grid)
                 },
                 uncommittedBoundary: lineage.boundaryTokenIDs,
                 boundaryNeedsReplay: lineage.boundaryNeedsReplay),

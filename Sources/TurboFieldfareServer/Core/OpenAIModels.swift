@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import TurboFieldfare
 
@@ -461,7 +462,7 @@ public struct ValidatedChatRequest: Sendable {
     public let messages: [GFTokenizer.Message]
     public let multimodalMessages: [MultimodalMessage]?
     public let imageFiles: [UUID: URL]
-    /// Content SHA-256 of each message's images, in order, aligned with
+    /// Identity of each message's images, in order, aligned with
     /// `messages`. Staged image UUIDs are fresh per request, so they cannot
     /// identify an image across turns; the content hash can. Empty for
     /// text-only requests.
@@ -553,13 +554,20 @@ private enum OpenAIToolName {
 }
 
 public enum OpenAIRequestValidator {
+    /// `imagesReady`: the loaded model's image pack opened. Gemma 4 and
+    /// Inkling 2 accept image parts here either way and refuse them later
+    /// when the pack is missing; Qwen 3.6 (ChatML) accepts them only with an
+    /// open pack, so a text-only Qwen server answers as it always has. Qwen4
+    /// takes no images whatever this says.
     public static func validate(_ request: OpenAIChatRequest,
                                 modelID: String,
-                                dialect: ChatDialect = .gemma) throws -> ValidatedChatRequest {
+                                dialect: ChatDialect = .gemma,
+                                imagesReady: Bool = false) throws -> ValidatedChatRequest {
         try validate(
             request,
             modelID: modelID,
             dialect: dialect,
+            imagesReady: imagesReady,
             preStagedImages: [:],
             attachmentLease: nil)
     }
@@ -567,6 +575,7 @@ public enum OpenAIRequestValidator {
     static func validate(_ request: OpenAIChatRequest,
                          modelID: String,
                          dialect: ChatDialect,
+                         imagesReady: Bool = false,
                          preStagedImages: [String: ServerStagedImage],
                          attachmentLease: ServerAttachmentLease?) throws -> ValidatedChatRequest {
         guard request.model == modelID else { throw ServerRequestError.unknownModel }
@@ -662,6 +671,7 @@ public enum OpenAIRequestValidator {
         let validatedMessages = try validateMessages(
             request.messages,
             dialect: dialect,
+            imagesReady: imagesReady,
             preStagedImages: preStagedImages,
             attachmentLease: attachmentLease)
         let config = GenerationConfig(maxNewTokens: maximum,
@@ -796,6 +806,7 @@ public enum OpenAIRequestValidator {
     private static func validateMessages(
         _ input: [OpenAIChatMessage],
         dialect: ChatDialect,
+        imagesReady: Bool,
         preStagedImages: [String: ServerStagedImage],
         attachmentLease: ServerAttachmentLease?
     ) throws -> ValidatedMessages {
@@ -810,6 +821,7 @@ public enum OpenAIRequestValidator {
         var messageIdentities: [String] = []
         var store: ServerAttachmentStore?
         var sawConversationMessage = false
+        var usedStagedTokens: Set<String> = []
         for message in input {
             guard let role = GFTokenizer.Role(rawValue: message.role) else {
                 throw invalid("unsupported message role \(message.role)",
@@ -840,6 +852,12 @@ public enum OpenAIRequestValidator {
                             throw invalid("text content part requires text",
                                           "messages", "invalid_message")
                         }
+                        // An image riding on a text part would be staged by the
+                        // body parser and then never shown to the model.
+                        guard part.imageURL == nil else {
+                            throw invalid("a text content part must not carry an image_url",
+                                          "messages", "invalid_message")
+                        }
                         joined += text
                         orderedContent.append(.text(text))
                     case "image_url":
@@ -847,12 +865,17 @@ public enum OpenAIRequestValidator {
                             throw invalid("image_url is supported only in user messages",
                                           "messages", "unsupported_content")
                         }
-                        guard dialect == .gemma || dialect == .inkling else {
+                        guard dialect == .gemma || dialect == .inkling
+                                || (dialect == .chatml && imagesReady) else {
                             throw invalid("the loaded model does not support images",
                                           "messages", "vision_unavailable")
                         }
                         guard let image = part.imageURL else {
                             throw invalid("image_url content part requires an image_url object",
+                                          "messages", "invalid_message")
+                        }
+                        guard part.text == nil else {
+                            throw invalid("an image_url content part must not carry text",
                                           "messages", "invalid_message")
                         }
                         guard image.detail == nil || image.detail == "auto" else {
@@ -867,13 +890,19 @@ public enum OpenAIRequestValidator {
                                 throw invalid("image attachment lease is missing",
                                               "messages", "invalid_image")
                             }
+                            usedStagedTokens.insert(token)
                             staged = existing
                         } else {
                             if store == nil { store = try ServerAttachmentStore() }
                             staged = try store!.stage(dataURL: image.url)
                         }
                         imageFiles[staged.id] = staged.fileURL
-                        messageIdentities.append(staged.sha256)
+                        // Where the image sits in its message, not only which
+                        // image it is: the flattened text cannot tell
+                        // [image, text] from [text, image].
+                        messageIdentities.append(
+                            ServerImageIdentity.string(textBefore: joined,
+                                                       sha256: staged.sha256))
                         orderedContent.append(.image(id: staged.id))
                     default:
                         throw invalid("unsupported content part \(part.type)",
@@ -969,6 +998,13 @@ public enum OpenAIRequestValidator {
             imageIdentities.append(messageIdentities)
             messageIdentities = []
         }
+        // Every image the body parser staged must be an image part the model
+        // sees. One staged anywhere else (an unknown field, a text value that
+        // was a data URL) would be accepted and then silently left out.
+        guard Set(preStagedImages.keys).isSubset(of: usedStagedTokens) else {
+            throw invalid("an image was sent outside an image_url content part",
+                          "messages", "invalid_message")
+        }
         return ValidatedMessages(
             messages: result,
             multimodal: imageFiles.isEmpty ? nil : multimodal,
@@ -981,5 +1017,20 @@ public enum OpenAIRequestValidator {
                                 _ param: String?,
                                 _ code: String) -> ServerRequestError {
         .invalid(message: message, param: param, code: code)
+    }
+}
+
+/// One image's identity inside its message, as the prompt cache compares it:
+/// the UTF-8 length and SHA-256 of the message text before the image, then
+/// the image's content SHA-256. The text is taken byte for byte: Swift string
+/// equality is canonical, so "é" and "e\u{301}" compare equal and a length
+/// alone would let ["é", "x", image] match ["e\u{301}", image, "x"]. The
+/// tower's preprocessing is fixed for the server's lifetime and enters the
+/// cache domain through the runtime identity, so it needs no field here.
+enum ServerImageIdentity {
+    static func string(textBefore: String, sha256: String) -> String {
+        let bytes = Data(textBefore.utf8)
+        let textDigest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+        return "\(bytes.count):\(textDigest):\(sha256)"
     }
 }

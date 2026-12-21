@@ -5,9 +5,8 @@ import Metal
 /// pack, and the expert-cache release before each encode. Its features
 /// carry each image's merged grid.
 ///
-/// Not yet reachable from `openVisionTower`: no runner takes Qwen features
-/// before phase 4 of docs/QWEN36_VISION_PLAN.md, and image input stays off
-/// until phase 5. The pack is checked when the runtime opens; under
+/// `openVisionTower` opens it for a Qwen 3.6 text model. The pack is checked
+/// when the runtime opens; under
 /// `.onDemand` its 0.9 GB of mapped weights and the folded patch weight are
 /// dropped after each image, `.keepReady` holds them.
 public final class QwenVisionRuntime: VisionTower {

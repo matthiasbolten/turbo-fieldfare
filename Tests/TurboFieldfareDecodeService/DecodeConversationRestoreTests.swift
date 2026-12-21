@@ -256,3 +256,41 @@ import TurboFieldfareDecodeProtocol
         #expect(!ConversationStoreLocation.contains(images.appendingPathComponent("../../../outside.png"), forAppDataDirectory: root))
     }
 }
+
+/// Qwen 3.6's grid rides the restore request beside each image; the other
+/// families' messages carry none and decode as before.
+@Suite struct DecodeReplayImageGridTests {
+    @Test func aQwenGridSurvivesTheWire() throws {
+        let image = DecodeReplayImage(tokenLowerBound: 3, tokenCount: 6, path: "/tmp/q.png",
+                                      expectedDigest: "cd34", gridRows: 2, gridColumns: 3)
+        let data = try JSONEncoder().encode(image)
+        #expect(try JSONDecoder().decode(DecodeReplayImage.self, from: data) == image)
+    }
+
+    @Test func anImageWithoutAGridDecodesAsBefore() throws {
+        let json = #"{"tokenLowerBound":12,"tokenCount":256,"path":"/tmp/a.png","expectedDigest":"ab12"}"#
+        let image = try JSONDecoder().decode(DecodeReplayImage.self, from: Data(json.utf8))
+        #expect(image.gridRows == nil)
+        #expect(image.gridColumns == nil)
+        #expect(image == DecodeReplayImage(tokenLowerBound: 12, tokenCount: 256,
+                                           path: "/tmp/a.png", expectedDigest: "ab12"))
+    }
+
+    @Test func theServicePassesTheGridToTheLineage() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("grid-replay-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let images = root.appendingPathComponent("conversations/\(UUID())/images", isDirectory: true)
+        try FileManager.default.createDirectory(at: images, withIntermediateDirectories: true)
+        let file = images.appendingPathComponent("q.png")
+        try Data([0]).write(to: file)
+        let request = DecodeRestoreConversationRequest(
+            tokenIDs: Array(repeating: 1, count: 10),
+            images: [DecodeReplayImage(tokenLowerBound: 2, tokenCount: 6, path: file.path,
+                                       expectedDigest: "cd34", gridRows: 2, gridColumns: 3)],
+            boundaryTokenIDs: [7], boundaryNeedsReplay: false, committedTurns: 1,
+            maxContextTokens: 8_192)
+        let lineage = try TurboFieldfareDecodeServiceMain.restoreLineage(request, appDataDirectory: root)
+        #expect(lineage.images.map(\.gridRows) == [2])
+        #expect(lineage.images.map(\.gridColumns) == [3])
+    }
+}

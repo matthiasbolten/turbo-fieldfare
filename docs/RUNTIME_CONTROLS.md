@@ -79,8 +79,8 @@ including prompt or generated content.
 
 ## Image controls
 
-Image input needs the companion pack installed beside the text model. Gemma 4
-and Inkling 2 Mini have one each; the Qwen models have none. Without it, these
+Image input needs the companion pack installed beside the text model. Gemma 4,
+Qwen 3.6 and Inkling 2 Mini have one each; Qwen4 has none. Without it, these
 controls have nothing to select.
 
 | Control | Values | Default | Effect |
@@ -94,8 +94,8 @@ which is repeatable, and `--chat-prompt`. The server takes the first two.
 A request whose images cannot fit the selected context is refused before any
 pixel is decoded. The rejection reports the token cost, not the number of
 images, because an image's cost scales with its dimensions: at most 280
-tokens on Gemma 4 and at most 1,024 on Inkling 2, where larger images are
-scaled down to fit.
+tokens on Gemma 4 and at most 1,024 on Qwen 3.6 and Inkling 2, where larger
+images are scaled down to fit.
 
 ## Run an experiment
 

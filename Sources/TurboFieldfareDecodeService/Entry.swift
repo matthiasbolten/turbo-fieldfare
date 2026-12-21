@@ -408,7 +408,9 @@ enum DecodeServiceError: Error, CustomStringConvertible {
                 tokenLowerBound: image.tokenLowerBound,
                 tokenCount: image.tokenCount,
                 fileURL: url,
-                expectedDigest: image.expectedDigest)
+                expectedDigest: image.expectedDigest,
+                gridRows: image.gridRows,
+                gridColumns: image.gridColumns)
         }
         return AppConversationLineage(
             tokenIDs: request.tokenIDs,

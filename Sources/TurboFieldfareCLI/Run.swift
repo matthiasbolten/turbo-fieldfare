@@ -74,7 +74,8 @@ public func run(args: Args,
         let tokenizer = try await GFTokenizer.load(forModelDirectory: modelURL)
         let architecture = try ArchConfig.forModelDirectory(modelURL)
         guard !input.hasImages || architecture.family.supportsImageInput else {
-            return errored(stderr, "image input is only available for Gemma 4 and Inkling 2, "
+            return errored(stderr, "image input is only available for "
+                           + "\(ModelFamily.imageInputFamilyNames), "
                            + "not \(architecture.family.rawValue)", 2)
         }
         guard args.maxContext <= architecture.maxPositionEmbeddings else {
@@ -198,6 +199,8 @@ public func run(args: Args,
                 ? Gemma4ImagePreprocessor(device: device, config: VisionConfig()) : nil
             let inklingPreprocessor = layout == .inkling2
                 ? InklingImagePreprocessor(device: device) : nil
+            let qwenPreprocessor = layout == .qwen36
+                ? QwenImagePreprocessor(device: device) : nil
             var projected = 0
             for id in ordered {
                 guard let url = imageURLs[id] else { continue }
@@ -208,6 +211,9 @@ public func run(args: Args,
                 } else if let inklingPreprocessor {
                     // Headers only; images above the limit are scaled down.
                     projected += try inklingPreprocessor.geometry(fileURL: url).tokenCount
+                } else if let qwenPreprocessor {
+                    // Headers only, as the tower plans it.
+                    projected += try qwenPreprocessor.geometry(fileURL: url).tokenCount
                 }
                 projected += VisionImageTokenBudget.markerTokensPerImage(for: layout)
             }
@@ -532,6 +538,8 @@ func estimatedPromptTokens(
             // failing here says why, before the load.
             if layout == .inkling2 {
                 total += try InklingImagePreprocessor(device: device).geometry(fileURL: url).tokenCount
+            } else if layout == .qwen36 {
+                total += try QwenImagePreprocessor(device: device).geometry(fileURL: url).tokenCount
             } else {
                 total += try Gemma4ImagePreprocessor(device: device, config: VisionConfig())
                     .plan(fileURL: url).geometry.softTokenCount
@@ -593,11 +601,23 @@ func parseInput(args: Args) throws -> PromptInput {
                         throw ArgsError.invalidValue(
                             flag: "--messages-file", value: "text part is missing text")
                     }
+                    // Taking the text alone would answer as though the image
+                    // had not been sent.
+                    guard part.path == nil else {
+                        throw ArgsError.invalidValue(
+                            flag: "--messages-file",
+                            value: "text part must not carry a path; use an image_file part")
+                    }
                     return .text(text)
                 case "image_file":
                     guard role == .user, let path = part.path else {
                         throw ArgsError.invalidValue(
                             flag: "--messages-file", value: "image_file requires a user role and path")
+                    }
+                    guard part.text == nil else {
+                        throw ArgsError.invalidValue(
+                            flag: "--messages-file",
+                            value: "image_file part must not carry text; use a text part")
                     }
                     let id = UUID()
                     // Test the string, not a URL: `URL(fileURLWithPath:)`

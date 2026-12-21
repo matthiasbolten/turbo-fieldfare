@@ -340,8 +340,9 @@ prompt text, tool arguments, headers, or request bodies.
 
 ## Images
 
-Gemma 4 and Inkling 2 Mini accept images when their companion pack is
-installed; Qwen models refuse them with `vision_unavailable`.
+Gemma 4, Qwen 3.6 and Inkling 2 Mini accept images when their companion pack is
+installed; Qwen4 refuses them with `vision_unavailable`, and so does Qwen 3.6
+without an open pack.
 
 `messages[].content` accepts `image_url` parts in user messages. An
 `image_url` on any other role returns HTTP 400. The URL must be a data URL,
@@ -351,17 +352,33 @@ Image bytes go to disk as the request body arrives, so a large upload does not
 sit in memory. Before any pixel is decoded, the server works out how many
 tokens the images will occupy and rejects the request if they do not fit the
 context. An image costs at most 280 tokens on Gemma 4 and at most 1,024 on
-Inkling 2, plus its marker tokens. Bodies and images over their limits return
+Qwen 3.6 and Inkling 2, plus its marker tokens. Bodies and images over their limits return
 HTTP 413.
 
 The prompt cache keeps reusing the conversation's KV across image turns. It
-compares every earlier image by the SHA-256 of its bytes, so a different
-picture with identical text, or the same pictures in another order, starts a
-fresh prefill instead of resuming. On Inkling only the images after the
-reused prefix, the previous prompt, are encoded again.
+compares every earlier image by the SHA-256 of its bytes and by the exact
+bytes of its message's text before it, so a different picture with identical
+text, the same pictures in another order, or an image moved within its message
+starts a fresh prefill instead of resuming. On Qwen 3.6 a text follow-up
+resumes on the KV without encoding any image again; a tool result after an
+image turn prefills in full. On Inkling only the images after the reused
+prefix, the previous prompt, are encoded again.
+
+A content part is either text or an image; one that carries both is refused
+with HTTP 400. A data URL written as ordinary text, or inside a tool schema,
+stays text and is never read as an image. On Qwen 3.6 a conversation with
+images must not contain the model's own vision markers, such as
+`<|image_pad|>`, as text; that is HTTP 400 as well, also for a streamed
+request.
 
 `GET /v1/models` reports `capabilities` as `["text", "image"]` when a valid
-companion pack is loaded and `["text"]` otherwise. `GET /health` reports the
+companion pack is loaded and `["text"]` otherwise. The server rechecks the
+pack's files on every image request and on both endpoints: once a check finds
+the pack deleted, truncated or replaced, image support is off (`missing` or
+`invalid`, requests with images get `vision_unavailable`) until the server
+restarts, including conversations whose images are already in the prompt
+cache. Putting the pack back after that does not turn it on again. Files the OS leaves in
+the folder, such as `.DS_Store`, do not count. `GET /health` reports the
 same state under `vision`, as `ready`, `missing`, `invalid`, or `unsupported`.
 `unsupported` means the image tower cannot run on this Mac; it requires M2 or
 newer. Text requests remain available.

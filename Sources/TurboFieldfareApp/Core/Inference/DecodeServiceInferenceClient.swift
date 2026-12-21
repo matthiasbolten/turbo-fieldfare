@@ -421,7 +421,9 @@ public final class DecodeServiceInferenceClient: AppModelLifecycleClient,
                     tokenLowerBound: $0.tokenLowerBound,
                     tokenCount: $0.tokenCount,
                     path: $0.fileURL.path,
-                    expectedDigest: $0.expectedDigest)
+                    expectedDigest: $0.expectedDigest,
+                    gridRows: $0.gridRows,
+                    gridColumns: $0.gridColumns)
             },
             boundaryTokenIDs: lineage.boundaryTokenIDs,
             boundaryNeedsReplay: lineage.boundaryNeedsReplay,

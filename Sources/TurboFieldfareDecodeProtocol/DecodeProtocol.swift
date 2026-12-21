@@ -167,13 +167,20 @@ public struct DecodeReplayImage: Codable, Sendable, Equatable {
     public var tokenCount: Int
     public var path: String
     public var expectedDigest: String
+    /// Qwen 3.6 only: the merged grid the image was recorded with. Absent
+    /// in messages for the other families.
+    public var gridRows: Int?
+    public var gridColumns: Int?
 
     public init(tokenLowerBound: Int, tokenCount: Int,
-                path: String, expectedDigest: String) {
+                path: String, expectedDigest: String,
+                gridRows: Int? = nil, gridColumns: Int? = nil) {
         self.tokenLowerBound = tokenLowerBound
         self.tokenCount = tokenCount
         self.path = path
         self.expectedDigest = expectedDigest
+        self.gridRows = gridRows
+        self.gridColumns = gridColumns
     }
 }
 

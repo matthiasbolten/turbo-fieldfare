@@ -81,10 +81,10 @@ import Testing
                 "unsupported hardware started companion activation")
     }
 
-    /// Qwen 3.6 offers its pack before its runtime takes images: the pack
-    /// section is shown, image input is not available.
+    /// Qwen 3.6 offers its pack, and image input opens once the pack is
+    /// installed, as for Gemma: neither before nor without it.
     @MainActor
-    @Test func qwenOffersThePackButNotImageInput() throws {
+    @Test func qwenTakesImagesOnceItsPackIsInstalled() throws {
         let model = try makeCompleteModelInstall("qwen-pack-gating")
         defer { try? FileManager.default.removeItem(at: model) }
         let manifestURL = model.appendingPathComponent("manifest.json")
@@ -100,25 +100,42 @@ import Testing
 
         #expect(app.activeFamily == .qwen36)
         #expect(app.visionPackSupported)
-        #expect(!app.visionRuntimeEnabled)
-        #expect(!app.isImageInputAvailable)
+        #expect(app.visionRuntimeEnabled)
+        #expect(!app.isImageInputAvailable, "Qwen image input opened without its pack")
         // The Gemma-shaped fixture is not a complete Qwen text install, so
         // the probe result is replaced; what is checked is that download and
-        // activation follow the pack, not the image runtime.
+        // activation follow the pack.
         app.installationStatus = .complete
         app.refreshVisionInstallReadiness()
         #expect(app.canInstallVisionPack, "the Qwen pack was not offered for download")
         app.visionInstallState = .readyToActivate(model)
         #expect(app.canActivateVisionPack, "a prepared Qwen pack could not be activated")
-        #expect(!app.isImageInputAvailable)
-        // With the pack installed, image input still waits for the runtime.
+        #expect(!app.isImageInputAvailable, "a prepared but not activated pack opened image input")
         app.visionInstallationStatus = .complete
         #expect(app.isVisionPackInstalled)
-        #expect(!app.isImageInputAvailable, "Qwen image input opened with its pack installed")
+        #expect(app.isImageInputAvailable, "Qwen image input stayed closed with its pack installed")
     }
 
-    /// The same installed pack opens image input for Gemma, so the Qwen
-    /// case above fails on the runtime gate and nothing else.
+    /// Unsupported hardware keeps Qwen's image input closed with the pack.
+    @MainActor
+    @Test func qwenOnUnsupportedHardwareTakesNoImages() throws {
+        let model = try makeCompleteModelInstall("qwen-pack-unsupported")
+        defer { try? FileManager.default.removeItem(at: model) }
+        let manifestURL = model.appendingPathComponent("manifest.json")
+        var json = try #require(JSONSerialization.jsonObject(
+            with: Data(contentsOf: manifestURL)) as? [String: Any])
+        var arch = try #require(json["arch"] as? [String: Any])
+        arch["family"] = "qwen36"
+        json["arch"] = arch
+        try JSONSerialization.data(withJSONObject: json).write(to: manifestURL)
+        let app = AppModel(modelDirectory: model,
+                           visionInstaller: MockVisionPackInstallerClient(events: [.checking]),
+                           visionRuntimeSupported: false)
+        app.visionInstallationStatus = .complete
+        #expect(!app.isImageInputAvailable)
+    }
+
+    /// The same installed pack opens image input for Gemma.
     @MainActor
     @Test func gemmaWithItsPackInstalledTakesImages() throws {
         let model = try makeCompleteModelInstall("gemma-pack-gating")

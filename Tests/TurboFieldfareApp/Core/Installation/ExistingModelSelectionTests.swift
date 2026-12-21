@@ -81,10 +81,13 @@ import TurboFieldfare
         let candidate = try #require(ExistingModelSelection.inspect(root).candidates.first)
         let hasPack = family == .gemma4 || family == .inkling2 || family == .qwen36
         #expect(candidate.supportsImages == hasPack)
-        #expect(candidate.imageInputAvailable == (family == .gemma4 || family == .inkling2))
+        // Every family with a pack takes images now, Qwen 3.6 included.
+        #expect(candidate.imageInputAvailable == hasPack)
         #expect(candidate.visionSummary.contains("no matching vision pack") == hasPack)
-        // Qwen 3.6 says that its pack does not yet mean image input.
-        #expect(candidate.visionSummary.contains("later version") == (family == .qwen36))
+        #expect(!candidate.visionSummary.contains("later version"))
+        if !hasPack {
+            #expect(candidate.visionSummary.contains("Gemma 4, Inkling 2 and Qwen 3.6"))
+        }
     }
 
     @MainActor @Test func brokenAliasDoesNotHideAValidSiblingModel() throws {

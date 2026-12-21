@@ -46,8 +46,7 @@ public struct VisionStorableImage: Sendable {
 /// The image path of the loaded model family, as CLI, server and app use it.
 /// Gemma 4 (`VisionRuntime`), Inkling 2 (`InklingVisionRuntime`) and Qwen 3.6
 /// (`QwenVisionRuntime`) each implement it; `openVisionTower` picks the one
-/// the text model needs. Qwen 3.6 is not offered there before its runner
-/// takes image features (docs/QWEN36_VISION_PLAN.md, phases 4 and 5).
+/// the text model needs.
 public protocol VisionTower: AnyObject, VisionImagePlanning {
     var featureLayout: VisionFeatureLayout { get }
 
@@ -131,28 +130,35 @@ public func openVisionTower(textModelURL: URL,
     case .inkling2:
         return try InklingVisionRuntime.open(textModelURL: textModelURL, context: context,
                                              visionPackURL: visionPackURL)
+    case .qwen36:
+        return try QwenVisionRuntime.open(textModelURL: textModelURL, context: context,
+                                          visionPackURL: visionPackURL)
     case let family:
         throw VisionRuntimeError.invalidInput(
-            "image input is only available for Gemma 4 and Inkling 2, not \(family.rawValue)")
+            "image input is only available for \(ModelFamily.imageInputFamilyNames), "
+                + "not \(family.rawValue)")
     }
 }
 
 extension ModelFamily {
     /// Whether the family has an image tower at all; the pack may still be
     /// missing.
-    public var supportsImageInput: Bool { self == .gemma4 || self == .inkling2 }
+    public var supportsImageInput: Bool { visionFeatureLayout != nil }
 
-    /// Whether the family has an image pack to install. Qwen 3.6 has one
-    /// before its runtime takes images (docs/QWEN36_VISION_PLAN.md, phase 1).
-    public var hasVisionPack: Bool { supportsImageInput || self == .qwen36 }
+    /// Whether the family has an image pack to install.
+    public var hasVisionPack: Bool { supportsImageInput }
+
+    /// The families that take images, for messages that name them.
+    public static let imageInputFamilyNames = "Gemma 4, Inkling 2 and Qwen 3.6"
 
     /// The feature layout of the family's tower, for families that take
-    /// images. Qwen 3.6 (`.qwen36`) joins with its image input in phase 5.
+    /// images.
     public var visionFeatureLayout: VisionFeatureLayout? {
         switch self {
         case .gemma4: .gemma4
         case .inkling2: .inkling2
-        default: nil
+        case .qwen36: .qwen36
+        case .qwen4: nil
         }
     }
 }

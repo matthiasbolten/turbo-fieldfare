@@ -105,11 +105,17 @@ public struct MultimodalReplayImage: Sendable {
     public let tokenRange: Range<Int>
     public let pixelsURL: URL
     public let expectedDigest: String
+    /// Qwen 3.6: the merged grid the turn recorded. The digest binds the
+    /// pixels but not their shape, and the grid places every image row, so a
+    /// replay refuses a stored copy that encodes to any other grid.
+    public let grid: VisionImageGrid?
 
-    public init(tokenRange: Range<Int>, pixelsURL: URL, expectedDigest: String) {
+    public init(tokenRange: Range<Int>, pixelsURL: URL, expectedDigest: String,
+                grid: VisionImageGrid? = nil) {
         self.tokenRange = tokenRange
         self.pixelsURL = pixelsURL
         self.expectedDigest = expectedDigest
+        self.grid = grid
     }
 }
 
@@ -842,6 +848,12 @@ public actor MultimodalConversation {
                 reserve: ConversationGenerationReserve.tokens,
                 maxContext: maxContext)
         }
+        if model.config.family == .qwen36 {
+            // Before the pack is asked for: a Qwen lineage whose image runs
+            // outnumber its records would otherwise replay the unrecorded
+            // ones as plain embeddings, or as text with no pack at all.
+            try Self.checkQwenImageRunsRecorded(lineage)
+        }
         if !lineage.images.isEmpty, visionRuntime == nil {
             throw MultimodalConversationError.imageUnavailable(
                 reason: visionRuntimeError.map(String.init(describing:)))
@@ -865,6 +877,8 @@ public actor MultimodalConversation {
                         + "\(lineage.tokenIDs.count)-token lineage in order")
             }
             previousUpperBound = range.upperBound
+            try Self.checkReplaySpan(image, tokenIDs: lineage.tokenIDs,
+                                     layout: visionRuntime!.featureLayout)
             let features: VisionFeatures
             do {
                 features = try visionRuntime!.encodeStoredImage(
@@ -885,11 +899,7 @@ public actor MultimodalConversation {
                 throw MultimodalConversationError.invalidReplayImage(
                     reason: "\(error)")
             }
-            guard features.tokenCount == range.count else {
-                throw MultimodalConversationError.invalidReplayImage(
-                    reason: "the stored image encodes to \(features.tokenCount) "
-                        + "soft tokens, not the \(range.count) its turn recorded")
-            }
+            try Self.checkReplayFeatures(features, of: image)
             spans.append(MultimodalImageSpan(tokenRange: range, features: features))
             // The encoder writes zero where an image's soft tokens go, and the
             // effective sequence carries the placeholder ID. Deriving the
@@ -939,6 +949,70 @@ public actor MultimodalConversation {
         kvImageSpans = canRewind ? [] : spans
         uncommittedBoundary = lineage.uncommittedBoundary
         boundaryNeedsReplay = lineage.boundaryNeedsReplay
+    }
+
+    /// What a stored image's record must say before its copy is encoded:
+    /// Qwen 3.6 positions the rows by the grid, so the record needs one that
+    /// fits its span, and the span must be one whole marker run as the
+    /// template writes it. Other families carry no grid.
+    static func checkReplaySpan(_ image: MultimodalReplayImage, tokenIDs: [Int32],
+                                layout: VisionFeatureLayout) throws {
+        let range = image.tokenRange
+        if layout.needsImageGrid {
+            guard let grid = image.grid, grid.rows > 0, grid.columns > 0,
+                  grid.tokenCount == range.count else {
+                throw MultimodalConversationError.invalidReplayImage(
+                    reason: "the stored image has no grid that fits its "
+                        + "\(range.count) image tokens")
+            }
+        } else if image.grid != nil {
+            throw MultimodalConversationError.invalidReplayImage(
+                reason: "the stored image names a grid this model does not use")
+        }
+        if layout == .qwen36 {
+            guard range.lowerBound > 0, range.upperBound < tokenIDs.count,
+                  tokenIDs[range.lowerBound - 1] == QwenMultimodalPromptRenderer.visionStartID,
+                  tokenIDs[range.upperBound] == QwenMultimodalPromptRenderer.visionEndID,
+                  tokenIDs[range].allSatisfy({ $0 == QwenMultimodalPromptRenderer.imageTokenID })
+            else {
+                throw MultimodalConversationError.invalidReplayImage(
+                    reason: "token range \(range) is not one whole image marker run")
+            }
+        }
+    }
+
+    /// The whole image runs of a Qwen lineage are exactly its records, in
+    /// order. A record that went missing (from the middle, the end, or all of
+    /// them) refuses the replay instead of letting an image land in another's
+    /// run or the run pass as ordinary tokens. The boundary counts too: the
+    /// next turn prefills it, and no image can be recorded there. A lone
+    /// marker or pad is a token the model generated or text spelled out; the
+    /// live conversation went on with it, so its replay does as well.
+    static func checkQwenImageRunsRecorded(_ lineage: MultimodalConversationLineage) throws {
+        let runs = QwenMultimodalPromptRenderer.imageRuns(
+            in: lineage.tokenIDs + lineage.uncommittedBoundary)
+        guard runs == lineage.images.map(\.tokenRange) else {
+            throw MultimodalConversationError.invalidReplayImage(
+                reason: "the lineage holds \(runs.count) image runs that do not match its "
+                    + "\(lineage.images.count) stored images")
+        }
+    }
+
+    /// What the encoded copy must give: the recorded token count and, for
+    /// Qwen 3.6, the recorded grid. The digest binds only the pixels, so a
+    /// copy of the same bytes in another shape is caught here.
+    static func checkReplayFeatures(_ features: VisionFeatures,
+                                    of image: MultimodalReplayImage) throws {
+        let count = image.tokenRange.count
+        guard features.tokenCount == count else {
+            throw MultimodalConversationError.invalidReplayImage(
+                reason: "the stored image encodes to \(features.tokenCount) "
+                    + "soft tokens, not the \(count) its turn recorded")
+        }
+        guard features.grid == image.grid else {
+            throw MultimodalConversationError.invalidReplayImage(
+                reason: "the stored image encodes to another grid than its turn recorded")
+        }
     }
 
     private struct EncodedTurn {

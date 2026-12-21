@@ -17,6 +17,23 @@ import TurboFieldfare
         return url
     }
 
+    /// A part that names both a text and an image would lose one of them:
+    /// the image silently, for a text part. Both are refused.
+    @Test(arguments: [
+        #"{"type":"text","text":"describe","path":"a.png"}"#,
+        #"{"type":"image_file","path":"a.png","text":"describe"}"#,
+    ])
+    func aPartWithTextAndPathIsRefused(part: String) throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cli-mixed-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let messages = try makeMessagesFile(
+            #"[{"role":"user","content":[\#(part)]}]"#, in: root)
+        let args = try Args.parse(["--model", "m.gturbo", "--messages-file", messages.path])
+        #expect(throws: ArgsError.self) { _ = try parseInput(args: args) }
+    }
+
     /// A relative `image_file` belongs to the messages file's directory. The old
     /// code branched on `URL(fileURLWithPath:).path`, which resolves against the
     /// *process* directory and is therefore always absolute — so the relative

@@ -39,6 +39,62 @@ public enum QwenMultimodalPromptRenderer {
         public let imageOrder: [UUID]
     }
 
+    /// The image rows of every whole run in `tokenIDs`: a start marker, one
+    /// or more image pads, an end marker, and nothing else in between. This
+    /// is the only shape the template gives an image. A marker or pad on its
+    /// own is not one: the model can generate it like any other token, and
+    /// text may spell it out.
+    public static func imageRuns(in tokenIDs: [Int32]) -> [Range<Int>] {
+        var runs: [Range<Int>] = []
+        var index = 0
+        while index < tokenIDs.count {
+            guard tokenIDs[index] == visionStartID else {
+                index += 1
+                continue
+            }
+            var end = index + 1
+            while end < tokenIDs.count, tokenIDs[end] == imageTokenID { end += 1 }
+            if end > index + 1, end < tokenIDs.count, tokenIDs[end] == visionEndID {
+                runs.append(index + 1..<end)
+            }
+            index = end
+        }
+        return runs
+    }
+
+    /// The reserved-marker checks of `tokens(messages:...)` alone, without
+    /// rendering: text runs between images, names, tool-call ids, tool calls
+    /// and tool declarations. The server runs this before its prompt cache
+    /// is consulted, so a request holding marker text is refused whether it
+    /// would hit the cache or be rendered in full.
+    public static func requireNoReservedMarker(
+        messages: [MultimodalMessage],
+        tools: [GFTokenizer.FunctionDefinition] = []
+    ) throws {
+        try requireNoMarker(in: tools)
+        for message in messages {
+            var run = ""
+            for part in message.content {
+                switch part {
+                case .text(let text):
+                    run += text
+                case .image:
+                    try requireNoMarker(run)
+                    run = ""
+                }
+            }
+            try requireNoMarker(run)
+            try requireNoMarker(message.name ?? "")
+            try requireNoMarker(message.toolCallID ?? "")
+            for call in message.toolCalls {
+                try requireNoMarker(call.id)
+                try requireNoMarker(call.name)
+                try requireNoMarker(call.argumentsJSON ?? "")
+                try requireNoMarker(in: call.arguments)
+            }
+        }
+    }
+
     /// Renders and tokenizes `messages` with the loaded tokenizer, choosing
     /// the template as the text path does: the tokenizer's Jinja template
     /// when there are tool declarations, tool calls, tool results or a

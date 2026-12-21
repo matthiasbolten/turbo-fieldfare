@@ -210,7 +210,7 @@ import Testing
         await model.selectModelLocation(parent, intent: .download)
         let custom = parent.appendingPathComponent("qwen36.gturbo").path
         #expect(model.modelPathText == custom)
-        #expect(!model.visionRuntimeEnabled)
+        #expect(model.visionRuntimeEnabled)
 
         let relaunched = launch(fixture.store)
         #expect(relaunched.installDescriptor == .qwen36)

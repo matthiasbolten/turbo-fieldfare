@@ -69,12 +69,20 @@ public struct ConversationImageWriter: Sendable {
     ) throws -> ConversationImageRecord {
         let modelInput: VisionModelInputPixels
         let softTokens: Int
-        if family == .inkling2 {
+        switch family {
+        case .inkling2:
             let image = try InklingImagePreprocessor(device: device)
                 .preprocess(fileURL: attachment.fileURL)
             modelInput = image.modelInput
             softTokens = image.geometry.tokenCount
-        } else {
+        case .qwen36:
+            // The CPU resize. The stored copy is opaque sRGB at the model
+            // size; its width and height give the grid on replay.
+            let image = try QwenImagePreprocessor(device: device)
+                .preprocess(fileURL: attachment.fileURL)
+            modelInput = image.modelInput
+            softTokens = image.geometry.tokenCount
+        case .gemma4, .qwen4:
             let preprocessor = Gemma4ImagePreprocessor(device: device)
             let plan = try preprocessor.plan(fileURL: attachment.fileURL)
             let output = try preprocessor.preprocess(plan, capturingModelInput: true)

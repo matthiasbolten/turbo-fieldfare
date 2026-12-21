@@ -376,6 +376,47 @@ import Testing
 /// ids of `Fixtures/Qwen36/prompts-golden.json`. Runs only when
 /// `scratch/qwen36.gturbo/tokenizer` has the golden's tokenizer and template
 /// hashes.
+/// The marker checks on their own, as the server runs them before its
+/// prompt cache: the same places the renderer refuses, without a tokenizer.
+@Suite struct QwenReservedMarkerCheckTests {
+    private typealias R = QwenMultimodalPromptRenderer
+    private static let marker = "<|image_pad|>"
+
+    @Test func cleanMessagesPass() throws {
+        try R.requireNoReservedMarker(messages: [
+            MultimodalMessage(role: .user, content: [.image(id: UUID()), .text("what is <this>?")]),
+            MultimodalMessage(role: .assistant, content: [.text("a zebra")]),
+            MultimodalMessage(role: .user, content: [.text("and its head?")]),
+        ])
+    }
+
+    @Test func markerTextIsRefusedWhereverItSits() {
+        let marker = Self.marker
+        let call = { (name: String, id: String, arguments: JSONValue) in
+            GFTokenizer.HistoricalToolCall(id: id, name: name, arguments: arguments)
+        }
+        let image = MultimodalMessage(role: .user, content: [.image(id: UUID()), .text("hi")])
+        let cases: [(String, [MultimodalMessage], [GFTokenizer.FunctionDefinition])] = [
+            ("follow-up text", [image, MultimodalMessage(role: .user, content: [.text("x\(marker)")])], []),
+            ("split across parts", [MultimodalMessage(role: .user, content: [
+                .text("<|image"), .text("_pad|>"), .image(id: UUID())])], []),
+            ("name", [image, MultimodalMessage(role: .user, content: [.text("x")], name: marker)], []),
+            ("tool call id", [image, MultimodalMessage(role: .tool, content: [.text("x")], toolCallID: marker)], []),
+            ("call name", [image, MultimodalMessage(role: .assistant, content: [],
+                                                    toolCalls: [call(marker, "c", .object([:]))])], []),
+            ("argument", [image, MultimodalMessage(role: .assistant, content: [],
+                                                   toolCalls: [call("f", "c", .object(["k": .string(marker)]))])], []),
+            ("tool declaration", [image], [GFTokenizer.FunctionDefinition(
+                name: "f", description: marker, parameters: .object([:]))]),
+        ]
+        for (label, messages, tools) in cases {
+            #expect(throws: MultimodalPromptRendererError.reservedImageMarker, "\(label)") {
+                try R.requireNoReservedMarker(messages: messages, tools: tools)
+            }
+        }
+    }
+}
+
 @Suite(.enabled(if: QwenInstalledTokenizer.matchesGolden))
 struct QwenMultimodalPromptGoldenTests {
     let tok: GFTokenizer
