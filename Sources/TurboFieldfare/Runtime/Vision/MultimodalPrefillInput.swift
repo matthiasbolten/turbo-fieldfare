@@ -9,6 +9,8 @@ public enum MultimodalPrefillInputError: Error, Equatable {
 public struct MultimodalImageSpan: Sendable {
     public let tokenRange: Range<Int>
     public let features: VisionFeatures
+    /// The image's merged grid; Qwen 3.6 only.
+    public var grid: VisionImageGrid? { features.grid }
 
     public init(tokenRange: Range<Int>, features: VisionFeatures) {
         self.tokenRange = tokenRange
@@ -114,6 +116,16 @@ public struct MultimodalPrefillInput: Sendable {
                   span.features.tokenCount == range.count,
                   span.features.hiddenSize == layout.hiddenSize,
                   span.features.buffer.length >= featureBytes else {
+                throw MultimodalPrefillInputError.featureShapeMismatch
+            }
+            // Qwen's positions follow the grid, so a span must know it.
+            if layout.needsImageGrid {
+                guard let grid = span.features.grid, grid.rows > 0, grid.columns > 0,
+                      grid.rows <= range.count, grid.columns <= range.count,
+                      grid.tokenCount == range.count else {
+                    throw MultimodalPrefillInputError.featureShapeMismatch
+                }
+            } else if span.features.grid != nil {
                 throw MultimodalPrefillInputError.featureShapeMismatch
             }
             previousUpperBound = range.upperBound

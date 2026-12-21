@@ -1,8 +1,9 @@
 # Plan: Bildeingabe für Qwen 3.6 (und danach Qwen4)
 
-Stand: 2026-12-17 · Basis: Branch `inkling2-vision` (`2fe5b6e`). Nach zwei
-Codex-Reviews überarbeitet. Phase 0 ist abgeschlossen und nach drei weiteren
-Reviews nachgebessert; die Laufzeitintegration steht noch aus.
+Stand: 2026-12-20 · Basis: Branch `inkling2-vision` (`2fe5b6e`). Nach zwei
+Codex-Reviews überarbeitet. Phasen 0 bis 2 sind abgeschlossen und nach
+Reviews nachgebessert, Phase 3 ist umgesetzt; Runner und Oberflächen
+(Phasen 4 und 5) stehen noch aus.
 Ergänzt [INKLING2_VISION_PLAN.md](INKLING2_VISION_PLAN.md); die dort
 beschriebene Bildverarbeitung wird auf eine dritte Modellfamilie erweitert.
 
@@ -122,13 +123,14 @@ und `smart_resize`:
   248053, 248056, 248054). Der Tokenizer des installierten Textmodells
   kennt sie. Das Jinja-Template der Revision, das installierte und die
   beiden Test-Fixtures sind bytegleich. Den beiden ChatML-Test-Tokenizern
-  fehlen aber die Bild-Spezialtoken.
+  fehlten die Bild-Spezialtoken; Phase 3 hat sie ergänzt.
 - `<|image_pad|>` wird auf die Zahl der Bild-Token erweitert; deren Zeilen
   ersetzt der Merger-Ausgang. Ein Bild kostet H×W + 2 Token Kontext (Raster
   nach dem Zusammenfassen plus die beiden Marker): 256×256 → 66,
   512×512 → 258, 1024×1024 → 1.026.
-- Der Swift-Renderer lehnt multimodales ChatML heute ab, und
-  `resolveChatMLTokens` prüft die Bildmarker nicht.
+- Vor Phase 3 lehnte der Swift-Renderer multimodales ChatML ab; seitdem
+  rendert es `QwenMultimodalPromptRenderer`. `resolveChatMLTokens` prüft
+  die Bildmarker weiterhin nicht.
 - **MRoPE (neu für die Laufzeit):** Die 10 Attention-Layer drehen 64 der 256
   Dimensionen je Kopf (`partial_rotary_factor` 0,25, also 32
   Frequenzpaare; Paar *i* verbindet *i* und *i*+32), `mrope_section`
@@ -176,9 +178,9 @@ und `smart_resize`:
     `ServerPromptCache.matchTextContinuation` →
     `GFTokenizer.encodeTextContinuation` (kann ChatML), und
     `.renderThenResume` → `ServerInference.multimodalContinuation` kann neue
-    Bilder übernehmen. `GFTokenizer.encodeMultimodalUserContinuation` lehnt
-    ChatML aber ab, und `encodeToolResultContinuation` gibt es nur für
-    Gemma.
+    Bilder übernehmen. `GFTokenizer.encodeMultimodalUserContinuation`
+    lehnte ChatML vor Phase 3 ab und kann es seitdem.
+    `encodeToolResultContinuation` gibt es nur für Gemma.
   - Der Cache-Eintrag trennt den zusammengefügten Text von der Liste der
     Bild-Hashes (`OpenAIModels`, `ServerPromptCache`). Die Lage eines Bildes
     innerhalb einer Nachricht geht dabei verloren: `[Bild, Text]` und
@@ -186,11 +188,12 @@ und `smart_resize`:
     fehlen im Eintrag.
 - Raster im Verlauf und beim Wiedereinspielen: `ConversationImageRecord`
   speichert Breite und Höhe, `ConversationDocument` reicht sie aber nicht an
-  `AppConversationReplayImage` weiter. Auch `DecodeReplayImage`,
-  `MultimodalReplayImage` und `VisionFeatures` tragen kein Raster, und
-  `MultimodalPrefillInput.prepending` und `.suffix` sowie
-  `MultimodalConversation` bauen Spans neu auf. Der RGB-Digest bindet nur
-  die Pixel, nicht die Maße.
+  `AppConversationReplayImage` weiter. `DecodeReplayImage` und
+  `MultimodalReplayImage` tragen kein Raster. `VisionFeatures` trägt es
+  seit Phase 3 (`grid`), und `MultimodalPrefillInput.prepending` und
+  `.suffix` behalten es; ob `MultimodalConversation` es beim Neuaufbau der
+  Spans behält, prüft Phase 4. Der RGB-Digest bindet nur die Pixel, nicht
+  die Maße.
 - Fehler mitten im Chunk: `RealForwardRunner` markiert einen Prefill-Chunk
   vor der Rechnung als verändert, schiebt den KV-Cursor aber erst am Ende
   weiter. `MultimodalConversation` erkennt eine fehlgeschlagene Änderung
@@ -206,8 +209,8 @@ und `smart_resize`:
   passenden Textmodells.
 - `MultimodalPrefillInput` mit Bild-Spans, Suffix beim Prompt-Cache und
   Voranstellen von Grenz-Token; Bild-Hashes im Server-Cache
-  (`matchImagePrefix`). Ein Span trägt heute Bereich und Features, aber
-  kein Raster.
+  (`matchImagePrefix`). Ein Span trug vor Phase 3 Bereich und Features,
+  aber kein Raster; seitdem trägt er es über die Features.
 - Inkling-Kernels und -Encoder. Wiederverwendbar sind die
   Patch-Reihenfolge innerhalb der Fenster, die BF16-Matrixmultiplikation,
   die LayerNorm (mit ε als Parameter) und die Attention mit Online-Softmax
@@ -237,7 +240,9 @@ und `smart_resize`:
   haben entsprechend bemessene Zusatzpuffer, die nativen 72er-Kernels
   arbeiten mit dynamischer Länge. Qwen braucht bei 1.024 Bild-Token bis zu
   4.096 Patches.
-- Fest auf zwei Familien verdrahtet und für Qwen zu erweitern:
+- Fest auf zwei Familien verdrahtet und für Qwen zu erweitern (Stand vor
+  Phase 1; was die Phasen 1 bis 3 erledigt haben, steht in ihren
+  Stand-Blöcken):
   - Pack und Installation: `GTurboVisionFormatV1` (Artefaktarten),
     `VisionCompanionKind`, `RepackPlanner` (erwartete Tensoren),
     `VisionPackWriter` und `RemoteVisionPackInstaller`
@@ -248,13 +253,18 @@ und `smart_resize`:
   - Laufzeit: `VisionTower` (Öffnen, Fähigkeit, Feature-Layout),
     `VisionRuntime` (Breite, Elementgröße, Bildgrenze),
     `MultimodalPrompt.render` und `.placeholder`,
-    `GFTokenizer.encodeMultimodalUserContinuation`.
+    `GFTokenizer.encodeMultimodalUserContinuation`. Seit Phase 3 kennen
+    Layout, Rendering, Platzhalter und Fortsetzung Qwen 3.6; Öffnen,
+    Fähigkeit und Feature-Layout der Familie in `VisionTower` bleiben bis
+    Phase 5 zu.
   - Server: `OpenAIModels` lässt `image_url` nur für Gemma und Inkling zu,
     unabhängig davon, ob ein Tower geladen ist.
   - CLI: `Run.swift` (Zulassung, automatische Chunk-Wahl).
   - App-Verlauf: `ConversationImageWriter` und `ConversationDocument`
     (beide fallen heute auf Gemma zurück; Platzhalter-ID für Qwen 248056).
-  - Bild-Token-Zählung in CLI, Server und App (`VisionImageTokenBudget`).
+  - Bild-Token-Zählung in CLI, Server und App (`VisionImageTokenBudget`;
+    die Marker je Bild kennt es seit Phase 3, die Zählung an den
+    Oberflächen folgt in Phase 5).
 - `TorchBicubicResize` und die Bildquellen aus der Inkling-Vorverarbeitung.
 - Referenzcode für Tower, Prozessor und `get_rope_index` in Transformers
   5.24.1, seit Phase 0 ausführbar in der eigenen Referenzumgebung
@@ -846,6 +856,160 @@ Bildgrenzen, Dispatch-Fehler, Stützstellen, Tests und dieser Abschnitt.
     gesamten Gespräch (die Fortsetzung selbst bringt kein beziehungsweise
     ein neues Bild).
   - Literal eingegebene Bildmarker werden abgelehnt.
+
+**Stand (21.12., erledigt, nach drei Codex-Reviews nachgebessert):**
+
+- `QwenImagePreprocessor` und `QwenImageGeometry`
+  (`Runtime/Vision/Qwen/QwenImagePreprocessor.swift`):
+  - `smart_resize` in Pythons Arithmetik (Rundung zur geraden Zahl, Zweig
+    nach der gerundeten Fläche).
+  - Transparenz mit Pillows `alpha_composite` auf Weiß, in dessen
+    Ganzzahlformel; für alle 256 × 256 Wert-Alpha-Paare gegen die Formel
+    mit allgemeinem Hintergrund geprüft.
+  - Bikubisch mit Antialiasing über `TorchBicubicResize` oder dieselben
+    Gewichte auf der GPU, dann (x − 127,5)/127,5 in FP32.
+  - Gespeicherte Bilder werden in ihrer Größe übernommen, ohne Prüfung des
+    Seitenverhältnisses; sie müssen Vielfache von 32 mit höchstens 1.024
+    Token sein.
+  - **Festgelegt:** EXIF-Ausrichtung wie die Referenz. Farbraum wie bei
+    Gemma und Inkling nach sRGB; die Referenz lässt Display P3
+    unverändert.
+  - Von Inkling übernommen: 16-Bit-Kanäle behalten ihr oberes Byte, auch
+    bei Graustufen. Pillow begrenzt 16-Bit-Graustufen auf 255, wodurch
+    solche Bilder fast ganz weiß würden ([Inkling-Plan](INKLING2_VISION_PLAN.md));
+    ein Test hält das fest.
+- `QwenMultimodalPromptRenderer`:
+  - Bildteile werden zu `<|vision_start|><|image_pad|><|vision_end|>` an
+    ihrer Stelle im Nachrichtentext. Gerendert wird wie Text: mit dem
+    Swift-ChatML-Template, über swift-jinja bei Werkzeugdeklarationen,
+    früheren Aufrufen, Werkzeugergebnissen oder einer Entwicklernachricht,
+    auch wenn die Anfrage selbst keine Werkzeuge deklariert.
+  - Nach der Tokenisierung muss jeder Bildmarker in genau einem Tripel
+    Start–Pad–Ende je Bild stehen; das Pad wird auf Zeilen × Spalten
+    erweitert. Jede Bild-Token-Zahl muss vorher zwischen 1 und 1.024
+    liegen.
+  - Beim Rendern steht zwischen Start und Pad die Nummer des Bildes
+    (`<|vision_start|>0<|image_pad|>…`); die Spezialtoken links und rechts
+    halten sie als eigenes Textstück. Die Erweiterung verlangt die
+    Nummern in Reihenfolge, untereinander verschieden, und entfernt sie.
+    Kombinierende und vorangestellte Zeichen direkt neben einem Bild
+    (etwa U+0301, U+200D, U+0600) ändern daran nichts; das prüfen Tests mit
+    beiden Tokenizern. Ein Template, das
+    Nachrichten mit Bildern vertauscht, doppelt ausgibt oder weglässt,
+    scheitert so, statt Bilder dem falschen Text zuzuordnen.
+  - Einer der fünf Bildmarker wird überall abgelehnt, ob die Vorlage den
+    Text behält oder nicht: im Text, auch wenn er erst aus benachbarten
+    Textteilen entsteht (jeder zusammenhängende Textabschnitt wird einmal
+    geprüft, der Aufwand bleibt linear), in Namen, Aufruf-IDs,
+    Werkzeugaufrufen (Name, Argumente samt Schlüsseln) und
+    Werkzeugdeklarationen. Bilder außerhalb von Benutzernachrichten werden
+    abgelehnt.
+  - `encodeMultimodalUserContinuation` kann ChatML:
+    `encodeTextContinuation` mit den Markern an ihrer Stelle, bei einem
+    ersten Turn das vollständige Rendern.
+  - `MultimodalPrompt.render` wählt den Renderer für ChatML.
+- Schnittstelle zu Phase 4:
+  - `VisionFeatureLayout.qwen36`: FP32, Breite 2.048, höchstens 1.024 je
+    Bild, zwei Marker-Token je Bild im Kontextbudget.
+  - `VisionImageGrid` steckt in `VisionFeatures.grid` und damit in jedem
+    Span, auch nach `prepending` und `suffix`.
+  - `MultimodalPrefillInput` verlangt für `.qwen36` ein Raster mit
+    Zeilen · Spalten = Spanlänge und lehnt Raster bei anderen Familien
+    ab.
+  - Gemma- und Inkling-Runner lehnen `.qwen36` schon über ihre
+    Layout-Prüfung ab.
+- `QwenVisionRuntime` als `VisionTower`:
+  - Planung, Kodieren mit Raster, gespeicherte Bilder mit Digest-Prüfung,
+    Vorladen und Freigabe von Pack und Faltung.
+  - Vorladen hält Pack und Faltung erst, wenn beides gelungen ist. Unter
+    `onDemand` ist nach jedem Bild nichts mehr gemappt, auch nach Fehler
+    oder Abbruch und auch, wenn vorher `keepReady` oder ein Vorladen etwas
+    gehalten hat. Das gilt auch, wenn schon die Planung in
+    `VisionTower.encodeImage` scheitert. Diese gemeinsame Funktion gibt
+    dann unter `onDemand` frei, wenn sie über das Protokoll aufgerufen
+    wird (`any VisionTower`, Qwen und Inkling auch direkt). Gemmas
+    `VisionRuntime` hat eigene `encodeImage(at:)`-Varianten, die direkte
+    Aufrufe nehmen; wie Gemma und Inkling nach späteren Fehlern aufräumen,
+    bleibt unverändert und ist hier nicht zugesichert.
+  - Kodiert wird nur, was geplant war: Hat die Datei zwischen Planung und
+    Kodieren eine andere Token-Zahl oder ein anderes Raster (etwa 7×11
+    statt 11×7), scheitert das Bild vor dem Tower.
+  - Abbruch wird vor jedem Command Buffer des Towers geprüft (Einbettung,
+    27 Blöcke, Merger) und noch einmal vor der Rückgabe.
+  - Geometrie, Raster und Normierung rechnen überlaufsicher; Seiten über
+    2³⁰ werden abgelehnt.
+  - Noch nicht über `openVisionTower` erreichbar und
+    `ModelFamily.visionFeatureLayout` bleibt für Qwen 3.6 leer: Ohne
+    Runner aus Phase 4 bleibt die Bildeingabe zu (fail-closed).
+- Beide ChatML-Test-Tokenizer (Kern und Server, bytegleich) kennen die
+  fünf Bildmarker 248053–248057.
+- **Entscheidung Werkzeugdeklarationen:** Qwen 3.6 behält vorerst
+  swift-jinja (sortierte, kompakte Schlüssel). Ein eigener Renderer mit
+  Pythons `tojson` würde auch den heutigen Textpfad ändern und gehört in
+  einen eigenen Schritt. Die Bildtests vergleichen mit der
+  swift-jinja-Fassung im Golden.
+- Bild-Token des Prompts erreichen den Antwort-Parser nicht: Der
+  strukturierte Decoder startet wie bisher am Generierungssuffix. Erzeugt
+  das Modell selbst einen Bildmarker (248053–248057) in einem
+  Werkzeugaufruf, scheitert der Aufruf, bevor sein Text den Parser
+  erreicht. Außerhalb eines Aufrufs lehnt der Decoder ihn nicht ab und
+  reicht den Text des Detokenizers weiter, der Spezialtoken wie bisher
+  herausfiltert; sichtbar wird der Marker also nicht. Qwen4 hat dieselben
+  IDs und denselben Decoder-Pfad.
+- Tests:
+  - `QwenImagePreprocessorTests`:
+    - Zielgrößen, Raster und Token-Zahlen aller 16 Fälle exakt, auch die
+      beiden Zweigfälle, die halben Schritte und die Ablehnung.
+    - `pattern-1024x1024`: Normierung und Fensterreihenfolge bitgleich.
+    - Alle acht Muster: skalierte Bytes und `pixel_values` bitgleich, auf
+      CPU und GPU.
+    - Dateien: die vier PNGs (Transparenz, Graustufen, Inklings
+      RGBA-Verlauf) bitgleich bis `pixel_values`. JPEGs weichen um
+      höchstens 3 Stufen ab, im Mittel 0,12; Grenze 4 und 0,25. Das
+      Display-P3-Bild weicht durch die sRGB-Umrechnung um bis zu 8 ab, im
+      Mittel 1,64; Grenze 12 und 2,5, mindestens 4, damit die Umrechnung
+      sichtbar bleibt.
+    - Patch-Mittel aus dem normierten Metal-Puffer in Fensterreihenfolge
+      gegen `patch_means`: PNGs bis 1e-6, JPEGs höchstens 0,0011
+      (Grenze 0,003, also unter 0,4 Stufen), Display P3 0,0062
+      (Grenze 0,012).
+    - Zu große Maße (bis `Int.max`) scheitern als ungültige Metadaten.
+    - 16-Bit-Graustufen: 0x8080 ergibt Mittelgrau, nicht Weiß.
+  - `QwenMultimodalPromptTests` mit dem synthetischen Tokenizer: Marker,
+    Erweiterung, Reihenfolge, Ablehnungen (auch zusammengesetzte Marker,
+    Marker in Namen, Aufrufen, Deklarationen und in verworfenem
+    Denktext), Bild-Token-Zahlen außerhalb 1 bis 1.024, Fortsetzung und
+    erster Turn, Werkzeug-Template auch für Verlauf ohne Deklarationen,
+    Raster in den Spans samt überlaufenden Rastern. Templates, die
+    Nachrichten mit Bildern vertauschen, doppelt ausgeben oder weglassen,
+    scheitern; falsche oder gleiche Bildnummern bei der Erweiterung
+    ebenso. 50.000 Textteile in einer Nachricht und in einer Fortsetzung.
+    Kombinierende Zeichen neben Bildern, auch mit dem installierten
+    Tokenizer.
+  - `ChatMLDecoderTests`: jeder der fünf Bildmarker in einem
+    Werkzeugaufruf scheitert. Ein Bildmarker zwischen zwei Wörtern lässt
+    den sichtbaren Text unverändert, in ChatML und Qwen4.
+  - `QwenMultimodalPromptGoldenTests` mit dem installierten Tokenizer
+    (Hashes wie im Golden, sonst übersprungen): alle zehn Gespräche Token
+    für Token und mit gleichen Bild-Spans, bei Werkzeugen gegen die
+    swift-jinja-Fassung. Beide Fortsetzungen: KV aus Generierungs-Prompt
+    und Antwort, Fortsetzung ab `<|im_end|>`.
+  - `QwenVisionRuntimeTests` mit dem installierten Pack: EXIF-Bild mit 77
+    Token und Raster 7×11. Die gespeicherte Kopie ergibt bitgleiche
+    Features, ein falscher Digest und eine Datei, die keine Modellgröße
+    hat, werden abgelehnt. `keepReady` hält genau die ganze
+    Gewichtsdatei (896.600.320 Byte, aus der Dateigröße bestimmt) plus das
+    gefaltete Gewicht (3.538.944 Byte), Vorladen und Freigabe ebenso. Nach
+    `keepReady` oder Vorladen gibt `onDemand` alles frei: bei falschem
+    Digest einer gültigen gespeicherten Kopie, bei einer Datei, die sich
+    über `any VisionTower` nicht planen lässt, und bei Abbruch vor der
+    Vorverarbeitung oder im Tower. `keepReady` behält bei einem
+    Planungsfehler, was es hielt. Eine zwischen Planung und Kodieren
+    ersetzte Datei (gedreht mit gleicher Token-Zahl, oder anders groß)
+    scheitert vor dem Tower und gibt unter `onDemand` frei. Ein Abbruch greift vor dem Tower, nach der Einbettung,
+    mitten in den Blöcken und vor der Rückgabe.
+- Offen für Phase 5: Kontextzählung in CLI, Server und App mit der
+  Qwen-Geometrie (`VisionImageTokenBudget` kennt `.qwen36` schon).
 
 ### Phase 4 – Runner: Features und MRoPE
 

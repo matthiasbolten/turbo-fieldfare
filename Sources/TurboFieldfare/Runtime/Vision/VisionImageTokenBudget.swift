@@ -14,10 +14,10 @@ public enum VisionImageTokenBudget {
 
     /// Tokens an image costs besides its image tokens. Gemma: BOI and EOI.
     /// Inkling 2: its own section, `<|message_user|><|content_image|>` and
-    /// `<|end_message|>`.
+    /// `<|end_message|>`. Qwen 3.6: `<|vision_start|>` and `<|vision_end|>`.
     public static func markerTokensPerImage(for layout: VisionFeatureLayout) -> Int {
         switch layout {
-        case .gemma4: markerTokensPerImage
+        case .gemma4, .qwen36: markerTokensPerImage
         case .inkling2: 3
         }
     }

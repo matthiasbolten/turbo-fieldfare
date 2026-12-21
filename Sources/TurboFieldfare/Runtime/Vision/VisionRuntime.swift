@@ -27,18 +27,23 @@ public enum VisionFeatureLayout: Sendable, Equatable {
     /// Inkling 2: FP32 rows of width 2304, at most 1,024 per image (the
     /// preprocessing limit), spliced into the ordinary causal prefill.
     case inkling2
+    /// Qwen 3.6: FP32 rows of width 2048, at most 1,024 per image, each
+    /// with its merged grid (`VisionImageGrid`) for the text model's MRoPE.
+    /// No runner takes them before phase 4 of docs/QWEN36_VISION_PLAN.md.
+    case qwen36
 
     public var hiddenSize: Int {
         switch self {
         case .gemma4: VisionConfig().textHiddenSize
         case .inkling2: InklingVisionConfig.inkling2Mini.textHiddenSize
+        case .qwen36: QwenVisionConfig.qwen36.outHiddenSize
         }
     }
 
     public var bytesPerElement: Int {
         switch self {
         case .gemma4: MemoryLayout<Float16>.stride
-        case .inkling2: MemoryLayout<Float>.stride
+        case .inkling2, .qwen36: MemoryLayout<Float>.stride
         }
     }
 
@@ -46,7 +51,28 @@ public enum VisionFeatureLayout: Sendable, Equatable {
         switch self {
         case .gemma4: VisionConfig().maximumPooledTokens
         case .inkling2: InklingImageGeometry.defaultMaximumTokens
+        case .qwen36: QwenImageGeometry.maximumTokens
         }
+    }
+
+    /// Whether each image's features carry the grid they were made from.
+    public var needsImageGrid: Bool { self == .qwen36 }
+}
+
+/// The merged grid of one image: one token per cell, row-major.
+public struct VisionImageGrid: Sendable, Equatable, Hashable {
+    public let rows: Int
+    public let columns: Int
+    /// Rows × columns; `Int.max` when that does not fit, so a check against
+    /// a span or a limit fails instead of trapping.
+    public var tokenCount: Int {
+        let product = rows.multipliedReportingOverflow(by: columns)
+        return product.overflow ? .max : product.partialValue
+    }
+
+    public init(rows: Int, columns: Int) {
+        self.rows = rows
+        self.columns = columns
     }
 }
 
@@ -64,13 +90,15 @@ public struct VisionFeatures: @unchecked Sendable {
     public let preprocessing: VisionPreprocessingReport?
     public var wall: VisionWallBreakdown = .unmeasured
     public let layout: VisionFeatureLayout
+    /// The image's merged grid; Qwen 3.6 only.
+    public let grid: VisionImageGrid?
 
     init(buffer: MTLBuffer, tokenCount: Int, hiddenSize: Int, gpuNanoseconds: UInt64,
          scratchBytes: Int, attentionVariant: VisionAttention.Variant?,
          projectorPath: MPPPrefillInt4QMM.Path?,
          expertResidencyTransition: VisionExpertResidencyTransition?,
          preprocessing: VisionPreprocessingReport?, wall: VisionWallBreakdown = .unmeasured,
-         layout: VisionFeatureLayout = .gemma4) {
+         layout: VisionFeatureLayout = .gemma4, grid: VisionImageGrid? = nil) {
         self.buffer = buffer
         self.tokenCount = tokenCount
         self.hiddenSize = hiddenSize
@@ -82,6 +110,7 @@ public struct VisionFeatures: @unchecked Sendable {
         self.preprocessing = preprocessing
         self.wall = wall
         self.layout = layout
+        self.grid = grid
     }
 
     /// Features of the Inkling 2 tower.

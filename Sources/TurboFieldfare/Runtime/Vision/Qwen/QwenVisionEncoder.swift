@@ -265,18 +265,23 @@ public final class QwenVisionEncoder {
     /// `blockSize`, at most `maxTokens` tokens. `folded` must come from
     /// `foldPatchWeight` with the same `weights`. `observe` (tests) receives
     /// the float32 states named as in the phase 0 goldens: `patch_embed`,
-    /// `position`, `block_<i>`, `merger`.
+    /// `position`, `block_<i>`, `merger`. `checkCancellation` runs before
+    /// each command buffer (patch embedding, every block, the merger) and
+    /// once more before the result is returned.
     public func encode(pixels: MTLBuffer, height: Int, width: Int,
                        weights: QwenVisionWeights, folded: QwenFoldedPatchWeight,
-                       observe: ((String, [Float]) -> Void)? = nil) throws -> QwenVisionOutput {
+                       observe: ((String, [Float]) -> Void)? = nil,
+                       checkCancellation: () throws -> Void = {}) throws -> QwenVisionOutput {
         try encode(pixels: pixels, height: height, width: width, weights: weights,
-                   folded: folded, hooks: QwenEncoderTestHooks(), observe: observe)
+                   folded: folded, hooks: QwenEncoderTestHooks(),
+                   observe: observe, checkCancellation: checkCancellation)
     }
 
     func encode(pixels: MTLBuffer, height: Int, width: Int,
                 weights: QwenVisionWeights, folded: QwenFoldedPatchWeight,
                 hooks: QwenEncoderTestHooks,
-                observe: ((String, [Float]) -> Void)? = nil) throws -> QwenVisionOutput {
+                observe: ((String, [Float]) -> Void)? = nil,
+                checkCancellation: () throws -> Void = {}) throws -> QwenVisionOutput {
         let c = config
         guard height > 0, width > 0,
               height % c.blockSize == 0, width % c.blockSize == 0 else {
@@ -339,6 +344,7 @@ public final class QwenVisionEncoder {
         var gpuNanoseconds: UInt64 = 0
         func stage(_ name: String?, _ body: (MTLCommandBuffer) throws -> Void,
                    state: (MTLBuffer, Int)? = nil) throws {
+            try checkCancellation()
             gpuNanoseconds += try run(body)
             if let observe, let name, let state {
                 let p = state.0.contents().bindMemory(to: Float.self, capacity: state.1)
@@ -445,6 +451,7 @@ public final class QwenVisionEncoder {
                       state: (output, tokens * O))
         }
 
+        try checkCancellation()
         return QwenVisionOutput(buffer: output, tokenCount: tokens, hiddenSize: O,
                                 gpuNanoseconds: gpuNanoseconds)
     }

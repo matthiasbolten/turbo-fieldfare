@@ -3,8 +3,10 @@ import Testing
 @testable import TurboFieldfare
 
 /// ChatML (Qwen) dialect coverage against a synthetic tokenizer fixture: a
-/// byte-level BPE vocab plus the nine ChatML special tokens at their real
-/// Qwen3.6 IDs, with the model's `chat_template.jinja` alongside.
+/// byte-level BPE vocab plus the nine ChatML special tokens and the five
+/// vision markers (`<|vision_start|>` … `<|video_pad|>`, 248053–248057) at
+/// their real Qwen3.6 IDs, with the model's `chat_template.jinja` alongside.
+/// The server tests keep an identical copy.
 @Suite("ChatML template")
 struct ChatMLTemplateTests {
     let tok: GFTokenizer

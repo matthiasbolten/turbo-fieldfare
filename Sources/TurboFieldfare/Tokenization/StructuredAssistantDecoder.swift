@@ -160,9 +160,10 @@ public final class StructuredAssistantDecoder: @unchecked Sendable {
     }
 
     /// ChatML transitions: `<think>`…`</think>` suppress thought text, and
-    /// `<tool_call>`…`</tool_call>` buffer tokens for the Qwen parser. Everything
-    /// else streams as visible content. Tool markers inside a think span are
-    /// part of the reasoning and never become calls.
+    /// `<tool_call>`…`</tool_call>` buffer tokens for the Qwen parser; a call
+    /// with an image marker (248053–248057) inside fails. Everything else
+    /// streams as visible content. Tool markers inside a think span are part
+    /// of the reasoning and never become calls.
     private func consumeChatML(tokenID: Int32, delta: String) throws -> [StructuredAssistantEvent] {
         if toolTokens == nil {
             if tokenID == tokenizer.thinkStartID {
@@ -201,6 +202,12 @@ public final class StructuredAssistantDecoder: @unchecked Sendable {
             }
         }
         if var tokens = toolTokens {
+            // Image markers belong to the prompt; a call that holds one is
+            // refused before its text could reach the parser.
+            guard !QwenMultimodalPromptRenderer.markerIDs.contains(tokenID) else {
+                failed = true
+                throw ToolCallParserError.malformed
+            }
             tokens.append(tokenID)
             guard tokens.count * MemoryLayout<Int32>.size <= QwenToolCallParser.maximumBytes else {
                 failed = true

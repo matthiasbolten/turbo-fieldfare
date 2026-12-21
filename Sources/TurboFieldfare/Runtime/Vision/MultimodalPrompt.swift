@@ -1,7 +1,7 @@
 import Foundation
 
-/// The image prompt of the loaded family: Gemma 4's renderer or Inkling 2's,
-/// chosen by the tokenizer's dialect.
+/// The image prompt of the loaded family: Gemma 4's, Inkling 2's or
+/// Qwen 3.6's renderer, chosen by the tokenizer's dialect.
 public enum MultimodalPrompt {
     /// The full prompt with each image's features in place.
     /// `reasoningEffort` applies to Inkling; Gemma renders without thinking.
@@ -18,7 +18,10 @@ public enum MultimodalPrompt {
         case .gemma:
             return try MultimodalPromptRenderer.render(
                 messages: messages, featuresByID: featuresByID, tokenizer: tokenizer, tools: tools)
-        case .chatml, .qwen4:
+        case .chatml:
+            return try QwenMultimodalPromptRenderer.render(
+                messages: messages, featuresByID: featuresByID, tokenizer: tokenizer, tools: tools)
+        case .qwen4:
             throw GFTokenizerError.invalidChatTemplate("this model has no image input")
         }
     }
@@ -29,7 +32,8 @@ public enum MultimodalPrompt {
         switch dialect {
         case .inkling: InklingMultimodalPromptRenderer.placeholder
         case .gemma: MultimodalPromptRenderer.placeholder
-        case .chatml, .qwen4: nil
+        case .chatml: QwenMultimodalPromptRenderer.placeholder
+        case .qwen4: nil
         }
     }
 }

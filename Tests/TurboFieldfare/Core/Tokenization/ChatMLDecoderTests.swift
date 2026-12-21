@@ -132,6 +132,38 @@ struct ChatMLDecoderTests {
         }
     }
 
+    /// Image markers belong to the prompt. A generated call that holds one
+    /// fails before its text reaches the parser; outside a call the decoder
+    /// is unchanged.
+    @Test("A vision marker inside a tool call is malformed", arguments: Array(248_053...248_057))
+    func visionMarkerInsideToolCall(_ marker: Int32) throws {
+        let d = decoder()
+        _ = try d.consume(tokenID: tok.toolCallStartID, delta: "")
+        for id in tok.encode("<function=get_weather>", addBOS: false) {
+            _ = try d.consume(tokenID: id, delta: "")
+        }
+        #expect(throws: ToolCallParserError.malformed) {
+            _ = try d.consume(tokenID: marker, delta: "")
+        }
+    }
+
+    /// Outside a tool call a generated image marker is not refused; the
+    /// streaming detokenizer drops it like any special token, so the visible
+    /// text has no marker. ChatML and Qwen4 share this path.
+    @Test("A vision marker outside a tool call adds no visible text", arguments: [false, true])
+    func visionMarkerOutsideToolCall(_ qwen4: Bool) throws {
+        let tokenizer = qwen4 ? tok.adapted(to: .qwen4) : tok
+        let d = StructuredAssistantDecoder(tokenizer: tokenizer, allowedTools: ["get_weather"],
+                                           idGenerator: { "call_fixed" })
+        var detok = GFDetokenizer(tokenizer: tokenizer)
+        var events: [StructuredAssistantEvent] = []
+        let ids = tokenizer.encode("Hello", addBOS: false) + [QwenMultimodalPromptRenderer.imageTokenID]
+            + tokenizer.encode(" world", addBOS: false)
+        for id in ids { events += try d.consume(tokenID: id, delta: detok.push(id)) }
+        try d.finish()
+        #expect(visibleText(events) == "Hello world")
+    }
+
     @Test("Finish with an unterminated tool call is malformed")
     func unterminatedToolCall() throws {
         let d = decoder()

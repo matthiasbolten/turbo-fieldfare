@@ -896,7 +896,8 @@ public struct GFTokenizer: @unchecked Sendable {
     /// Without it a fresh conversation's first image turn started with a
     /// dangling end-of-turn and no BOS, which this model is sensitive to.
     /// Inkling lays the turn out with its own sections and takes
-    /// `reasoningEffort` for an opening turn; Gemma ignores it.
+    /// `reasoningEffort` for an opening turn; Gemma ignores it. Qwen 3.6
+    /// (ChatML) is `encodeTextContinuation` with the image markers in place.
     public func encodeMultimodalUserContinuation(
         textAndImages: [MultimodalContinuationPart],
         imageTokenCounts: [Int],
@@ -907,6 +908,11 @@ public struct GFTokenizer: @unchecked Sendable {
             return try InklingMultimodalPromptRenderer.continuation(
                 parts: textAndImages, imageTokenCounts: imageTokenCounts, tokenizer: self,
                 openingConversation: openingConversation, reasoningEffort: reasoningEffort)
+        }
+        if dialect == .chatml {
+            return try QwenMultimodalPromptRenderer.continuation(
+                parts: textAndImages, imageTokenCounts: imageTokenCounts, tokenizer: self,
+                openingConversation: openingConversation)
         }
         guard dialect == .gemma else {
             throw GFTokenizerError.invalidChatTemplate("this model has no image input")

@@ -11,11 +11,14 @@ public struct VisionTowerPlan {
     public let fileURL: URL
     public let tokenCount: Int
     let gemma: VisionImagePlan?
+    /// Qwen 3.6: the merged grid the image was planned with.
+    let grid: VisionImageGrid?
 
-    init(fileURL: URL, tokenCount: Int, gemma: VisionImagePlan? = nil) {
+    init(fileURL: URL, tokenCount: Int, gemma: VisionImagePlan? = nil, grid: VisionImageGrid? = nil) {
         self.fileURL = fileURL
         self.tokenCount = tokenCount
         self.gemma = gemma
+        self.grid = grid
     }
 }
 
@@ -41,8 +44,10 @@ public struct VisionStorableImage: Sendable {
 }
 
 /// The image path of the loaded model family, as CLI, server and app use it.
-/// Gemma 4 (`VisionRuntime`) and Inkling 2 (`InklingVisionRuntime`) each
-/// implement it; `openVisionTower` picks the one the text model needs.
+/// Gemma 4 (`VisionRuntime`), Inkling 2 (`InklingVisionRuntime`) and Qwen 3.6
+/// (`QwenVisionRuntime`) each implement it; `openVisionTower` picks the one
+/// the text model needs. Qwen 3.6 is not offered there before its runner
+/// takes image features (docs/QWEN36_VISION_PLAN.md, phases 4 and 5).
 public protocol VisionTower: AnyObject, VisionImagePlanning {
     var featureLayout: VisionFeatureLayout { get }
 
@@ -85,14 +90,27 @@ extension VisionTower {
         try plan(fileURL: fileURL)
     }
 
+    /// Plans and encodes `fileURL`. Under on-demand residency a file that
+    /// cannot be planned leaves no tower weights mapped. This covers calls
+    /// through the protocol (`any VisionTower`, and Qwen 3.6 and Inkling 2
+    /// directly); Gemma's `VisionRuntime` has its own `encodeImage(at:)`,
+    /// which concrete calls use. How each family's `encode` cleans up after a
+    /// failure that comes later is its own: Qwen 3.6 releases on every exit.
     public func encodeImage(
         at fileURL: URL,
         languageModel: Model? = nil,
         residencyPolicy: VisionResidencyPolicy = .defaultPolicy,
         checkCancellation: () throws -> Void = {}
     ) throws -> VisionFeatures {
-        try encode(plan(fileURL: fileURL), languageModel: languageModel,
-                   residencyPolicy: residencyPolicy, checkCancellation: checkCancellation)
+        let plan: VisionTowerPlan
+        do {
+            plan = try self.plan(fileURL: fileURL)
+        } catch {
+            if residencyPolicy == .onDemand { releaseCachedWeightRegions() }
+            throw error
+        }
+        return try encode(plan, languageModel: languageModel,
+                          residencyPolicy: residencyPolicy, checkCancellation: checkCancellation)
     }
 
     public var markerTokensPerImage: Int {
@@ -128,7 +146,8 @@ extension ModelFamily {
     /// before its runtime takes images (docs/QWEN36_VISION_PLAN.md, phase 1).
     public var hasVisionPack: Bool { supportsImageInput || self == .qwen36 }
 
-    /// The feature layout of the family's tower.
+    /// The feature layout of the family's tower, for families that take
+    /// images. Qwen 3.6 (`.qwen36`) joins with its image input in phase 5.
     public var visionFeatureLayout: VisionFeatureLayout? {
         switch self {
         case .gemma4: .gemma4
