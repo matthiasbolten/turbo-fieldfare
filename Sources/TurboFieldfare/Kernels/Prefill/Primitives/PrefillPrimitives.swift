@@ -38,6 +38,42 @@ final class PrefillEmbedLookupInt4 {
     }
 }
 
+/// Writes FP32 feature rows (Qwen 3.6's merger output) into the FP16 hidden
+/// block, clamped to the finite FP16 range.
+final class PrefillFloatRowsToHalf {
+    private let pso: MTLComputePipelineState
+
+    init(context: MetalContext) throws {
+        self.pso = try context.pipeline("prefill_f32_rows_to_half")
+    }
+
+    func encode(commandBuffer: MTLCommandBuffer,
+                source: MTLBuffer, sourceOffset: Int,
+                target: MTLBuffer, targetOffset: Int,
+                count: Int) throws {
+        precondition(count > 0, "count must be positive")
+        precondition(sourceOffset >= 0
+                        && source.length - sourceOffset >= count * MemoryLayout<Float>.stride,
+                     "source is too small")
+        precondition(targetOffset >= 0
+                        && target.length - targetOffset >= count * MemoryLayout<Float16>.stride,
+                     "target is too small")
+        // Throws rather than skip: the rows would keep their pad-token
+        // embeddings and the answer would ignore the image.
+        guard let enc = commandBuffer.makeComputeCommandEncoder() else {
+            throw MetalError.commandBufferFailed("could not create the image row encoder")
+        }
+        enc.setComputePipelineState(pso)
+        enc.setBuffer(source, offset: sourceOffset, index: 0)
+        enc.setBuffer(target, offset: targetOffset, index: 1)
+        var n = UInt32(count)
+        enc.setBytes(&n, length: MemoryLayout<UInt32>.size, index: 2)
+        enc.dispatchThreads(MTLSize(width: count, height: 1, depth: 1),
+                            threadsPerThreadgroup: MTLSize(width: min(count, 256), height: 1, depth: 1))
+        enc.endEncoding()
+    }
+}
+
 final class PrefillRMSNorm {
     private let psoBF16W: MTLComputePipelineState
 

@@ -11,8 +11,17 @@ import TurboFieldfareFormat
 enum QwenToySynthetic {
 
     /// Build the toy directory in a temp dir and return its URL.
-    static func write() throws -> URL {
-        let toy = ArchConfig.qwen36Toy()
+    ///
+    /// The default resident weights are one constant each, so every token
+    /// embeds alike and every logit is equal: enough for shapes and plumbing,
+    /// blind to positions. `variedWeights` fills them from a hash instead
+    /// (quantized codes uniform, centred on zero; BF16 tensors 1 ± 0.25),
+    /// which makes the logits depend on token, position and image rows.
+    /// `fullRopeTheta` replaces the full-attention RoPE base (load with the
+    /// same `ArchConfig.qwen36Toy(fullRopeTheta:)`).
+    static func write(variedWeights: Bool = false,
+                      fullRopeTheta: Double = ArchConfig.qwen36ToyRopeTheta) throws -> URL {
+        let toy = ArchConfig.qwen36Toy(fullRopeTheta: fullRopeTheta)
         let la = toy.linearAttention
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("gturbo-qwen-toy-\(UUID().uuidString)")
@@ -187,6 +196,10 @@ enum QwenToySynthetic {
             }
             _ = stringTable.withUnsafeBytes { sb in
                 memcpy(base.advanced(by: stringTableBase), sb.baseAddress!, stringTable.count)
+            }
+            if variedWeights {
+                fillVaried(base: base, entries: entries)
+                return
             }
             // Quantized tensors: weight bytes 0x11 (nibbles/bytes of small
             // positive codes), scales 0.01, biases zero. BF16 tensors: 1.0.
@@ -381,6 +394,48 @@ enum QwenToySynthetic {
         try manifestData.write(to: dir.appendingPathComponent("manifest.json"))
         return dir
     }
+
+    /// Hashed resident weights for `write(variedWeights: true)`: int4 codes
+    /// map to [−0.15, 0.15], int8 codes to [−0.128, 0.127], BF16 values to
+    /// 1 ± 0.25 (all exact in BF16). Deterministic per tensor name.
+    private static func fillVaried(base: UnsafeMutableRawPointer, entries: [ResidentEntry]) {
+        func hash(_ name: String, _ i: Int) -> UInt32 {
+            var h: UInt32 = 0x811C_9DC5
+            for byte in name.utf8 { h = (h ^ UInt32(byte)) &* 0x0100_0193 }
+            h ^= UInt32(truncatingIfNeeded: i) &* 0x9E37_79B9
+            h ^= h >> 16; h &*= 0x85EB_CA6B; h ^= h >> 13; h &*= 0xC2B2_AE35; h ^= h >> 16
+            return h
+        }
+        for entry in entries {
+            let bytes = base.advanced(by: Int(entry.fileOffset))
+                .assumingMemoryBound(to: UInt8.self)
+            if entry.dtype == 1 {
+                let values = base.advanced(by: Int(entry.fileOffset))
+                    .assumingMemoryBound(to: UInt16.self)
+                for i in 0..<(Int(entry.sizeBytes) / 2) {
+                    let step = Float(hash(entry.name, i) % 33) - 16  // −16 ... 16
+                    values[i] = Quantization.bf16Bits(1 + step / 64)
+                }
+                continue
+            }
+            for i in 0..<Int(entry.sizeBytes) {
+                bytes[i] = UInt8(truncatingIfNeeded: hash(entry.name, i))
+            }
+            let shape = entry.logicalShape4
+            let count = Int(shape[0]) * Int(shape[1])
+            let int8 = count > 0 && Int(entry.sizeBytes) == count
+            let (scale, bias): (Float, Float) = int8 ? (0.001, -0.128) : (0.02, -0.15)
+            let groups = Int(entry.scaleSize) / 2
+            let scales = base.advanced(by: Int(entry.scaleOffset))
+                .assumingMemoryBound(to: UInt16.self)
+            let biases = base.advanced(by: Int(entry.biasOffset))
+                .assumingMemoryBound(to: UInt16.self)
+            for i in 0..<groups {
+                scales[i] = Quantization.bf16Bits(scale)
+                biases[i] = Quantization.bf16Bits(bias)
+            }
+        }
+    }
 }
 
 extension ArchConfig {
@@ -390,7 +445,9 @@ extension ArchConfig {
     /// no sandwich norms. Numbers are intentionally toy but respect every
     /// kernel divisibility constraint (D % 64, keyHeadDim % 32, even
     /// rotaryDim).
-    static func qwen36Toy() -> ArchConfig {
+    static let qwen36ToyRopeTheta = 10_000_000.0
+
+    static func qwen36Toy(fullRopeTheta: Double = qwen36ToyRopeTheta) -> ArchConfig {
         ArchConfig(
             hiddenSize: 64,
             intermediateSize: 128,
@@ -404,7 +461,7 @@ extension ArchConfig {
             slidingWindow: 0,
             finalLogitSoftcap: 0.0,
             ropeTheta: 10_000_000.0,
-            fullRopeTheta: 10_000_000.0,
+            fullRopeTheta: fullRopeTheta,
             partialRotaryFactor: 0.25,
             numLayers: 4,
             numExperts: 8,

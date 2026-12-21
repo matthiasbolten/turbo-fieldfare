@@ -808,6 +808,49 @@ kernel void prefill_rope_neox_subdim_block(
                                  float(start_position + t), theta_base);
 }
 
+// Qwen 3.6 interleaved MRoPE over a chunk with image rows: the NeoX sub-dim
+// rotation above, but every row has its own (t, h, w) position
+// (`positions[3 * row + axis]`) and pair i rotates by the row position when
+// i mod 3 == 1, the column when i mod 3 == 2, and the time position
+// otherwise. That is `apply_interleaved_mrope` for an mrope_section equal to
+// the residue counts of the pairs ([11, 11, 10] for 32 pairs). A text row
+// has three equal positions and rotates exactly as the kernel above does.
+kernel void prefill_rope_mrope_neox_subdim_block(
+    device half*   data                [[buffer(0)]],
+    device const uint* positions       [[buffer(1)]],
+    constant uint& head_dim            [[buffer(2)]],
+    constant uint& num_heads           [[buffer(3)]],
+    constant uint& token_stride_elems  [[buffer(4)]],
+    constant float& theta_base         [[buffer(5)]],
+    constant uint& rotary_dim          [[buffer(6)]],
+    uint3          gid                 [[thread_position_in_grid]]
+) {
+    const uint i = gid.x;
+    const uint h = gid.y;
+    const uint t = gid.z;
+    const uint half_rotary = rotary_dim / 2u;
+    if (i >= half_rotary) return;
+    if (h >= num_heads) return;
+
+    const uint residue = i % 3u;
+    const uint axis = residue == 1u ? 1u : (residue == 2u ? 2u : 0u);
+    device half* head_ptr = data + t * token_stride_elems + h * head_dim;
+    prefill_rope_apply_neox_pair(head_ptr, i, half_rotary, rotary_dim,
+                                 float(positions[3u * t + axis]), theta_base);
+}
+
+// FP32 rows (Qwen 3.6 image features) into the FP16 hidden block, clamped to
+// the finite FP16 range so one large value cannot turn a row into infinity.
+kernel void prefill_f32_rows_to_half(
+    device const float* source  [[buffer(0)]],
+    device half*        target  [[buffer(1)]],
+    constant uint&      count   [[buffer(2)]],
+    uint                gid     [[thread_position_in_grid]]
+) {
+    if (gid >= count) return;
+    target[gid] = half(clamp(source[gid], -65504.0f, 65504.0f));
+}
+
 struct PrefillAttentionParams {
     uint startPosition;
     uint queryCount;

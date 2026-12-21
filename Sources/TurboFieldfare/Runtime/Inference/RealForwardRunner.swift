@@ -224,6 +224,22 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
     private let onesPerExpertScale: MTLBuffer?
     private var prefillChunkState = PrefillChunkCommitState()
     private var prefillScratch: PrefillChunkScratchBuffers?
+    /// Qwen 3.6 image features (FP32) into the FP16 hidden block; nil on
+    /// other families.
+    private let prefillFloatRows: PrefillFloatRowsToHalf?
+    /// The MRoPE offset Δ of the KV lineage (see `QwenMRoPE`): a text token
+    /// at KV index k rotates at k + Δ. Always 0 without images (and on every
+    /// family but Qwen 3.6); falls by H·W − max(H, W) with each image.
+    /// Committed with the prefill chunk that ends at the cursor, kept across
+    /// continuations, and cleared only by `reset()`.
+    private(set) var ropeDelta = 0
+    /// Test hook for each layer of a prefill chunk or a decode step. Called
+    /// with `submitted == false` before the layer encodes anything, and with
+    /// `submitted == true` once its first command buffer has completed (on
+    /// Qwen 3.6 layer 0 that has updated the Gated-DeltaNet state). A throw
+    /// at layer 0 before submission is a failure before any state write; a
+    /// throw after submission is a failure inside a dirty chunk or token.
+    var layerFault: ((_ layer: Int, _ submitted: Bool) throws -> Void)?
 
     private static let rdadviseBoundedMissCap = 12
     private static let rdadviseBoundedMaxCallNanos: UInt64 = 250_000
@@ -328,7 +344,8 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
         self.prefillRMS = try PrefillRMSNorm(context: context)
         self.prefillQMM = try PrefillInt4QMM(context: context)
         self.prefillMPPAffineInt4 = MPPPrefillInt4QMM(context: context)
-        self.prefillQKVEpilogue = try PrefillQKVEpilogue(context: context)
+        self.prefillQKVEpilogue = try PrefillQKVEpilogue(context: context,
+                                                         mrope: cfg.family == .qwen36)
         self.prefillAttention = try PrefillAttention(context: context)
         self.prefillPostAttention = try PrefillPostAttentionSetup(context: context)
         self.prefillRouter = try PrefillRouter(context: context)
@@ -342,6 +359,9 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
         self.prefillLayerTail = try PrefillLayerTail(context: context)
         self.prefillFinalRowHead = try PrefillFinalRowHeadInt4(context: context,
                                                                maxD: cfg.hiddenSize)
+        self.prefillFloatRows = cfg.family == .qwen36
+            ? try PrefillFloatRowsToHalf(context: context)
+            : nil
 
         // Qwen 3.6 kernels, keyed off the data flags so architectures that
         // never dispatch them pay no PSO compile cost.
@@ -522,6 +542,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
     public func reset() {
         kv?.reset()
         gdnState?.reset()
+        ropeDelta = 0
         resetTransientState()
     }
 
@@ -554,6 +575,9 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
         kv?.position ?? 0
     }
 
+    /// The KV cache, for tests that read rotated keys back.
+    var kvCacheForTesting: KVCacheManager? { kv }
+
     public func prepareForContinuation(expectedPosition: Int) throws {
         try finishPendingBeforeReuse()
         guard let kv else {
@@ -563,6 +587,13 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
         guard expectedPosition > 0, kv.position == expectedPosition else {
             throw PrefillError.prefillCursorMismatch(
                 "continuation expected KV position \(expectedPosition), current \(kv.position)")
+        }
+        // Gated-DeltaNet state cannot be rewound, so a chunk that failed after
+        // touching it leaves no state to continue from; only `reset()` clears
+        // that. (A failed chunk resets the runner itself, so this is a
+        // second line of defence.)
+        if gdnState != nil {
+            try prefillChunkState.requireClean(operation: "prepareForContinuation")
         }
         resetTransientState()
     }
@@ -651,13 +682,24 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
         }
     }
 
+    /// One decode step. On a model with Gated-DeltaNet state a failure
+    /// after the step started writing that state resets the runner, as a
+    /// failed prefill chunk does: the recurrent state already holds part of
+    /// a token the KV cursor never took. A stop between steps is unaffected.
     public func produce(token: Int32, position: Int, into logits: MTLBuffer) async throws {
         try prefillChunkState.requireClean(operation: "produce")
-        try await produceToken(token: token,
-                               position: position,
-                               into: logits,
-                               emitHead: true,
-                               outputMode: .greedyIfAvailable)
+        do {
+            try await produceToken(token: token,
+                                   position: position,
+                                   into: logits,
+                                   emitHead: true,
+                                   outputMode: .greedyIfAvailable)
+        } catch {
+            if gdnState != nil, prefillChunkState.isDirty {
+                discardFailedChunk()
+            }
+            throw error
+        }
     }
 
     public func prefillChunked(tokens: ArraySlice<Int32>,
@@ -703,7 +745,8 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                 logits: logits,
                 scratch: scratch,
                 config: config,
-                writeFinalHead: spanIndex == spans.count - 1)
+                writeFinalHead: spanIndex == spans.count - 1,
+                rope: .sequential(span.startPosition + ropeDelta))
             onProgress(span.completedCount)
         }
         if outputMode == .greedyIfAvailable, useFusedGreedyHead {
@@ -723,6 +766,25 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                                   onProgress: (Int) -> Void) async throws -> PrefillResult {
         try finishPendingBeforeReuse()
         try prefillChunkState.requireClean(operation: "prefillMultimodal")
+        if cfg.family == .qwen36 {
+            guard input.featureLayout == .qwen36,
+                  input.imageSpans.allSatisfy({ $0.features.hiddenSize == cfg.hiddenSize }) else {
+                throw PrefillError.chunkedUnsupported(
+                    "these image features are not Qwen 3.6's")
+            }
+            return try await prefillQwenImages(
+                tokens: input.embeddingTokenIDs[...],
+                images: input.imageSpans.map {
+                    QwenPrefillImage(range: $0.tokenRange,
+                                     grid: $0.grid,
+                                     features: $0.features.buffer)
+                },
+                startPosition: startPosition,
+                outputMode: outputMode,
+                config: config,
+                into: logits,
+                onProgress: onProgress)
+        }
         guard cfg.family == .gemma4, input.featureLayout == .gemma4 else {
             throw PrefillError.chunkedUnsupported(
                 "image input is only supported for Gemma 4")
@@ -807,6 +869,140 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                              seed: .logitsWritten)
     }
 
+    /// Qwen 3.6 image prompts: the causal chunked prefill of the text path,
+    /// with each image's FP32 merger rows (converted to FP16 on the GPU) in
+    /// place of its pad-token embeddings and MRoPE positions from
+    /// `QwenMRoPE`. Unlike Gemma's bidirectional blocks, an image may cross
+    /// chunk boundaries, so the scratch is sized by the chunk alone; each
+    /// part carries its first feature row and its rows' grid positions.
+    /// Chunks with image rows rotate with the per-row MRoPE kernel, all
+    /// others with the text kernel at KV index + Δ. Δ is committed with
+    /// every chunk, so the cursor and the lineage's offset never disagree.
+    /// `images` ranges are relative to `tokens`.
+    func prefillQwenImages(tokens: ArraySlice<Int32>,
+                           images: [QwenPrefillImage],
+                           startPosition: Int,
+                           outputMode: PrefillOutputMode,
+                           config: PrefillRuntimeConfig,
+                           into logits: MTLBuffer,
+                           onProgress: (Int) -> Void) async throws -> PrefillResult {
+        try finishPendingBeforeReuse()
+        try prefillChunkState.requireClean(operation: "prefillMultimodal")
+        guard cfg.family == .qwen36, prefillFloatRows != nil else {
+            throw PrefillError.chunkedUnsupported("Qwen image prefill needs a Qwen 3.6 model")
+        }
+        guard config.servesImagePrompt else {
+            throw PrefillError.chunkedUnsupported(
+                "multimodal prefill requires the complete chunked prefill path")
+        }
+        guard startPosition >= 0, tokens.count <= maxContext - startPosition else {
+            throw PrefillError.chunkedUnsupported(
+                "multimodal prefill range exceeds maxContext \(maxContext)")
+        }
+        let kvPosition = kv?.position ?? 0
+        guard kvPosition == startPosition else {
+            throw PrefillError.chunkedUnsupported(
+                "multimodal prefill cursor \(kvPosition) != startPosition \(startPosition)")
+        }
+        guard !tokens.isEmpty else {
+            // An image needs rows to land in; accepting one here would drop it.
+            guard images.isEmpty else {
+                throw PrefillError.chunkedUnsupported("image rows do not fit an empty prompt")
+            }
+            return PrefillResult(newPosition: startPosition, seed: .logitsWritten)
+        }
+        // Every row is gathered from the embedding table before the image
+        // rows are overwritten, and the gather reads row `token` unchecked.
+        if let bad = tokens.first(where: { $0 < 0 || Int($0) >= cfg.vocabSize }) {
+            throw PrefillError.chunkedUnsupported(
+                "token id \(bad) is outside the embedding table (\(cfg.vocabSize) rows)")
+        }
+
+        let rowBytes = cfg.hiddenSize * MemoryLayout<Float>.stride
+        var placed: [QwenMRoPE.Image] = []
+        var previous = 0
+        for image in images {
+            guard let grid = image.grid, grid.rows > 0, grid.columns > 0,
+                  !image.range.isEmpty, image.range.lowerBound >= previous,
+                  image.range.upperBound <= tokens.count,
+                  grid.tokenCount == image.range.count,
+                  image.features.length / rowBytes >= image.range.count else {
+                throw PrefillError.chunkedUnsupported(
+                    "image rows do not fit the prompt, their grid or their buffer")
+            }
+            placed.append(QwenMRoPE.Image(range: image.range, grid: grid))
+            previous = image.range.upperBound
+        }
+        let positions: QwenMRoPE.Positions
+        do {
+            positions = try QwenMRoPE.positions(tokenCount: tokens.count,
+                                                startIndex: startPosition,
+                                                delta: ropeDelta,
+                                                images: placed)
+        } catch {
+            throw PrefillError.chunkedUnsupported("image positions are out of range")
+        }
+
+        let chunk = max(1, min(config.chunkTokens, PrefillRuntimeConfig.maxChunkTokens))
+        let chunkConfig = config.replacingChunkTokens(chunk)
+        let scratch = try ensurePrefillScratch(config: chunkConfig)
+        var offset = 0
+        do {
+            while offset < tokens.count {
+                try Task.checkCancellation()
+                let end = min(tokens.count, offset + chunk)
+                let rows = offset..<end
+                var featureRows: [PrefillFeatureRows] = []
+                for image in images {
+                    let overlap = image.range.clamped(to: rows)
+                    guard !overlap.isEmpty else { continue }
+                    featureRows.append(PrefillFeatureRows(
+                        chunkRow: overlap.lowerBound - offset,
+                        rowCount: overlap.count,
+                        buffer: image.features,
+                        byteOffset: (overlap.lowerBound - image.range.lowerBound) * rowBytes))
+                }
+                let rope: PrefillRope = featureRows.isEmpty
+                    ? .sequential(startPosition + offset + positions.deltaAt[offset])
+                    : .mrope(positions.thw[(3 * offset)..<(3 * end)].map { UInt32($0) })
+                let lower = tokens.index(tokens.startIndex, offsetBy: offset)
+                let upper = tokens.index(tokens.startIndex, offsetBy: end)
+                try await executePrefillChunk(
+                    tokens: tokens[lower..<upper],
+                    startPosition: startPosition + offset,
+                    outputMode: outputMode,
+                    logits: logits,
+                    scratch: scratch,
+                    config: chunkConfig,
+                    writeFinalHead: end == tokens.count,
+                    rope: rope,
+                    featureRows: featureRows)
+                // The chunk has committed; its Δ goes with it.
+                ropeDelta = positions.deltaAt[end]
+                offset = end
+                onProgress(end)
+            }
+        } catch {
+            // A stop between two chunks of one image leaves the cursor inside
+            // it. Nothing can continue there — the rest of the image needs its
+            // features and grid, which a continuation does not carry, and Δ
+            // only moves at the image's end — so the lineage goes, as after a
+            // failed chunk. (A failed chunk has reset the runner already.)
+            let cursor = kv?.position ?? 0
+            if cursor == startPosition + offset,
+               images.contains(where: { $0.range.lowerBound < offset && offset < $0.range.upperBound }) {
+                discardFailedChunk()
+            }
+            throw error
+        }
+        if outputMode == .greedyIfAvailable, useFusedGreedyHead {
+            return PrefillResult(newPosition: startPosition + tokens.count,
+                                 seed: .greedyToken(lastGreedyToken))
+        }
+        return PrefillResult(newPosition: startPosition + tokens.count,
+                             seed: .logitsWritten)
+    }
+
     @discardableResult
     private func ensurePrefillScratch(
         config: PrefillRuntimeConfig,
@@ -823,6 +1019,11 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
         return scratch
     }
 
+    /// Runs one chunk. On a model with Gated-DeltaNet layers a failure after
+    /// the chunk started writing state resets the runner: the recurrent
+    /// state cannot drop the half-applied chunk, so nothing short of a
+    /// replay can continue, and the cursor falling to 0 is what tells every
+    /// caller so — even when the failed chunk never moved it.
     private func executePrefillChunk(tokens: ArraySlice<Int32>,
                                      startPosition: Int,
                                      outputMode: PrefillOutputMode,
@@ -831,7 +1032,52 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                                      config: PrefillRuntimeConfig,
                                      writeFinalHead: Bool,
                                      embeddingOverride: MTLBuffer? = nil,
-                                     bidirectionalBlock: Range<Int>? = nil) async throws {
+                                     bidirectionalBlock: Range<Int>? = nil,
+                                     rope: PrefillRope? = nil,
+                                     featureRows: [PrefillFeatureRows] = []) async throws {
+        do {
+            try await executePrefillChunkUnguarded(
+                tokens: tokens,
+                startPosition: startPosition,
+                outputMode: outputMode,
+                logits: logits,
+                scratch: scratch,
+                config: config,
+                writeFinalHead: writeFinalHead,
+                embeddingOverride: embeddingOverride,
+                bidirectionalBlock: bidirectionalBlock,
+                rope: rope,
+                featureRows: featureRows)
+        } catch {
+            if gdnState != nil, prefillChunkState.isDirty {
+                discardFailedChunk()
+            }
+            throw error
+        }
+    }
+
+    /// Clears the lineage after a failed chunk on a model with recurrent
+    /// state. Waits for any command buffer the chunk left in flight first, so
+    /// the CPU-side clear cannot race a GPU write to the same state.
+    private func discardFailedChunk() {
+        if let drain = ctx.queue.makeCommandBuffer() {
+            drain.commit()
+            drain.waitUntilCompleted()
+        }
+        reset()
+    }
+
+    private func executePrefillChunkUnguarded(tokens: ArraySlice<Int32>,
+                                              startPosition: Int,
+                                              outputMode: PrefillOutputMode,
+                                              logits: MTLBuffer,
+                                              scratch: PrefillChunkScratchBuffers,
+                                              config: PrefillRuntimeConfig,
+                                              writeFinalHead: Bool,
+                                              embeddingOverride: MTLBuffer?,
+                                              bidirectionalBlock: Range<Int>?,
+                                              rope: PrefillRope?,
+                                              featureRows: [PrefillFeatureRows]) async throws {
         guard !tokens.isEmpty else { return }
         guard kv != nil else {
             throw PrefillError.chunkedUnsupported("chunked prefill attention requires FP16 KV")
@@ -857,6 +1103,45 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
             guard requiredCapacity <= ringCapacity else {
                 throw PrefillError.chunkedUnsupported(
                     "FP16 KV ring capacity \(ringCapacity) cannot hold required capacity \(requiredCapacity) for maxContext \(maxContext), slidingWindow \(cfg.slidingWindow), and prefillChunkTokens \(config.chunkTokens)")
+            }
+        }
+
+        // Rotary positions: the text path's `startPosition` unless the
+        // caller (Qwen 3.6) gives its own. Checked before the chunk touches
+        // any state, so a rejected chunk leaves the lineage as it was.
+        var sequentialRopeStart = startPosition
+        var mropePositions: [UInt32]?
+        switch rope {
+        case nil:
+            break
+        case .sequential(let start):
+            guard start >= 0, start + tokens.count <= Int(UInt32.max) else {
+                throw PrefillError.chunkedUnsupported(
+                    "rotary positions from \(start) for \(tokens.count) rows are out of range")
+            }
+            guard cfg.ropeNeoxSubdim || start == startPosition else {
+                throw PrefillError.chunkedUnsupported(
+                    "only Qwen 3.6 rotates at positions other than the KV index")
+            }
+            sequentialRopeStart = start
+        case .mrope(let positions):
+            guard cfg.ropeNeoxSubdim, positions.count == 3 * tokens.count else {
+                throw PrefillError.chunkedUnsupported(
+                    "MRoPE positions need Qwen 3.6 and three per row")
+            }
+            mropePositions = positions
+        }
+        if !featureRows.isEmpty {
+            let rowBytes = cfg.hiddenSize * MemoryLayout<Float>.stride
+            guard prefillFloatRows != nil, embeddingOverride == nil,
+                  featureRows.allSatisfy({
+                      $0.chunkRow >= 0 && $0.rowCount > 0
+                          && $0.chunkRow + $0.rowCount <= tokens.count
+                          && $0.byteOffset >= 0
+                          && $0.buffer.length - $0.byteOffset >= $0.rowCount * rowBytes
+                  }) else {
+                throw PrefillError.chunkedUnsupported(
+                    "image feature rows do not fit the chunk or their buffer")
             }
         }
 
@@ -930,6 +1215,16 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                                                       length: tokenIDs.count * MemoryLayout<UInt32>.stride,
                                                       options: .storageModeShared) else {
             throw ModelError.residentBufferWrapFailed
+        }
+        var mropeBuffer: MTLBuffer?
+        if let mropePositions {
+            guard let buffer = ctx.device.makeBuffer(
+                bytes: mropePositions,
+                length: mropePositions.count * MemoryLayout<UInt32>.stride,
+                options: .storageModeShared) else {
+                throw ModelError.residentBufferWrapFailed
+            }
+            mropeBuffer = buffer
         }
         let D = cfg.hiddenSize
         let eps: Float = 1e-6
@@ -1065,7 +1360,18 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                               bytesPerToken: bytesPerToken)
         }
 
-        prefillChunkState.markDirty(startPosition: startPosition, tokenCount: tokens.count)
+        // Gemma marks the chunk before encoding, as before. With
+        // Gated-DeltaNet state only a committed command buffer can leave the
+        // recurrent state ahead of the cursor, so the mark waits for the
+        // first commit; a failure before it keeps the lineage.
+        if gdnState == nil {
+            prefillChunkState.markDirty(startPosition: startPosition, tokenCount: tokens.count)
+        }
+        func markCommitting() {
+            if gdnState != nil, !prefillChunkState.isDirty {
+                prefillChunkState.markDirty(startPosition: startPosition, tokenCount: tokens.count)
+            }
+        }
 
         guard var cb = ctx.queue.makeCommandBuffer() else {
             throw ModelError.residentBufferWrapFailed
@@ -1100,9 +1406,20 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                             t: UInt32(t),
                             d: UInt32(D),
                             outScale: embedOutScale)
+        // Qwen 3.6 image rows: the gather above also embedded their pad
+        // tokens; the converted features replace those rows.
+        for rows in featureRows {
+            try prefillFloatRows!.encode(commandBuffer: cb,
+                                     source: rows.buffer,
+                                     sourceOffset: rows.byteOffset,
+                                     target: scratch.hidden,
+                                     targetOffset: rows.chunkRow * D * MemoryLayout<Float16>.stride,
+                                     count: rows.rowCount * D)
+        }
         }
 
         for L in 0..<cfg.numLayers {
+            try layerFault?(L, false)
             model.beginOpeningRoutedExpertStreamer(layer: L)
             let views = layerViews[L]
             let isLinear = cfg.layerIsLinear(L)
@@ -1265,7 +1582,27 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                     attnQ = scratch.q
                 }
 
-                if cfg.ropeNeoxSubdim {
+                if cfg.ropeNeoxSubdim, let mropeBuffer {
+                    // Qwen 3.6 chunk with image rows: (t, h, w) per row.
+                    try prefillQKVEpilogue.encodeMRoPENeoxSubdimNoVNorm(
+                        commandBuffer: cb,
+                        q: attnQ,
+                        k: scratch.kStage,
+                        qWeight: views.qNorm!.buffer,
+                        qWeightOffset: Int(views.qNorm!.offset),
+                        kWeight: views.kNorm!.buffer,
+                        kWeightOffset: Int(views.kNorm!.offset),
+                        positions: mropeBuffer,
+                        queryCount: UInt32(t),
+                        headDim: UInt32(headDim),
+                        numQHeads: UInt32(cfg.numHeads),
+                        numKVHeads: UInt32(numKVHeads),
+                        qTokenStrideElements: UInt32(qDim),
+                        kvTokenStrideElements: UInt32(kvDim),
+                        theta: Float(cfg.fullRopeTheta),
+                        rotaryDim: UInt32(Double(headDim) * cfg.partialRotaryFactor),
+                        eps: eps)
+                } else if cfg.ropeNeoxSubdim {
                     let rotaryDim = UInt32(Double(headDim) * cfg.partialRotaryFactor)
                     prefillQKVEpilogue.encodeNeoxSubdimNoVNorm(
                         commandBuffer: cb,
@@ -1275,7 +1612,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                         qWeightOffset: Int(views.qNorm!.offset),
                         kWeight: views.kNorm!.buffer,
                         kWeightOffset: Int(views.kNorm!.offset),
-                        startPosition: UInt32(startPosition),
+                        startPosition: UInt32(sequentialRopeStart),
                         queryCount: UInt32(t),
                         headDim: UInt32(headDim),
                         numQHeads: UInt32(cfg.numHeads),
@@ -1438,8 +1775,10 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                         topK: UInt32(cfg.topKExperts),
                         hiddenStrideElements: UInt32(D))
 
+                    markCommitting()
                     cb.commit()
                     try waitForCompletion(cb)
+                    try layerFault?(L, true)
 
                     let routeCount = t * cfg.topKExperts
                     let idPtr = scratch.routeIDs.contents()
@@ -1539,6 +1878,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                                 count: D)
                         }
                     }
+                    markCommitting()
                     sharedCB.commit()
                     try waitForCompletion(sharedCB)
 
@@ -1669,6 +2009,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                             binding: fetch.binding,
                             params: streamedParams,
                             pairMicrobatchRows: scratch.layout.routedPairMicrobatchRows)
+                        markCommitting()
                         tileCB.commit()
                         pendingTiles.append(PendingPrefillTile(tileIndex: tileIndex,
                                                                commandBuffer: tileCB,
@@ -1723,6 +2064,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                                                        delta: scratch.h2,
                                                        count: t * D)
                     }
+                    markCommitting()
                     tailCB.commit()
                     try withExtendedLifetime(metadata) {
                         try waitForCompletion(tailCB)
@@ -1780,6 +2122,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                                                  vocab: UInt32(cfg.vocabSize),
                                                  rmsEps: eps)
             }
+            markCommitting()
             finalCB.commit()
             try waitForCompletion(finalCB)
             if outputMode == .greedyIfAvailable, useFusedGreedyHead {
@@ -1804,6 +2147,16 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
         guard position < maxContext else {
             throw PrefillError.prefillCursorMismatch(
                 "produce position \(position) exceeds maxContext \(maxContext)")
+        }
+        // Gated-DeltaNet state changes in place once the first command
+        // buffer of the step is committed; from then on only a completed
+        // step leaves it consistent with the cursor. A failure before that
+        // commit keeps the lineage. Gemma keeps its old behaviour (its KV
+        // slot beyond the cursor is harmless).
+        func markCommitting() {
+            if gdnState != nil, !prefillChunkState.isDirty {
+                prefillChunkState.markDirty(startPosition: position, tokenCount: 1)
+            }
         }
         let D    = UInt32(cfg.hiddenSize)
         let FmoE = UInt32(cfg.moeIntermediateSize)
@@ -1863,6 +2216,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
         }
 
         for L in 0..<cfg.numLayers {
+            try layerFault?(L, false)
             let isLinear = cfg.layerIsLinear(L)
             let isFull = cfg.fullAttentionLayerMask[L] == 1
             let headDimL = isFull ? cfg.fullHeadDim : cfg.headDim
@@ -2052,6 +2406,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                     outLogits: nextLayerScores,
                     numExperts: UInt32(cfg.numExperts), d: D)
             }
+            markCommitting()
             cb.commit()
             let tWait = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
             waitUntilCompleted(cb)
@@ -2061,6 +2416,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                 pendingRoutedCommand = nil
             }
             try checkCommandBufferError(cb)
+            try layerFault?(L, true)
             totalCb1Nanos &+= clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - tCb1Start - waitNanos
 
             // CPU readback to fetch routed-expert blobs from disk.
@@ -2205,8 +2561,10 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                                                     gate: sharedScalarGateBuf!,
                                                     count: cfg.hiddenSize)
             }
+            markCommitting()
             sharedCB.commit()
             if let cb = phase1HitCB {
+                markCommitting()
                 cb.commit()
             }
             if rdadviseEnabled && rdadvisePolicyMode != .off {
@@ -2322,6 +2680,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                                                    f: FmoE,
                                                    topK: topK)
             gTail(routedCB)
+            markCommitting()
             routedCB.commit()
             precondition(pendingRoutedCommand == nil,
                          "routed command-buffer pipeline drained before queuing the next layer")
@@ -2382,6 +2741,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
         }
 
         kv?.advance()
+        if gdnState != nil { prefillChunkState.markCommitted() }
     }
 
     /// Gated-DeltaNet linear attention (layer mask 2), one decode step.
@@ -2511,9 +2871,11 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                                headDim: UInt32(headDim),
                                numHeads: numKV,
                                eps: eps)
+        // Qwen 3.6 text rotates at its KV index plus the lineage's Δ.
+        let ropePosition = UInt32(position + ropeDelta)
         rope.encodeNeoxSubdim(commandBuffer: cb,
                               data: qScratch,
-                              position: UInt32(position),
+                              position: ropePosition,
                               headDim: UInt32(headDim),
                               numHeads: UInt32(cfg.numHeads),
                               rotaryDim: rotaryDim,
@@ -2521,7 +2883,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
         rope.encodeNeoxSubdim(commandBuffer: cb,
                               data: kSlot.buffer,
                               dataOffset: kSlot.offset,
-                              position: UInt32(position),
+                              position: ropePosition,
                               headDim: UInt32(headDim),
                               numHeads: UInt32(numKV),
                               rotaryDim: rotaryDim,
@@ -2563,4 +2925,29 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
         cb.waitUntilCompleted()
     }
 
+}
+
+/// How the rows of one prefill chunk are rotated.
+enum PrefillRope: Equatable {
+    /// Row r at `start + r`: every family's text path (Qwen 3.6 adds Δ).
+    case sequential(Int)
+    /// A Qwen 3.6 chunk with image rows: (t, h, w) per row, row-major.
+    case mrope([UInt32])
+}
+
+/// FP32 feature rows that replace the embeddings of `rowCount` rows of a
+/// chunk, starting at `chunkRow`, read from `buffer` at `byteOffset`.
+struct PrefillFeatureRows {
+    let chunkRow: Int
+    let rowCount: Int
+    let buffer: MTLBuffer
+    let byteOffset: Int
+}
+
+/// One Qwen 3.6 image of a prefill: its token range in the prompt slice, its
+/// merged grid, and its FP32 merger rows (`hiddenSize` wide).
+struct QwenPrefillImage {
+    let range: Range<Int>
+    let grid: VisionImageGrid?
+    let features: MTLBuffer
 }

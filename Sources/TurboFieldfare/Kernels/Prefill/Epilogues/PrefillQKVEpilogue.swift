@@ -5,9 +5,53 @@ final class PrefillQKVEpilogue {
     private let perHeadNorm: PrefillPerHeadNorm
     private let rope: PrefillRoPE
 
-    init(context: MetalContext) throws {
+    init(context: MetalContext, mrope: Bool = false) throws {
         self.perHeadNorm = try PrefillPerHeadNorm(context: context)
-        self.rope = try PrefillRoPE(context: context)
+        self.rope = try PrefillRoPE(context: context, mrope: mrope)
+    }
+
+    /// `encodeNeoxSubdimNoVNorm` for a Qwen 3.6 chunk with image rows: the
+    /// same Q/K norms, then interleaved MRoPE with a (t, h, w) position per
+    /// row (`PrefillRoPE.encodeMRoPENeoxSubdim`). Needs `mrope: true`.
+    func encodeMRoPENeoxSubdimNoVNorm(commandBuffer: MTLCommandBuffer,
+                                      q: MTLBuffer,
+                                      k: MTLBuffer,
+                                      qWeight: MTLBuffer,
+                                      qWeightOffset: Int,
+                                      kWeight: MTLBuffer,
+                                      kWeightOffset: Int,
+                                      positions: MTLBuffer,
+                                      queryCount: UInt32,
+                                      headDim: UInt32,
+                                      numQHeads: UInt32,
+                                      numKVHeads: UInt32,
+                                      qTokenStrideElements: UInt32,
+                                      kvTokenStrideElements: UInt32,
+                                      theta: Float,
+                                      rotaryDim: UInt32,
+                                      eps: Float) throws {
+        perHeadNorm.encodeBF16W(commandBuffer: commandBuffer,
+                                x: q, xOffset: 0,
+                                weight: qWeight, weightOffset: qWeightOffset,
+                                out: q, outOffset: 0,
+                                queryCount: queryCount, headDim: headDim,
+                                numHeads: numQHeads,
+                                tokenStrideElements: qTokenStrideElements, eps: eps)
+        perHeadNorm.encodeBF16W(commandBuffer: commandBuffer,
+                                x: k, xOffset: 0,
+                                weight: kWeight, weightOffset: kWeightOffset,
+                                out: k, outOffset: 0,
+                                queryCount: queryCount, headDim: headDim,
+                                numHeads: numKVHeads,
+                                tokenStrideElements: kvTokenStrideElements, eps: eps)
+        try rope.encodeMRoPENeoxSubdim(commandBuffer: commandBuffer, data: q, positions: positions,
+                                       queryCount: queryCount, headDim: headDim,
+                                       numHeads: numQHeads, rotaryDim: rotaryDim,
+                                       tokenStrideElements: qTokenStrideElements, theta: theta)
+        try rope.encodeMRoPENeoxSubdim(commandBuffer: commandBuffer, data: k, positions: positions,
+                                       queryCount: queryCount, headDim: headDim,
+                                       numHeads: numKVHeads, rotaryDim: rotaryDim,
+                                       tokenStrideElements: kvTokenStrideElements, theta: theta)
     }
 
     /// Qwen 3.6 full-attention epilogue: per-head weighted RMS norm on Q and K

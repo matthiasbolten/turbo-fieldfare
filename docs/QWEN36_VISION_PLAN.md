@@ -1060,6 +1060,154 @@ Bildgrenzen, Dispatch-Fehler, Stützstellen, Tests und dieser Abschnitt.
     Chunk-Commit, führt zu Reset und Wiedereinspielen, nicht zu einer
     Fortsetzung auf dem beschädigten Zustand.
 
+**Stand (21.12., umgesetzt, nach zwei Codex-Reviews nachgebessert):**
+
+- `QwenMRoPE` (`Runtime/Vision/Qwen/QwenMRoPE.swift`) berechnet (t, h, w)
+  je Token und Δ an jeder Token-Grenze wie `get_rope_index`. Δ ist
+  vorzeichenbehaftet und wird vor der Wandlung nach `UInt32` angewendet;
+  Positionen außerhalb von 0…2³²−1 werden abgelehnt. Innerhalb eines
+  Bildes ist Δ noch das von vor dem Bild; eine Fortsetzung kann dort nicht
+  ansetzen (siehe Fehlerbehandlung).
+- Kernels (`Metal/Prefill/prefill.metal`):
+  - `prefill_rope_mrope_neox_subdim_block`: NeoX-Teil-RoPE mit einer
+    (t, h, w)-Position je Zeile. Paar i nimmt h bei i mod 3 = 1, w bei
+    i mod 3 = 2, sonst t. Das ist `apply_interleaved_mrope` für eine
+    `mrope_section` gleich den Restklassen-Anzahlen der Paare ([11, 11, 10]
+    bei 32 Paaren, [2, 1, 1] beim Toy); der Test prüft diese Gleichheit.
+    Die Pipeline wird nur für Qwen 3.6 gebaut (`PrefillRoPE(mrope:)`).
+  - `prefill_f32_rows_to_half`: Merger-Zeilen (FP32) direkt in den
+    FP16-Hidden-Block des Chunks. **Abweichung:** auf den endlichen
+    FP16-Bereich begrenzt, damit ein einzelner großer Wert keine Zeile auf
+    unendlich setzt.
+  - Beide Encoder werfen, wenn sie keinen Compute-Encoder bekommen. Sie
+    überspringen dann nicht still, denn sonst würden Platzhalterzeilen oder
+    ungedrehte Zeilen übernommen. Der Fehler läuft in die
+    Fehlerbehandlung des Chunks.
+- `RealForwardRunner`:
+  - `prefillMultimodal` leitet Qwen-3.6-Features (Layout `.qwen36`, Breite
+    = Modellbreite) an `prefillQwenImages` weiter; andere Familien und
+    Breiten werden abgelehnt, ohne Zustand anzufassen.
+  - `prefillQwenImages`: kausale Chunks der eingestellten Größe (Scratch
+    nach Chunk-Größe). Jeder Chunk trägt die Bild-Zeilen, die in ihn
+    fallen, mit dem Byte-Offset ihrer ersten Feature-Zeile. Alle Token-IDs
+    werden vorab gegen das Vokabular geprüft, dann wie Text eingebettet; die
+    Bild-Zeilen werden danach überschrieben. Bilder bei leerer Token-Liste
+    werden abgelehnt.
+  - Chunks mit Bild-Zeilen drehen mit dem MRoPE-Kernel. Alle anderen Chunks
+    und der Decode nehmen den bisherigen Kernel an KV-Index + Δ.
+  - Δ (`ropeDelta`) wird nach jedem erfolgreich übernommenen Chunk gesetzt,
+    bleibt über `prepareForContinuation()` und Textfortsetzungen erhalten,
+    und nur `reset()` setzt es auf null. Ein vollständiges Wiedereinspielen
+    baut es aus den Rastern neu auf.
+- Fehlerbehandlung bei Modellen mit GDN-Zustand. Gemma bleibt beim
+  bisherigen Verhalten.
+  - **Wann ein Chunk „offen“ ist:** Bei GDN wird ein Prefill-Chunk oder
+    Decode-Schritt erst unmittelbar vor seinem ersten `commit()` als offen
+    markiert, denn erst ein abgeschickter Command Buffer kann den
+    rekurrenten Zustand verändern. Gemma markiert wie bisher vor dem
+    Kodieren.
+  - **Fehler im offenen Chunk oder Decode-Schritt:** Der Runner setzt sich
+    selbst zurück (nach Abwarten des GPU-Queues). Das gilt für
+    Prefill-Chunks wie für einzelne Decode-Schritte (`produce`, auch beim
+    Prefill „aus“). Der Cursor fällt damit auf 0, und jeder Aufrufer
+    erkennt die bewegte Linie und spielt neu ein; die App tut das über
+    `kvNeedsReplay`, der Server über `runner.reset()` im `defer`.
+    Zusätzlich verweigert `prepareForContinuation()` bei GDN einen offenen
+    Chunk.
+  - **Fehler vor dem ersten `commit()`** lassen Cursor, Δ und Zustand
+    unverändert: Eingabeprüfung, Abbruch vor dem ersten Chunk, ein beim
+    nächsten Schritt gemeldeter Fehler des spekulativen Expert-Lesens
+    (`beginForward`), Embedding, Tensorauflösung von Schicht 0.
+  - **Stopp zwischen zwei Chunks desselben Bildes** (Abbruch oder Fehler):
+    Der Runner setzt ebenfalls zurück. Dort kann nichts fortsetzen, denn der
+    Rest des Bildes bräuchte seine Features, und Δ ändert sich erst am
+    Bildende.
+  - Ein Stopp an einer Chunk-Grenze außerhalb von Bildern und ein Stopp
+    zwischen zwei Decode-Schritten lassen den Runner fortsetzbar. Ob ein
+    Aufrufer danach fortsetzt oder doch neu einspielt, entscheiden App und
+    Server nach ihren eigenen Regeln.
+  - Test-Haken `layerFault(layer, submitted)`: in Prefill und Decode für
+    jede Schicht vor dem Kodieren (`submitted == false`) und nach ihrem
+    ersten Command Buffer (`true`). Dazu `kvCacheForTesting`.
+- Toy: `QwenToySynthetic.write(variedWeights:fullRopeTheta:)`.
+  **Befund:** Das bisherige Toy hat nur konstante Gewichte. Damit sind alle
+  Logits gleich, und selbst ein um 40 verschobenes Δ ändert kein Bit. Die
+  neuen Runner-Tests nutzen deshalb gehashte Gewichte und RoPE-Basis 100.
+  Auch dann reagieren die Logits auf Positionen nur in der Größenordnung
+  einer FP16-Rundung. Die Positionen werden deshalb an den gedrehten Keys
+  von Schicht 1 im KV-Cache geprüft: Diese Keys entstehen aus den
+  Embeddings über eine positionsfreie GDN-Schicht. Mit der Drehung zu den
+  erwarteten Positionen zurückgerechnet, müssen alle Läufe mit gleichen
+  Token und Features dieselben Keys liefern.
+- Tests:
+  - `QwenMRoPETests`:
+    - Positionen und Δ aller 12 Golden-Fälle gegen `get_rope_index`, auch
+      gleiche Token-Zahl bei anderem Raster und beide Fortsetzungen.
+    - Kernel gegen `mrope_real`/`mrope_toy` aller vier `mrope_cases`,
+      darunter die Zeilen an Bildrändern und bei 256, 512 usw.
+      Größte Abweichung 0,000488 (eine halbe FP16-Stelle); Schranke 0,001.
+      NaN zählt als unendlich, der Command-Buffer-Status wird geprüft.
+    - Textzeilen bitgleich zum bisherigen Kernel; MRoPE ohne gebaute
+      Pipeline wirft.
+    - `PrefillFloatRowsToHalf` gegen `Float16(_:)` mit Offsets auf beiden
+      Seiten, Begrenzung und unberührten Nachbarzeilen.
+  - `QwenImagePrefillTests`:
+    - Chunks 32 und 64 (Aufteilung über die Fortschrittsmeldungen geprüft:
+      [32, 64, 96, 98] und [64, 98]) gegen einen ungeteilten 128er-Lauf.
+      Die Logits sind auf diesem Rechner bitgleich; Schranke 0,4 % des
+      Maximums.
+    - Keys für drei Raster (6×8, 8×6, 1×48) × drei Chunk-Größen gleich, mit
+      einer Gegenprobe bei falschen Positionen.
+    - Decode-Key an 98 + Δ.
+    - Beide Golden-Fortsetzungen gegen Wiedereinspielen, mit Keys zu den
+      Golden-Positionen.
+    - Features kommen an: Andere Features für beide Bilder ändern die Keys
+      jeder Bildzeile und lassen die Textzeilen vor dem ersten Bild
+      bitgleich. Andere Platzhalter-IDs ändern kein Bit.
+    - Text über den Bildeingang ohne Bilder ist bitgleich zum Textpfad.
+    - Injizierter Fehler nach der ersten GDN-Schicht im Bild-Prefill, im
+      Text-Prefill und im Decode-Schritt setzt zurück.
+    - Injizierter Fehler vor dem ersten `commit()` in einem Bild-Chunk
+      (Cursor 16), einem Text-Chunk (Cursor 90, Δ −52) und einem
+      Decode-Schritt (Cursor 98): Die Linie bleibt, und die Wiederholung ist
+      bitgleich zu einem ungestörten Lauf mit denselben Chunk-Grenzen.
+    - Abbruch bei 32 und 64 (mitten im Bild) setzt zurück; Abbruch bei 96
+      (nach den Bildern) bleibt fortsetzbar und bitgleich.
+    - Ungültige Token-IDs, Bilder ohne Token, frühe Fehler, fremde
+      Features.
+    - Vergleiche scheitern bei nicht endlichen Werten in beide Richtungen:
+      Abweichung und Skala sind dann NaN, also scheitert die Toleranz
+      (`<=`) wie die Gegenprobe (`>`).
+    - Neun Mutationen werden erkannt: h/w im Kernel vertauscht, Δ im
+      Decode vergessen, Δ in Text-Chunks vergessen, Features nicht
+      eingesetzt, kein Reset im Bild, kein Schutz im Decode-Schritt,
+      Markierung vor dem ersten `commit()`, Bilder ohne Token angenommen,
+      keine Markierung im Decode.
+- Reine Textanfragen bleiben bitgleich, gemessen gegen Commit `7fec479`
+  (M3 Max 48 GB, macOS 26.7.3, Swift 6.4.4):
+  - Echtes Modell (`scratch/qwen36.gturbo`), vor und nach den
+    Review-Korrekturen:
+    - `--score-tokens` über 280 Text-Token (Vision-Marker entfernt) mit
+      `--logits-out`: Die Logits sind Byte für Byte gleich (SHA-256
+      `c427c114…`).
+    - Greedy-Rohvervollständigung (`--temperature 0 --max-new 48
+      --prefill-chunk-tokens 64`, 336 Token Prompt) mit gleicher Ausgabe.
+    - `--score-prefill` gibt es für Qwen 3.6 nicht.
+  - Chunkweiser Text-Prefill bitgenau, auf dem Toy mit gehashten Gewichten:
+    - Ein temporärer Test lief auf beiden Ständen: Text-Prefill
+      200 Token, Fortsetzung 60 Token, 4 Decode-Schritte, bei den
+      Chunk-Paaren 64/32, 256/128 und 32/64.
+    - Logits und Greedy-Token sind Byte für Byte gleich (SHA-256
+      `dc0d6ec0…`).
+  - Die Korrekturen der zweiten Review-Runde ändern nur die Buchführung,
+    nicht die Rechnung; sie wurden nicht erneut gegen `7fec479` gemessen.
+- Bekannte Lücke, nicht Teil von Phase 4: Viele gemeinsam genutzte Encoder
+  (Q/K-Normen, GDN-Kernels, Greedy-Kopf) kehren still zurück, wenn kein
+  Compute-Encoder entsteht. Das betrifft alle Modelle und Textanfragen
+  genauso und wäre eine eigene Änderung an Kernels, die auch Gemma nutzt.
+- Noch nicht verdrahtet (Phase 5): `ModelFamily.visionFeatureLayout` bleibt
+  für qwen36 nil, App, Server und CLI nehmen noch keine Qwen-Bilder an.
+
 ### Phase 5 – CLI, Server und App
 
 - CLI: `--image` und `--messages-file` mit `image_file` für Qwen 3.6, wenn das

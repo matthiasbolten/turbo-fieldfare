@@ -5,11 +5,70 @@ final class PrefillRoPE {
     private let psoDefaultNeox: MTLComputePipelineState
     private let psoProportionalNeox: MTLComputePipelineState
     private let psoNeoxSubdim: MTLComputePipelineState
+    /// Built only for Qwen 3.6 (`mrope: true`), so other models pay no
+    /// pipeline compile for it.
+    private let psoMRoPENeoxSubdim: MTLComputePipelineState?
 
-    init(context: MetalContext) throws {
+    init(context: MetalContext, mrope: Bool = false) throws {
         self.psoDefaultNeox = try context.pipeline("prefill_rope_default_neox_block")
         self.psoProportionalNeox = try context.pipeline("prefill_rope_proportional_neox_block")
         self.psoNeoxSubdim = try context.pipeline("prefill_rope_neox_subdim_block")
+        self.psoMRoPENeoxSubdim = mrope
+            ? try context.pipeline("prefill_rope_mrope_neox_subdim_block")
+            : nil
+    }
+
+    /// Qwen 3.6 interleaved MRoPE over a chunk: `encodeNeoxSubdim` with a
+    /// (t, h, w) position per row, three `UInt32` per row in `positions`
+    /// (see `QwenMRoPE`). Only chunks with image rows need it; a text row
+    /// rotates exactly as under `encodeNeoxSubdim`. Throws rather than skip
+    /// the rotation: unrotated image rows would be committed silently.
+    func encodeMRoPENeoxSubdim(commandBuffer: MTLCommandBuffer,
+                               data: MTLBuffer,
+                               dataOffset: Int = 0,
+                               positions: MTLBuffer,
+                               positionsOffset: Int = 0,
+                               queryCount: UInt32,
+                               headDim: UInt32,
+                               numHeads: UInt32,
+                               rotaryDim: UInt32,
+                               tokenStrideElements: UInt32,
+                               theta: Float) throws {
+        precondition(queryCount > 0, "queryCount must be positive")
+        precondition(rotaryDim % 2 == 0, "rotaryDim must be even")
+        precondition(rotaryDim <= headDim, "rotaryDim must not exceed headDim")
+        precondition(tokenStrideElements >= numHeads * headDim,
+                     "token stride is too small")
+        guard let pso = psoMRoPENeoxSubdim else {
+            throw MetalError.missingFunction("prefill_rope_mrope_neox_subdim_block (not built)")
+        }
+        precondition(positions.length - positionsOffset
+                        >= Int(queryCount) * 3 * MemoryLayout<UInt32>.stride,
+                     "positions must hold three per row")
+        guard let enc = commandBuffer.makeComputeCommandEncoder() else {
+            throw MetalError.commandBufferFailed("could not create the MRoPE encoder")
+        }
+        enc.setComputePipelineState(pso)
+        enc.setBuffer(data, offset: dataOffset, index: 0)
+        enc.setBuffer(positions, offset: positionsOffset, index: 1)
+        var hd = headDim
+        var heads = numHeads
+        var stride = tokenStrideElements
+        var thetaVar = theta
+        var rotary = rotaryDim
+        enc.setBytes(&hd, length: MemoryLayout<UInt32>.size, index: 2)
+        enc.setBytes(&heads, length: MemoryLayout<UInt32>.size, index: 3)
+        enc.setBytes(&stride, length: MemoryLayout<UInt32>.size, index: 4)
+        enc.setBytes(&thetaVar, length: MemoryLayout<Float>.size, index: 5)
+        enc.setBytes(&rotary, length: MemoryLayout<UInt32>.size, index: 6)
+
+        let pairs = Int(rotaryDim) / 2
+        enc.dispatchThreads(
+            MTLSize(width: pairs, height: Int(numHeads), depth: Int(queryCount)),
+            threadsPerThreadgroup: MTLSize(width: min(pairs, pso.maxTotalThreadsPerThreadgroup),
+                                           height: 1,
+                                           depth: 1))
+        enc.endEncoding()
     }
 
     /// Qwen-style partial RoPE over a chunk: rotation confined to the first
