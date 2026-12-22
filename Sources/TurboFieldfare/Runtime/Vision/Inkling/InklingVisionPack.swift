@@ -70,7 +70,7 @@ public final class InklingVisionPack: InklingVisionWeights {
             throw InklingVisionError.missingTensor(name)
         }
         guard entry.dtype == .bf16 else {
-            throw InklingVisionError.unsupportedConfig("\(name) is not BF16")
+            throw VisionPackError.invalidMetadata("\(name) is not BF16")
         }
         return (region.buffer, try region.offset(of: full), Int(entry.size))
     }

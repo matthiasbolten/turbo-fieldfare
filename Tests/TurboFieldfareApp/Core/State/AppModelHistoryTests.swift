@@ -2161,6 +2161,10 @@ import TurboFieldfare
         // not part of what this one shows.
         #expect(model.outputPromptText == "question in the held chat")
         #expect(!model.showsLiveTurn, "the held chat's turn would be drawn here")
+        // Nor of what is copied from here.
+        #expect(!model.outputConversationPlainText.contains("question in the held chat"))
+        #expect(model.outputConversationPlainText.hasPrefix("You:\nquestion in the first chat"))
+        #expect(model.displayedAnswerPlainText == model.transcriptHistory.last?.assistant.text)
     }
 
     /// Sending while another chat is on screen still replays that chat, and the
@@ -2775,6 +2779,8 @@ extension AppModelHistoryTests {
         try await finish(model)
         let held = try #require(model.storedConversationID)
         let heldEpoch = try #require(model.serviceEpoch)
+        let heldAnswer = model.outputResponsePlainText
+        #expect(!heldAnswer.isEmpty)
         let store = try #require(model.conversationStore)
 
         // A stored chat with a picture in it, at a location with no companion
@@ -2795,7 +2801,8 @@ extension AppModelHistoryTests {
                     thumbnailFile: "images/roof.thumb.jpg",
                     sourceDigest: "roof", modelInputDigest: "model-roof",
                     width: 48, height: 48, softTokens: 2)],
-                tokens: [1, placeholder, placeholder, 4])),
+                tokens: [1, MultimodalPromptRenderer.beginImageTokenID, placeholder, placeholder,
+                         MultimodalPromptRenderer.endImageTokenID, 4])),
             .turn(ConversationTurnRecord(
                 role: .assistant, at: Date(), text: "a roof", tokens: [5])),
         ], to: pictured.id)
@@ -2818,6 +2825,87 @@ extension AppModelHistoryTests {
         #expect(model.screen.conversationID == pictured.id)
         #expect(model.openedConversationState == .continuable)
         #expect(model.promptText == "and this one", "the message was not handed back")
+        // Back in the held chat its newest exchange is there again, drawn
+        // once: the waiting message had taken its place on screen.
+        try await waitUntil { await !model.isTurnInFlight }
+        #expect(!model.showsLiveTurn)
+        #expect(model.displayedAnswerPlainText == "a roof")
+        model.openConversation(id: held)
+        #expect(model.screen == .live)
+        #expect(model.outputPromptText == "held")
+        #expect(model.outputImageAttachments.isEmpty)
+        #expect(model.outputResponsePlainText == heldAnswer)
+        #expect(model.transcriptHistory.isEmpty)
+        #expect(model.outputConversationPlainText == "You:\nheld\n\nAnswer:\n\(heldAnswer)")
+    }
+
+    /// A chat whose image record is gone says so when it is opened, although
+    /// its summary still looks fine and there is no pack to look at either.
+    /// Changing the context must not bring the composer back.
+    @MainActor
+    @Test func aLostImageRecordIsNamedAsSoonAsTheChatIsRead() async throws {
+        let client = FakeInferenceClient(eventDelay: .milliseconds(1))
+        let (model, root) = try await readyModel(client)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try #require(model.conversationStore)
+        let pad = MultimodalPromptRenderer.imageTokenID
+        func image(_ name: String) -> ConversationImageRecord {
+            ConversationImageRecord(
+                id: UUID(), displayName: name, pixelsFile: "images/\(name).png",
+                thumbnailFile: "images/\(name).thumb.jpg", sourceDigest: name,
+                modelInputDigest: "model-\(name)", width: 48, height: 48, softTokens: 2)
+        }
+        func stored(_ title: String, _ images: [ConversationImageRecord],
+                    _ tokens: [Int32]) async throws -> UUID {
+            let meta = try await store.create(
+                title: title, identity: Self.identity,
+                session: ConversationSessionSettings(
+                    contextTokens: 8_192, expertCacheSlots: 16,
+                    visionResidencyPolicy: "onDemand"),
+                sampling: model.currentSampling())
+            try await store.append([
+                .turn(ConversationTurnRecord(role: .user, at: Date(), text: "look",
+                                             images: images, tokens: tokens)),
+                .turn(ConversationTurnRecord(role: .assistant, at: Date(), text: "a roof",
+                                             tokens: [5])),
+            ], to: meta.id)
+            return meta.id
+        }
+        let run = [MultimodalPromptRenderer.beginImageTokenID, pad, pad,
+                   MultimodalPromptRenderer.endImageTokenID]
+        // One of two records left, and one record of the wrong size.
+        let lost = try await stored("lost", [image("a")], [1] + run + run)
+        let wrong = try await stored("wrong", [image("a")], [1, run[0], pad, run[3]])
+        await model.refreshHistory()
+        #expect(!model.isVisionPackInstalled)
+
+        for (id, reason) in [(lost, ConversationContinuability.Reason.imageRecordMissing),
+                             (wrong, .imageRecordMismatch)] {
+            let meta = try #require(model.history.entry(id))
+            #expect(model.continuability(of: meta) == .continuable, "the summary cannot tell")
+            model.openConversation(id: id)
+            try await waitUntil {
+                await model.openedConversationState == .cannotReplay(reason: reason)
+            }
+            #expect(!model.transcriptHistory.isEmpty, "the transcript stays readable")
+            #expect(model.rowState(of: meta) == .cannotReplay(reason: reason))
+            model.promptText = "and now"
+            #expect(!model.canRun)
+
+            // A send that was already on its way gets the same answer.
+            let outcome = await model.replayOutcome(id: id)
+            guard case .replayRefused(id, _, .cannotReplay(reason: reason)) = outcome else {
+                Issue.record("the replay was not refused for \(reason): \(outcome)")
+                continue
+            }
+        }
+        // At once and after the transcript has been read again.
+        let damaged = ConversationContinuability.cannotReplay(reason: .imageRecordMismatch)
+        model.setMaxContextTokens(4_096)
+        #expect(model.openedConversationState == damaged)
+        try await waitUntil { await model.screen.document != nil }
+        #expect(model.openedConversationState == damaged)
+        #expect(client.restoredLineages.isEmpty)
     }
 
     /// The decode service dying during a replay is the same loss as during a

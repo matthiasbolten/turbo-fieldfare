@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import TurboFieldfare
 import TurboFieldfareFormat
 
 /// Whether the image pack the server opened at startup is still the pack on
@@ -45,6 +46,9 @@ public final class VisionPackWatch: @unchecked Sendable {
         case missing
         /// The folder is there but could not be read.
         case unreadable
+        /// This process had no memory or file descriptors left to look with,
+        /// by its `errno`. Says nothing about the pack.
+        case outOfResources(Int32)
     }
 
     private let packURL: URL?
@@ -52,13 +56,16 @@ public final class VisionPackWatch: @unchecked Sendable {
     /// Guards `degraded` alone; never held across file access or logging.
     private let lock = NSLock()
     private var degraded: String?
+    private let inspector: @Sendable (URL) -> Inspection
     private let queue = DispatchQueue(label: "turbofieldfare.vision-pack-watch")
 
     /// `capability` is the state the startup check reached. Only `ready` is
     /// watched; any other state is final for the process. `baseline` is the
     /// inspection from before the tower opened the pack; the folder is
     /// compared with it right here, which closes the gap around the open.
-    init(capability: String, packURL: URL?, baseline: Inspection? = nil) {
+    init(capability: String, packURL: URL?, baseline: Inspection? = nil,
+         inspector: @escaping @Sendable (URL) -> Inspection = VisionPackWatch.inspect) {
+        self.inspector = inspector
         guard capability == "ready" else {
             self.packURL = nil
             self.baseline = nil
@@ -72,13 +79,13 @@ public final class VisionPackWatch: @unchecked Sendable {
             return
         }
         self.packURL = packURL
-        switch baseline ?? Self.inspect(packURL) {
+        switch baseline ?? inspector(packURL) {
         case .found(let snapshot):
             self.baseline = snapshot
         case .missing:
             self.baseline = nil
             self.degraded = "missing"
-        case .unreadable:
+        case .unreadable, .outOfResources:
             self.baseline = nil
             self.degraded = "invalid"
         }
@@ -95,9 +102,16 @@ public final class VisionPackWatch: @unchecked Sendable {
 
     /// The capability now: `ready` only while the pack is as it was.
     public func current() -> String {
+        (try? check()) ?? "invalid"
+    }
+
+    /// The same for a request that needs the pack. Running out of memory or
+    /// file descriptors is this process's failure and is thrown as such; the
+    /// next request looks again.
+    func check() throws -> String {
         let known = lastKnown
         guard known == "ready", let packURL, let baseline else { return known }
-        switch Self.inspect(packURL) {
+        switch inspector(packURL) {
         case .found(let now) where now == baseline:
             return lastKnown
         case .found:
@@ -107,6 +121,10 @@ public final class VisionPackWatch: @unchecked Sendable {
         case .unreadable:
             let known = lastKnown
             return known == "ready" ? "invalid" : known
+        case .outOfResources(let code):
+            let known = lastKnown
+            guard known == "ready" else { return known }
+            throw ModelError.posixFailed(call: "inspect(vision pack)", errno: code)
         }
     }
 
@@ -126,24 +144,30 @@ public final class VisionPackWatch: @unchecked Sendable {
         return result
     }
 
+    private static func failure(_ code: Int32) -> Inspection {
+        VisionPackError.isResourceExhaustion(errno: code) ? .outOfResources(code) : .unreadable
+    }
+
     /// The folder and its files, without what the runtime ignores too
     /// (`GTurboVisionFormatV1.isSidecarEntry`).
     static func inspect(_ url: URL) -> Inspection {
         var folder = stat()
         guard stat(url.path, &folder) == 0 else {
-            return errno == ENOENT || errno == ENOTDIR ? .missing : .unreadable
+            let code = errno
+            if code == ENOENT || code == ENOTDIR { return .missing }
+            return failure(code)
         }
         guard folder.st_mode & S_IFMT == S_IFDIR else { return .missing }
-        guard let names = try? FileManager.default.contentsOfDirectory(atPath: url.path) else {
-            return .unreadable
-        }
+        let names: [String]
+        do { names = try FileManager.default.contentsOfDirectory(atPath: url.path) }
+        catch { return VisionPackError.resourceExhaustionCode(error).map(failure) ?? .unreadable }
         var entries: [Snapshot.Entry] = []
         for name in names.sorted() where !GTurboVisionFormatV1.isSidecarEntry(name) {
             var file = stat()
             // A name listed a moment ago and gone now is a pack in flux; the
             // next check sees which way it went.
             guard lstat(url.appendingPathComponent(name).path, &file) == 0 else {
-                return .unreadable
+                return failure(errno)
             }
             entries.append(.init(
                 name: name, device: Int64(file.st_dev), inode: UInt64(file.st_ino),

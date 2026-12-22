@@ -56,6 +56,43 @@ public enum MultimodalPromptRenderer {
     public static let beginImageTokenID = Int32(255_999)
     public static let endImageTokenID = Int32(258_882)
 
+    /// The tokens only an image or typed text can put into a user message,
+    /// with the text each is spelled as.
+    public static let imageMarkers = [
+        (id: beginImageTokenID, text: "<|image>"),
+        (id: imageTokenID, text: placeholder),
+        (id: endImageTokenID, text: "<image|>"),
+    ]
+
+    /// The image rows of every whole Gemma run in `tokenIDs`: begin marker,
+    /// one or more image tokens, end marker.
+    public static func imageRuns(in tokenIDs: [Int32]) -> [Range<Int>] {
+        framedImageRuns(in: tokenIDs, open: beginImageTokenID,
+                        image: imageTokenID, close: endImageTokenID)
+    }
+
+    /// The image rows of every whole run in `tokenIDs`: an opening marker,
+    /// one or more image tokens, a closing marker, and nothing else in
+    /// between. A marker or image token on its own is not a run.
+    static func framedImageRuns(in tokenIDs: [Int32], open: Int32, image: Int32,
+                                close: Int32) -> [Range<Int>] {
+        var runs: [Range<Int>] = []
+        var index = 0
+        while index < tokenIDs.count {
+            guard tokenIDs[index] == open else {
+                index += 1
+                continue
+            }
+            var end = index + 1
+            while end < tokenIDs.count, tokenIDs[end] == image { end += 1 }
+            if end > index + 1, end < tokenIDs.count, tokenIDs[end] == close {
+                runs.append(index + 1..<end)
+            }
+            index = end
+        }
+        return runs
+    }
+
     public static func render(
         messages: [MultimodalMessage],
         featuresByID: [UUID: VisionFeatures],

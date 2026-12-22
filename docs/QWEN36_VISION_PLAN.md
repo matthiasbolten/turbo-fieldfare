@@ -1424,12 +1424,46 @@ Bildgrenzen, Dispatch-Fehler, Stützstellen, Tests und dieser Abschnitt.
     abgelehnt, und das Pack wird beim Öffnen neu geprüft). Eine hängende
     Prüfung für `/health` oder `/v1/models` kann nach dem Herunterfahren
     enden; SwiftNIO meldet das als Fehler. Schon vor Phase 5 vorhanden:
-    `--score-tokens` ignoriert ein `--image` ohne Meldung, und die frühe
-    Kontextprüfung für Bilder ist eine Näherung.
-  - Aus dem zweiten Codex-Review, schon vor Phase 5 vorhanden und nicht
-    geändert: Bei Gemma und Inkling fallen fehlende Bild-Datensätze beim
-    Wiederherstellen nicht auf, und manche Fehler beim Öffnen des Packs
-    (`ModelError`, Foundation) enden weiter als HTTP 500.
+    die frühe Kontextprüfung für Bilder ist eine Näherung.
+  - Schon vor Phase 5 vorhanden, nach Phase 6 behoben:
+    - Gemma und Inkling setzen einen Verlauf nicht mehr fort, wenn ein Bild
+      keinen Datensatz hat. Bisher landeten dann die Pixel eines anderen
+      Bilds in der Lücke, oder die Bild-Token liefen als Text mit. Geprüft
+      wird gegen die gespeicherte Nachricht: Bildmarken, die sie nicht
+      ausschreibt, stammen von einem Bild, auch wenn von der Bildfolge nur
+      ein Rest da ist. Getippte Marken stören deshalb in keiner Menge, vom
+      Modell erzeugte einzelne auch nicht. Bei Qwen lehnt die App eine
+      vollständig getippte Bildfolge weiterhin ab.
+    - Ein Bild-Datensatz muss zu einer ganzen, gerahmten Bildfolge seines
+      Nutzerzugs gehören, wie bei Qwen schon zuvor. Steht einer doppelt
+      anstelle eines anderen, wird der Verlauf abgelehnt (alle Familien).
+      Zwei vertauschte Datensätze gleich großer Bilder sind weiterhin nicht
+      zu erkennen: Die Reihenfolge steht nur in der Liste der Datensätze.
+    - Brach die vorige Antwort an einem erzeugten Bild-Token ab, ließ sich
+      ein Gemma- oder Inkling-Verlauf mit Bild danach nicht fortsetzen. Das
+      Token zählt jetzt zur Antwort, auch in Verläufen aus der Zeit, bevor
+      jede Antwort ihren Rest selbst speicherte: Dort gilt eine Bildmarke
+      ganz am Anfang des nächsten Zugs als dieser Rest.
+    - Die App nennt den Grund schon beim Öffnen des Verlaufs, behält ihn bei
+      einem Kontextwechsel und prüft ihn vor dem Pack. Bisher stand dort „no
+      replay record“, und erst nach dem Senden.
+    - Scheitert das Pack erst beim Kodieren (Öffnen, Einblenden, bei Inkling
+      auch fehlende oder falsch große Tensoren), antwortet der Server mit
+      `vision_unavailable` statt HTTP 500 und schreibt den Grund ins Log;
+      die CLI endet mit Code 4. Beim Streaming ist HTTP 200 dann schon
+      gesendet, der Fehler kommt als Ereignis. Ein Gemma-Pack mit falschen
+      Namen, Formen oder Typen wird schon beim Öffnen abgelehnt. Meldet das
+      System beim Lesen oder Nachprüfen des Packs zu wenig Speicher oder
+      Dateideskriptoren (`ENOMEM`, `EMFILE`, `ENFILE`), bleibt das ein
+      Serverfehler.
+    - Scheitert bei einer Folgefrage mit neuem Bild der Tower, die GPU oder
+      der Speicher, meldet der Server das, statt den ganzen Verlauf samt
+      allen Bildern noch einmal zu rechnen.
+    - App, ohne Bezug zu Bildern: Wird das Senden in einem gespeicherten
+      Chat abgelehnt, fehlt im geladenen Chat nicht mehr der letzte
+      Austausch. Kopieren aus einem gespeicherten Chat nimmt nicht mehr den
+      letzten Austausch des geladenen mit.
+    - `--score-tokens` lehnt `--image` ab, statt es zu ignorieren.
 
 ### Phase 6 – Validierung und Messung
 

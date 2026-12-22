@@ -59,6 +59,10 @@ enum ServerLog {
         write("vision pack at \(url.path) is invalid: \(String(reflecting: error))")
     }
 
+    static func visionPackUnusable(error: Error) {
+        write("vision pack could not be used for an image: \(String(reflecting: error))")
+    }
+
     static func visionPackChanged(at url: URL, state: String) {
         write("vision pack at \(url.path) changed after startup; image support is off "
             + "(vision=\(state)) until the server restarts")

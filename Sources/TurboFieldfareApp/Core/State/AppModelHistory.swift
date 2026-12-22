@@ -526,6 +526,24 @@ extension AppModel {
             meta: meta, currentContext: maxContextTokens, identity: identity)
     }
 
+    /// The same for a conversation whose transcript has been read. What the
+    /// records say outranks the context: a chat they cannot rebuild does not
+    /// become continuable in a larger one.
+    func continuability(of document: ConversationDocument) -> ConversationContinuability {
+        let state = continuability(of: document.meta)
+        if case .cannotReplay = state { return state }
+        guard case .failure(let recordError) = document.lineage else { return state }
+        return .cannotReplay(reason: recordError.continuabilityReason)
+    }
+
+    /// What the sidebar says about a row: the answer from the transcript for
+    /// the one being read, so the row and the notice agree, and the one from
+    /// its summary for the others.
+    public func rowState(of meta: ConversationMeta) -> ConversationContinuability {
+        if case .reading(let id, _, let state, _) = screen, id == meta.id { return state }
+        return continuability(of: meta)
+    }
+
     /// Opens a stored conversation and shows it.
     ///
     /// Reading a conversation and being able to continue it are two different
@@ -595,10 +613,10 @@ extension AppModel {
                   screen.documentReadID == renderID else { return }
             recordMetaRebuild(opened)
             history.replaceEntryAndResort(opened.meta)
+            let document = ConversationDocument.load(opened, directory: directory)
             let effects = machine.apply(.documentLoaded(
-                id: id, renderID: renderID,
-                document: ConversationDocument.load(opened, directory: directory),
-                state: continuability(of: opened.meta)))
+                id: id, renderID: renderID, document: document,
+                state: continuability(of: document)))
             // Opening restores defaults, but a later edit belongs to the user.
             perform(effects.filter { effect in
                 if case .applySampling = effect {
@@ -631,6 +649,7 @@ extension AppModel {
         let store = binding.store
         let generation = binding.generation
         let document: ConversationDocument
+        let lineage: AppConversationLineage
         do {
             // Completed exchanges can still be waiting on image storage. Replay
             // must include that prefix before the next turn replaces the KV.
@@ -655,7 +674,16 @@ extension AppModel {
             // before the click's own read lands would otherwise ask the
             // service to drop the held chat for a restore the context then
             // refuses.
-            let fresh = continuability(of: opened.meta)
+            // The transcript is asked as well: a chat its records cannot
+            // rebuild must not be answered with "needs more context".
+            document = ConversationDocument.load(
+                opened, directory: await store.directoryURL(for: id))
+            guard isCurrentConversationBinding(
+                generation: generation, store: store) else {
+                return .replayNotStarted(id: id, error: .conversationRestoreFailed(
+                    "the model location changed while the conversation was being read"))
+            }
+            let fresh = continuability(of: document)
             switch fresh {
             case .continuable:
                 break
@@ -666,12 +694,17 @@ extension AppModel {
                     prompt: prompt, reserve: reserve, maxContext: maxContextTokens)
                 return .replayRefused(id: id, error: refusal, state: fresh)
             case .cannotReplay(let reason):
-                let refusal = AppInferenceError.conversationRestoreFailed(
-                    "the stored record can no longer be replayed: \(reason)")
+                // The records' own words where they are the cause.
+                var cause = "the stored record can no longer be replayed: \(reason)"
+                if case .failure(let recordError) = document.lineage,
+                   recordError.continuabilityReason == reason {
+                    cause = recordError.description
+                }
+                let refusal = AppInferenceError.conversationRestoreFailed(cause)
                 return .replayRefused(id: id, error: refusal, state: fresh)
             }
-            document = ConversationDocument.load(
-                opened, directory: await store.directoryURL(for: id))
+            // `continuable` above means that the records gave a lineage.
+            lineage = try document.lineage.get()
             if document.turns.contains(where: { !$0.images.isEmpty }) {
                 // A model whose pack installs before its runtime takes images
                 // (Qwen 3.6) must stop here too, before the service is asked.
@@ -703,18 +736,6 @@ extension AppModel {
             // permanent property of what is on disk either way.
             let refusal: AppInferenceError = (error as? AppInferenceError)
                 ?? AppInferenceError.conversationRestoreFailed("\(error)")
-            return .replayRefused(id: id, error: refusal)
-        }
-        let lineage: AppConversationLineage
-        switch document.lineage {
-        case .success(let value):
-            lineage = value
-        case .failure(let recordError):
-            // The record itself cannot be replayed — a turn with no tokens, an
-            // image whose placeholders are not where it says. That is a
-            // permanent property of what is on disk, so the row says so.
-            let refusal = AppInferenceError.conversationRestoreFailed(
-                recordError.description)
             return .replayRefused(id: id, error: refusal)
         }
         do {

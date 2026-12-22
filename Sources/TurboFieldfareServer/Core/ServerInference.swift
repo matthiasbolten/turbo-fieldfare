@@ -757,7 +757,7 @@ public actor ServerModelSession: ServerInferenceBackend {
     /// and again after encoding, so features from a pack exchanged in between
     /// never reach the model.
     private func requireVisionPack() throws {
-        guard visionRuntime != nil, visionWatch.current() == "ready" else {
+        guard visionRuntime != nil, try visionWatch.check() == "ready" else {
             throw ServerRequestError.invalid(
                 message: "image support is unavailable",
                 param: "messages", code: "vision_unavailable")
@@ -804,6 +804,9 @@ public actor ServerModelSession: ServerInferenceBackend {
                     checkCancellation: { try Task.checkCancellation() })
             }
         } catch {
+            // The client only learns that image support is unavailable; the
+            // reason has to reach the operator.
+            if error is VisionPackError { ServerLog.visionPackUnusable(error: error) }
             throw ServerRequestImages.requestError(forEncodeFailure: error)
         }
     }
@@ -851,6 +854,16 @@ public actor ServerModelSession: ServerInferenceBackend {
         }
     }
 
+    /// Whether a failed continuation means that this turn cannot be written
+    /// as one, so the whole conversation has to be rendered. A disconnect, an
+    /// unreadable image, a missing pack, or a tower or GPU that failed is not
+    /// that: a full render would encode every earlier image again and hide
+    /// the cause, while the cached prefix is untouched and stays valid.
+    static func leavesOnlyAFullRender(_ error: any Error) -> Bool {
+        error is MultimodalPromptRendererError || error is MultimodalPrefillInputError
+            || error is GFTokenizerError
+    }
+
     /// The trailing user turn rendered as a continuation, with only its own
     /// images encoded. Token counts come from geometry, so the turn's shape is
     /// known before any encode.
@@ -878,10 +891,15 @@ public actor ServerModelSession: ServerInferenceBackend {
                 urls.append(url)
             }
         }
-        let images = try ServerRequestImages.plans(
-            for: urls,
-            with: visionRuntime,
-            checkCancellation: { try Task.checkCancellation() })
+        let images: [ServerRequestImages.Planned]
+        do {
+            images = try ServerRequestImages.plans(
+                for: urls,
+                with: visionRuntime,
+                checkCancellation: { try Task.checkCancellation() })
+        } catch {
+            throw ServerRequestImages.requestError(forUnreadable: error)
+        }
         let bridge = try tokenizer.encodeMultimodalUserContinuation(
             textAndImages: parts, imageTokenCounts: images.map(\.softTokenCount),
             reasoningEffort: request.reasoningEffort)
@@ -1143,16 +1161,7 @@ public actor ServerModelSession: ServerInferenceBackend {
                     + bridge.effectiveTokenIDs
                 multimodalInput = bridge
                 completionStart = .resume(cachedPromptTokens: cached)
-            } catch is CancellationError {
-                // A disconnect mid-plan or mid-encode is not a bridge failure:
-                // the cached prefix is untouched and stays valid for the retry.
-                throw CancellationError()
-            } catch {
-                // Without its pack the full render fails the same way; the
-                // cached prefix is untouched, so the refusal goes out as is.
-                if case ServerRequestError.invalid(_, _, "vision_unavailable") = error {
-                    throw error
-                }
+            } catch where Self.leavesOnlyAFullRender(error) {
                 try requireVisionPack()
                 ServerLog.promptCacheMiss(reason: .continuationBridgeUnavailable)
                 promptCache.invalidate()

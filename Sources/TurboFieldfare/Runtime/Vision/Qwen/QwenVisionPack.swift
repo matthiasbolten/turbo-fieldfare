@@ -99,9 +99,11 @@ public final class QwenVisionPack: QwenVisionWeights {
         let limit = Int(GTurboQwenVisionPinsV1.processorBytes)
         let handle: FileHandle
         do { handle = try FileHandle(forReadingFrom: url) }
-        catch { throw VisionPackError.invalidMetadata("cannot read \(url.lastPathComponent)") }
+        catch { throw VisionPackError.unreadable(error, "cannot read \(url.lastPathComponent)") }
         defer { try? handle.close() }
-        let data = (try? handle.read(upToCount: limit + 1)) ?? Data()
+        let data: Data
+        do { data = try handle.read(upToCount: limit + 1) ?? Data() }
+        catch { throw VisionPackError.unreadable(error, "cannot read \(url.lastPathComponent)") }
         guard data.count == limit,
               Sha256Verifier.hashData(data) == GTurboQwenVisionPinsV1.processorSHA256 else {
             throw VisionPackError.invalidMetadata(

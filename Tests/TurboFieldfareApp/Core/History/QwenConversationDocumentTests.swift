@@ -154,6 +154,18 @@ import TurboFieldfare
         }
     }
 
+    /// A copy of one record in the place of another would put the same pixels
+    /// into both runs.
+    @Test func aRecordInAnotherOnesPlaceRefusesTheLineage() {
+        let copied = Self.image("b", width: 64, height: 64, softTokens: 4)
+        let document = Self.load([
+            Self.userTurn([1] + Self.run(4) + [2] + Self.run(4), [copied, copied]), Self.reply,
+        ])
+        #expect(throws: ConversationRecordError.imageRecordMissing) {
+            try document.lineage.get()
+        }
+    }
+
     /// Every run needs its record. Two runs of the same length with only
     /// one record would otherwise put that image into the first run and
     /// replay the second as ordinary tokens; with none, the image turn would

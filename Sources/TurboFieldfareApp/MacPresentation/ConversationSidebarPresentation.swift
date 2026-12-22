@@ -75,6 +75,7 @@ public enum ConversationRowPresentation {
                 return "recorded with different image processing"
             case .tokenCountUnknown: return "no replay record"
             case .imageRecordMissing: return "an image was not saved"
+            case .imageRecordMismatch: return "a saved image is damaged"
             }
         }
     }
@@ -162,6 +163,10 @@ public enum ConversationStateNotice {
             return "One of its images could not be saved, so putting the chat "
                 + "back would give the model a picture with nothing behind it. "
                 + "You can read it here, or re-read it into a new chat."
+        case .imageRecordMismatch:
+            return "The saved data of one of its images does not fit the chat, "
+                + "so the model would be given the wrong picture. You can read "
+                + "it here, or re-read it into a new chat."
         }
     }
 }

@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import Testing
 @testable import TurboFieldfare
 @testable import TurboFieldfareServerCore
@@ -76,6 +77,48 @@ import Testing
         #expect(watch.current() == "ready")
     }
 
+    /// A process out of file descriptors cannot look, which is not a change to
+    /// the pack: the request fails as the server's fault, and the next one
+    /// looks again.
+    @Test(arguments: [ENOMEM, EMFILE, ENFILE])
+    func runningOutOfResourcesIsNotThePacksFault(code: Int32) throws {
+        let pack = try Self.makePack()
+        defer { try? FileManager.default.removeItem(at: pack) }
+        let exhausted = Mutex(false)
+        let watch = VisionPackWatch(capability: "ready", packURL: pack) { url in
+            exhausted.withLock { $0 } ? .outOfResources(code) : VisionPackWatch.inspect(url)
+        }
+        #expect(try watch.check() == "ready")
+        exhausted.withLock { $0 = true }
+        #expect(throws: ModelError.posixFailed(call: "inspect(vision pack)", errno: code)) {
+            try watch.check()
+        }
+        #expect(watch.current() == "invalid")
+        exhausted.withLock { $0 = false }
+        #expect(try watch.check() == "ready")
+    }
+
+    /// Only a turn that cannot be written as a continuation is worth a full
+    /// render. Any other failure would come back, or be hidden, after every
+    /// earlier image was encoded again.
+    @Test func onlyAnUnwritableContinuationIsRenderedInFull() {
+        for bridge in [MultimodalPromptRendererError.placeholderMismatch as any Error,
+                       MultimodalPrefillInputError.featureShapeMismatch,
+                       GFTokenizerError.invalidChatTemplate("x")] {
+            #expect(ServerModelSession.leavesOnlyAFullRender(bridge), "\(bridge)")
+        }
+        for other in [CancellationError() as any Error,
+                      VisionRuntimeError.commandFailed("gpu"),
+                      ModelError.posixFailed(call: "mmap", errno: ENOMEM),
+                      ModelError.residentBufferWrapFailed,
+                      ServerRequestImages.requestError(
+                        forEncodeFailure: VisionPackError.openFailed("gone")),
+                      ServerRequestImages.requestError(
+                        forUnreadable: VisionImageError.invalidMetadata("x"))] {
+            #expect(!ServerModelSession.leavesOnlyAFullRender(other), "\(other)")
+        }
+    }
+
     /// The event loop reads the last state only; a change shows once a
     /// check has run.
     @Test func lastKnownDoesNotLookAtTheFiles() throws {
@@ -133,9 +176,10 @@ import Testing
 
     /// A pack that fails to open mid-run is image support unavailable, not
     /// an internal server error.
-    @Test func aPackFailureMapsToVisionUnavailable() {
-        let mapped = ServerRequestImages.requestError(
-            forEncodeFailure: VisionPackError.packNotFound("/nowhere"))
+    @Test(arguments: [VisionPackError.packNotFound("/nowhere"),
+                      .openFailed("resident mapping exceeds the weights file")])
+    func aPackFailureMapsToVisionUnavailable(failure: VisionPackError) {
+        let mapped = ServerRequestImages.requestError(forEncodeFailure: failure)
         guard case ServerRequestError.invalid(_, _, let code) = mapped else {
             Issue.record("a pack failure was not a request error: \(mapped)")
             return
@@ -149,6 +193,44 @@ import Testing
             async throws -> ServerCompletion {
             throw CancellationError()
         }
+    }
+
+    private actor UnusablePackBackend: ServerInferenceBackend {
+        func generate(_ request: ValidatedChatRequest,
+                      onEvent: @escaping @Sendable (ServerInferenceEvent) -> Void)
+            async throws -> ServerCompletion {
+            throw ServerRequestImages.requestError(
+                forEncodeFailure: VisionPackError.openFailed("gone"))
+        }
+    }
+
+    /// The image is encoded after a streamed response has begun, so there the
+    /// same failure is an event under status 200, and no answer text.
+    @Test(arguments: [false, true])
+    func aPackFailureWhileEncodingReachesTheClient(stream: Bool) async throws {
+        let pack = try Self.makePack()
+        defer { try? FileManager.default.removeItem(at: pack) }
+        let server = TurboFieldfareHTTPServer(
+            modelID: "qwen", queueLimit: 1, backend: UnusablePackBackend(),
+            chatDialect: .chatml, visionCapability: "ready",
+            visionWatch: VisionPackWatch(capability: "ready", packURL: pack))
+        let channel = try await server.start(port: 0)
+        let port = try #require(channel.localAddress?.port)
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/v1/chat/completions")!)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "content-type")
+        request.httpBody = Data("""
+        {"model":"qwen","stream":\(stream),"messages":[{"role":"user","content":[
+          {"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}},
+          {"type":"text","text":"describe"}]}]}
+        """.utf8)
+        let (data, response) = try await URLSession.shared.data(for: request)
+        let text = String(decoding: data, as: UTF8.self)
+        #expect((response as? HTTPURLResponse)?.statusCode == (stream ? 200 : 400))
+        #expect(text.contains("vision_unavailable"))
+        #expect(text.hasSuffix("data: [DONE]\n\n") == stream)
+        #expect(!text.contains(#""content""#))
+        try await server.shutdown()
     }
 
     @Test func healthModelsAndAdmissionFollowThePack() async throws {

@@ -417,6 +417,9 @@ extension Args {
             if prompt != nil { throw ArgsError.mutuallyExclusive("--score-tokens", "--prompt") }
             if chatPrompt != nil { throw ArgsError.mutuallyExclusive("--score-tokens", "--chat-prompt") }
             if messagesFile != nil { throw ArgsError.mutuallyExclusive("--score-tokens", "--messages-file") }
+            // Scoring feeds token ids alone; dropping the image would report
+            // logits for a prompt that never held it.
+            if !images.isEmpty { throw ArgsError.mutuallyExclusive("--score-tokens", "--image") }
             guard let logitsOut else { throw ArgsError.requiredMissing("--logits-out") }
             return Args(model: model, maxContext: maxContext, quiet: quiet,
                         expertCacheSlots: expertCacheSlots, prefillChunkTokens: prefillChunkTokens,

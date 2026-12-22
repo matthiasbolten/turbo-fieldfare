@@ -41,6 +41,9 @@ import Testing
             tokenizer: tokenizer)
 
         #expect(input.imageSpans.map(\.features.tokenCount) == [2, 3])
+        // Reopening a stored chat finds its pictures by this frame alone.
+        #expect(MultimodalPromptRenderer.imageRuns(in: input.effectiveTokenIDs)
+                == input.imageSpans.map(\.tokenRange))
         for span in input.imageSpans {
             #expect(input.embeddingTokenIDs[span.tokenRange].allSatisfy { $0 == 0 })
             #expect(input.effectiveTokenIDs[span.tokenRange].allSatisfy {

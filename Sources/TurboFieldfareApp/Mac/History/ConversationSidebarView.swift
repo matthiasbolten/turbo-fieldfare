@@ -237,7 +237,7 @@ struct ConversationSidebarView: View {
     }
 
     private func row(_ entry: ConversationMeta) -> some View {
-        let state = model.continuability(of: entry)
+        let state = model.rowState(of: entry)
         let isSelected = model.history.selection == entry.id
         return HStack(spacing: 4) {
             Button {

@@ -920,6 +920,14 @@ public final class AppModel {
         }
     }
 
+    /// The newest answer on screen: the one of the chat being read, or the
+    /// live one. What the copy commands take, so they cannot hand over text
+    /// from a chat that is not shown.
+    public var displayedAnswerPlainText: String {
+        showsLiveTurn ? outputResponsePlainText
+            : transcriptHistory.last?.assistant.text ?? ""
+    }
+
     public var outputConversationPlainText: String {
         var history: [String] = []
         for pair in transcriptHistory {
@@ -931,7 +939,7 @@ public final class AppModel {
             history.append("You:\n\(prompt)")
             history.append("Answer:\n\(pair.assistant.text)")
         }
-        let live = liveConversationPlainText
+        let live = showsLiveTurn ? liveConversationPlainText : ""
         if history.isEmpty { return live }
         if live.isEmpty { return history.joined(separator: "\n\n") }
         return history.joined(separator: "\n\n") + "\n\n" + live
@@ -1267,7 +1275,8 @@ public final class AppModel {
               let id = screen.conversationID,
               let meta = history.entry(id) else { return }
         perform(machine.apply(.contextChanged(
-            state: continuability(of: meta),
+            // What its records say holds in any context.
+            state: screen.document.map { continuability(of: $0) } ?? continuability(of: meta),
             heldID: storedConversationID,
             kvMatchesHeld: serviceEpoch == conversation.epoch,
             renderID: UUID())))
@@ -2781,6 +2790,16 @@ public final class AppModel {
         return turn
     }
 
+    /// What the live fields draw for the newest exchange of the conversation
+    /// the KV holds.
+    private struct LiveTurnPresentation {
+        let epoch: UUID
+        let prompt: String
+        let images: [ChatImage]
+        let answer: String
+        let reasoning: String
+    }
+
     /// The one path a message takes, in stages.
     ///
     /// Every stage either advances or ends in `restoreComposer`, and nothing
@@ -2826,13 +2845,18 @@ public final class AppModel {
             // window showed nothing at all — the composer was empty and the
             // transcript had not changed — which is what made a second Generate
             // the obvious thing to press.
+            let held = LiveTurnPresentation(
+                epoch: conversation.epoch, prompt: outputPromptText,
+                images: outputImageAttachments, answer: outputResponsePlainText,
+                reasoning: outputReasoningText)
             runIdentity &+= 1
             generationTranscriptMailbox?.reset()
+            outputReasoningText = ""
             outputPromptText = turn.prompt
             outputImageAttachments = turn.images.map(ChatImage.staged)
             outputText = ""
             isDrawnAsTheLiveTurn = true
-            if await !replayIntoKV(id: replayID, turn: turn) {
+            if await !replayIntoKV(id: replayID, restoring: held) {
                 // The machine's `.restoreComposer` effect has already handed
                 // the message back with the reason it could not be replayed.
                 return
@@ -2972,7 +2996,12 @@ public final class AppModel {
 
     /// Puts a stored conversation back into the KV and says whether the turn
     /// waiting on it may go.
-    private func replayIntoKV(id: UUID, turn: PreparedTurn) async -> Bool {
+    ///
+    /// A replay that did not take the KV leaves the held conversation in it,
+    /// and `held` puts that one's newest exchange back into the live fields,
+    /// which the waiting message had taken over. Without it the exchange was
+    /// missing from the transcript when the user went back to that chat.
+    private func replayIntoKV(id: UUID, restoring held: LiveTurnPresentation) async -> Bool {
         phase = .prefill
         livePrefillDone = 0
         // A denominator from the record, so the gauge counts up from the first
@@ -2986,7 +3015,16 @@ public final class AppModel {
         livePrefillTotal = 0
         let effects = machine.apply(outcome)
         perform(effects)
-        return effects.contains { if case .startTurn = $0 { return true } else { return false } }
+        if effects.contains(where: { if case .startTurn = $0 { true } else { false } }) {
+            return true
+        }
+        if conversation.epoch == held.epoch {
+            outputPromptText = held.prompt
+            outputImageAttachments = held.images
+            outputText = held.answer
+            outputReasoningText = held.reasoning
+        }
+        return false
     }
 
     /// Puts a turn that never reached the model, or one the runtime rewound,

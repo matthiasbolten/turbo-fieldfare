@@ -146,6 +146,15 @@ import TurboFieldfare
         #expect(content.message.contains("could not be saved"))
     }
 
+    @Test func theDamagedImageNoticeDoesNotBlameTheReplayRecord() throws {
+        let content = try #require(ConversationStateNotice.content(
+            for: .cannotReplay(reason: .imageRecordMismatch),
+            currentContext: 8_192))
+        #expect(content.offersReread)
+        #expect(content.message.contains("does not fit the chat"))
+        #expect(!content.message.contains("no replay record"))
+    }
+
     @Test func aNewerFormatNoticeRefusesReplayAndNamesTheRequiredUpgrade() throws {
         let content = try #require(ConversationStateNotice.content(
             for: .cannotReplay(reason: .newerFormat), currentContext: 8_192))

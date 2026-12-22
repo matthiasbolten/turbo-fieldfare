@@ -45,21 +45,8 @@ public enum QwenMultimodalPromptRenderer {
     /// own is not one: the model can generate it like any other token, and
     /// text may spell it out.
     public static func imageRuns(in tokenIDs: [Int32]) -> [Range<Int>] {
-        var runs: [Range<Int>] = []
-        var index = 0
-        while index < tokenIDs.count {
-            guard tokenIDs[index] == visionStartID else {
-                index += 1
-                continue
-            }
-            var end = index + 1
-            while end < tokenIDs.count, tokenIDs[end] == imageTokenID { end += 1 }
-            if end > index + 1, end < tokenIDs.count, tokenIDs[end] == visionEndID {
-                runs.append(index + 1..<end)
-            }
-            index = end
-        }
-        return runs
+        MultimodalPromptRenderer.framedImageRuns(
+            in: tokenIDs, open: visionStartID, image: imageTokenID, close: visionEndID)
     }
 
     /// The reserved-marker checks of `tokens(messages:...)` alone, without

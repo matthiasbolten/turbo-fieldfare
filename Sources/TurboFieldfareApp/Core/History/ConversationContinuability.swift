@@ -28,6 +28,9 @@ public enum ConversationContinuability: Equatable, Sendable {
         /// that cites it still holds its placeholder tokens. Replaying it would
         /// hand the model a span of image tokens with nothing behind them.
         case imageRecordMissing
+        /// A picture's record does not describe the placeholder tokens of the
+        /// turn that cites it. Known only once the transcript has been read.
+        case imageRecordMismatch
     }
 
     /// The rule, evaluated against the context currently loaded.

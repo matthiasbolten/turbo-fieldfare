@@ -13,6 +13,9 @@ public enum VisionPackError: Error, Equatable, CustomStringConvertible, Sendable
     case fileSizeMismatch(file: String, expected: UInt64, actual: UInt64)
     case regionExceedsDevice(name: String, bytes: UInt64, maximum: UInt64)
     case wrongModelFamily(expected: String, actual: String)
+    /// The pack was there and something below its own checks failed while it
+    /// was opened or mapped.
+    case openFailed(String)
 
     public var description: String {
         switch self {
@@ -34,6 +37,72 @@ public enum VisionPackError: Error, Equatable, CustomStringConvertible, Sendable
             "vision tensor \(name) region \(bytes) exceeds Metal maximum \(maximum)"
         case let .wrongModelFamily(expected, actual):
             "vision companion is \(actual), but this model needs \(expected)"
+        case let .openFailed(detail):
+            "vision companion could not be opened: \(detail)"
+        }
+    }
+
+    /// Running out of memory or file descriptors, which says nothing about the
+    /// pack that was being read. Foundation wraps the POSIX code.
+    static func isResourceExhaustion(_ error: any Error) -> Bool {
+        resourceExhaustionCode(error) != nil
+    }
+
+    /// The POSIX code behind such an error, or nil for any other error.
+    package static func resourceExhaustionCode(_ error: any Error) -> Int32? {
+        switch error {
+        case ModelError.residentBufferWrapFailed: return ENOMEM
+        case ModelError.posixFailed(_, let code): return isResourceExhaustion(errno: code) ? code : nil
+        default: break
+        }
+        var current: NSError? = error as NSError
+        for _ in 0..<8 {
+            guard let nsError = current else { return nil }
+            if nsError.domain == NSPOSIXErrorDomain {
+                let code = Int32(truncatingIfNeeded: nsError.code)
+                return isResourceExhaustion(errno: code) ? code : nil
+            }
+            current = nsError.userInfo[NSUnderlyingErrorKey] as? NSError
+        }
+        return nil
+    }
+
+    package static func isResourceExhaustion(errno code: Int32) -> Bool {
+        [ENOMEM, EMFILE, ENFILE].contains(code)
+    }
+
+    /// What reading part of a pack failed with: invalid metadata, except where
+    /// this process ran out of something.
+    static func unreadable(_ error: any Error, _ detail: String? = nil) -> any Error {
+        isResourceExhaustion(error)
+            ? error : VisionPackError.invalidMetadata(detail ?? "\(error)")
+    }
+
+    /// The same for a system call, by its `errno`.
+    static func unreadable(call: String, errno code: Int32, _ detail: String) -> any Error {
+        isResourceExhaustion(errno: code)
+            ? ModelError.posixFailed(call: call, errno: code)
+            : VisionPackError.invalidMetadata("\(detail): errno \(code)")
+    }
+
+    /// Runs `body`, which opens or maps a pack, and reports any failure in it
+    /// as the pack's: a caller has to be able to tell "image support is
+    /// unavailable" from a fault of its own without knowing every lower-level
+    /// error. That includes the text model's manifest, which the pack is bound
+    /// to and checked against each time it is opened. Cancellation, and running
+    /// out of memory or file descriptors, say nothing about the pack and pass
+    /// through unchanged.
+    static func opening<T>(_ body: () throws -> T) throws -> T {
+        do {
+            return try body()
+        } catch let error as VisionPackError {
+            throw error
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch where isResourceExhaustion(error) {
+            throw error
+        } catch {
+            throw VisionPackError.openFailed("\(error)")
         }
     }
 }
@@ -73,7 +142,7 @@ final class VisionWeightStore {
         }
         let directory: GTurboModelDirectory
         do { directory = try GTurboModelDirectory(rootURL: directoryURL) }
-        catch { throw VisionPackError.invalidMetadata("\(error)") }
+        catch { throw VisionPackError.unreadable(error) }
 
         let manifestData: Data
         let receiptData: Data
@@ -85,7 +154,7 @@ final class VisionWeightStore {
                 GTurboVisionFormatV1.receiptFile,
                 maxBytes: GTurboVisionFormatV1.metadataMaxBytes)
         } catch {
-            throw VisionPackError.invalidMetadata("\(error)")
+            throw VisionPackError.unreadable(error)
         }
 
         let manifest: GTurboVisionManifestV1
@@ -146,7 +215,7 @@ final class VisionWeightStore {
         ])
         let actualEntries: Set<String>
         do { actualEntries = try directory.basenames() }
-        catch { throw VisionPackError.invalidMetadata("\(error)") }
+        catch { throw VisionPackError.unreadable(error) }
         // Ignoring what the OS puts there on its own, exactly as the installer's
         // verifier does. Requiring an exact match meant opening the pack folder
         // in Finder once left `.DS_Store` behind and every later load failed as
@@ -162,7 +231,7 @@ final class VisionWeightStore {
         for (path, file) in manifest.files {
             let actual: UInt64
             do { actual = try directory.fileSize(path) }
-            catch { throw VisionPackError.invalidMetadata("\(error)") }
+            catch { throw VisionPackError.unreadable(error) }
             guard actual == file.size else {
                 throw VisionPackError.fileSizeMismatch(
                     file: path, expected: file.size, actual: actual)
@@ -183,7 +252,7 @@ final class VisionWeightStore {
         }
         let processorFD: Int32
         do { processorFD = try directory.openFile(processorPath) }
-        catch { throw VisionPackError.invalidMetadata("\(error)") }
+        catch { throw VisionPackError.unreadable(error) }
         defer { close(processorFD) }
         do {
             try Sha256Verifier.verifyFile(
@@ -191,13 +260,13 @@ final class VisionWeightStore {
                 named: processorPath,
                 expectedHex: processorEntry.sha256)
         } catch {
-            throw VisionPackError.invalidMetadata(
-                "\(processorPath) does not match its manifest hash")
+            throw VisionPackError.unreadable(
+                error, "\(processorPath) does not match its manifest hash")
         }
 
         let weightsFD: Int32
         do { weightsFD = try directory.openFile(GTurboVisionFormatV1.weightsFile) }
-        catch { throw VisionPackError.invalidMetadata("\(error)") }
+        catch { throw VisionPackError.unreadable(error) }
         return VisionWeightStore(directoryURL: directoryURL.standardizedFileURL,
                                  directory: directory, manifest: manifest,
                                  weightsFD: weightsFD)
@@ -225,10 +294,12 @@ final class VisionWeightStore {
                 name: region.name, bytes: region.size,
                 maximum: UInt64(device.maxBufferLength))
         }
-        return try ResidentBuffer(
-            fileURL: directoryURL.appendingPathComponent(region.file),
-            fileOffset: region.offset, residentSize: region.size,
-            device: device, fileDescriptor: weightsFD)
+        return try VisionPackError.opening {
+            try ResidentBuffer(
+                fileURL: directoryURL.appendingPathComponent(region.file),
+                fileOffset: region.offset, residentSize: region.size,
+                device: device, fileDescriptor: weightsFD)
+        }
     }
 
     func mapRegion(tensorNames: [String],
@@ -251,10 +322,12 @@ final class VisionWeightStore {
                 name: tensorNames.first ?? "group", bytes: length,
                 maximum: UInt64(device.maxBufferLength))
         }
-        let resident = try ResidentBuffer(
-            fileURL: directoryURL.appendingPathComponent(GTurboVisionFormatV1.weightsFile),
-            fileOffset: start, residentSize: length,
-            device: device, fileDescriptor: weightsFD)
+        let resident = try VisionPackError.opening {
+            try ResidentBuffer(
+                fileURL: directoryURL.appendingPathComponent(GTurboVisionFormatV1.weightsFile),
+                fileOffset: start, residentSize: length,
+                device: device, fileDescriptor: weightsFD)
+        }
         let offsets = Dictionary(uniqueKeysWithValues: tensors.map {
             ($0.name, Int($0.offset - start))
         })

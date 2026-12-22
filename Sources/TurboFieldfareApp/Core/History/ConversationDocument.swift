@@ -15,8 +15,9 @@ public enum ConversationRecordError: Error, Equatable, Sendable,
     /// A stored image's placeholder run is not where the turn that cites it
     /// says. The tower's features would land on text.
     case imageSpanNotInItsTurn
-    /// The turn reported that a picture's stored copy could not be written,
-    /// while its recorded IDs still hold that picture's placeholders.
+    /// The recorded IDs hold a picture's placeholders that no record covers:
+    /// its stored copy could not be written, or its record is gone or was
+    /// replaced by a second copy of another one.
     case imageRecordMissing
     /// Qwen 3.6: a stored image's recorded size does not give the grid its
     /// recorded image tokens need, so its rows would be placed wrongly.
@@ -32,6 +33,15 @@ public enum ConversationRecordError: Error, Equatable, Sendable,
             return "a stored image was never written, and its turn still cites it"
         case .imageGridMismatch:
             return "a stored image's size does not fit its recorded image tokens"
+        }
+    }
+
+    /// The same fact as the row and the notice state it.
+    public var continuabilityReason: ConversationContinuability.Reason {
+        switch self {
+        case .turnWithoutTokens: .tokenCountUnknown
+        case .imageRecordMissing: .imageRecordMissing
+        case .imageSpanNotInItsTurn, .imageGridMismatch: .imageRecordMismatch
         }
     }
 }
@@ -67,12 +77,23 @@ public struct ConversationDocument: Sendable {
         var tokenIDs: [Int32] = []
         var images: [AppConversationReplayImage] = []
         var committedTurns = 0
+        let family = Self.imageFamily(for: opened.meta.identity)
+        // Where the turns that can hold pictures are in `tokenIDs`; each has
+        // had its image tokens accounted for.
+        var checkedTurns: [Range<Int>] = []
         // What the last answer left outside the KV. The next turn was
         // prefilled with it in front, and its recorded tokens start with it.
         var replayedBoundary: [Int32] = []
+        var lastAnswerHasNoBoundary = false
         var failure: ConversationRecordError?
 
         for record in opened.records {
+            if case .origin(let origin) = record, lastAnswerHasNoBoundary {
+                // A store from before turns carried their boundary: opening it
+                // moved the last answer's here, behind that answer.
+                replayedBoundary = Self.replayedTokens(of: origin.boundary)
+                lastAnswerHasNoBoundary = false
+            }
             guard case .turn(let turn) = record else { continue }
 
             let chatTurn = AppChatTurn(
@@ -108,35 +129,46 @@ public struct ConversationDocument: Sendable {
                 failure = .turnWithoutTokens
                 continue
             }
-            let family = Self.imageFamily(for: opened.meta.identity)
             // Those tokens are the answer's: a marker the model generated
             // there is not one of this turn's images.
-            let inherited = family == .qwen36 && turn.role == .user
-                && tokens.starts(with: replayedBoundary) ? replayedBoundary.count : 0
+            var inherited = 0
+            if turn.role == .user {
+                if tokens.starts(with: replayedBoundary) { inherited = replayedBoundary.count }
+                if lastAnswerHasNoBoundary, let first = tokens.first,
+                   Self.isImageMarker(first, family: family) {
+                    // An old answer that did not record what it left. No turn
+                    // starts with an image marker of its own: the chat format
+                    // comes first.
+                    inherited = 1
+                }
+            }
             let ownTokens = Array(tokens.dropFirst(inherited))
-            replayedBoundary = turn.boundary.map { $0.needsReplay ? $0.tokens : [] } ?? []
-            if family == .qwen36, !Self.qwenRunsMatchRecords(
-                role: turn.role, tokens: ownTokens, images: turn.images) {
+            replayedBoundary = turn.boundary.map(Self.replayedTokens) ?? []
+            lastAnswerHasNoBoundary = turn.role == .assistant && turn.boundary == nil
+            guard Set(turn.images.map(\.id)).count == turn.images.count else {
+                // Every attachment has an id of its own, even the same picture
+                // attached twice. A repeated one is a copy in the place of
+                // another picture's record, whose run would get these pixels.
+                failure = .imageRecordMissing
+                continue
+            }
+            let everyRunHasARecord = family == .qwen36
+                ? Self.qwenRunsMatchRecords(
+                    role: turn.role, tokens: ownTokens, images: turn.images)
+                : Self.imageTokensAreAccountedFor(turn, tokens: ownTokens, family: family)
+            if !everyRunHasARecord {
                 // A run with no record would replay as ordinary tokens, or
                 // take another image's pixels; neither is this conversation.
                 failure = .imageRecordMissing
                 continue
             }
+            // Located rather than stored: a recorded offset and a recorded
+            // token sequence can disagree, and then the tower's features land
+            // on text. The nth record belongs to the nth run of its own turn,
+            // framed as the family's prompt writes it.
+            let runs = turn.role == .user ? Self.imageRuns(in: ownTokens, family: family) : []
             for (indexInTurn, image) in turn.images.enumerated() {
-                // Counted within this turn, because that is what the search
-                // walks. Passing the conversation-wide count made the second
-                // image-bearing turn look for its own placeholders at an index
-                // that only existed if every earlier image had been in the same
-                // turn, so any chat with pictures in two different turns could
-                // never be continued again.
-                guard let span = imageSpan(
-                    in: ownTokens, softTokens: image.softTokens,
-                    offset: tokenIDs.count + inherited, alreadyPlaced: indexInTurn,
-                    placeholder: imagePlaceholderID(for: opened.meta.identity),
-                    markers: family == .qwen36
-                        ? (QwenMultimodalPromptRenderer.visionStartID,
-                           QwenMultimodalPromptRenderer.visionEndID)
-                        : nil) else {
+                guard indexInTurn < runs.count, runs[indexInTurn].count == image.softTokens else {
                     failure = .imageSpanNotInItsTurn
                     break
                 }
@@ -150,21 +182,24 @@ public struct ConversationDocument: Sendable {
                     grid = derived
                 }
                 images.append(AppConversationReplayImage(
-                    tokenLowerBound: span,
+                    tokenLowerBound: tokenIDs.count + inherited + runs[indexInTurn].lowerBound,
                     tokenCount: image.softTokens,
                     fileURL: directory.appendingPathComponent(image.pixelsFile),
                     expectedDigest: image.modelInputDigest,
                     gridRows: grid?.rows,
                     gridColumns: grid?.columns))
             }
+            if turn.role == .user {
+                checkedTurns.append(tokenIDs.count + inherited..<tokenIDs.count + tokens.count)
+            }
             tokenIDs += tokens
             if turn.role == .user { committedTurns += 1 }
         }
 
-        if failure == nil, Self.imageFamily(for: opened.meta.identity) == .qwen36,
-           QwenMultimodalPromptRenderer.imageRuns(
-               in: tokenIDs + opened.meta.boundary.tokens).count != images.count {
-            // A run in the boundary, which no turn's record can cover.
+        if failure == nil, Self.imageRuns(in: tokenIDs + opened.meta.boundary.tokens, family: family)
+            .contains(where: { run in !checkedTurns.contains { $0.contains(run.lowerBound) } }) {
+            // A run in an answer or in the boundary, which no turn's record
+            // can cover.
             failure = .imageRecordMissing
         }
 
@@ -183,15 +218,8 @@ public struct ConversationDocument: Sendable {
             lineage: lineage)
     }
 
-    /// The image token of the family that recorded the conversation, told by
-    /// its template identity. Gemma's id is an ordinary text token in
-    /// Inkling's vocabulary and the other way round, so it must not be guessed.
-    static func imagePlaceholderID(for identity: ConversationIdentity) -> Int32 {
-        switch imageFamily(for: identity) {
-        case .inkling2: InklingMultimodalPromptRenderer.imageTokenID
-        case .qwen36: QwenMultimodalPromptRenderer.imageTokenID
-        default: MultimodalPromptRenderer.imageTokenID
-        }
+    private static func replayedTokens(of boundary: ConversationBoundary) -> [Int32] {
+        boundary.needsReplay ? boundary.tokens : []
     }
 
     /// The family whose image tokens the conversation holds, told by its
@@ -202,6 +230,78 @@ public struct ConversationDocument: Sendable {
         case GFTokenizer.chatTemplateIdentity(for: .qwen36): .qwen36
         default: .gemma4
         }
+    }
+
+    /// The whole image runs in `tokens`, as the family's prompt frames them.
+    static func imageRuns(in tokens: [Int32], family: ModelFamily) -> [Range<Int>] {
+        switch family {
+        case .inkling2: InklingMultimodalPromptRenderer.imageRuns(in: tokens)
+        case .qwen36: QwenMultimodalPromptRenderer.imageRuns(in: tokens)
+        default: MultimodalPromptRenderer.imageRuns(in: tokens)
+        }
+    }
+
+    private static func isImageMarker(_ token: Int32, family: ModelFamily) -> Bool {
+        switch family {
+        case .inkling2:
+            InklingMultimodalPromptRenderer.imageMarkers.contains { $0.id == token }
+        case .qwen36:
+            [QwenMultimodalPromptRenderer.visionStartID, QwenMultimodalPromptRenderer.imageTokenID,
+             QwenMultimodalPromptRenderer.visionEndID].contains(token)
+        default:
+            MultimodalPromptRenderer.imageMarkers.contains { $0.id == token }
+        }
+    }
+
+    /// Whether every image token of a Gemma or Inkling turn has a source.
+    ///
+    /// In a user turn with records that is a record: the prompt renderer
+    /// refuses a typed image token beside an image, so one more is a picture
+    /// whose record is gone. Too few is left to the placement, which names
+    /// that fault. In a user turn without records it is the typed message,
+    /// which has to spell out every marker the turn holds; the tokens of a
+    /// picture that lost its record are in no message, however few are left.
+    /// An answer can hold single markers, which the model generates and no
+    /// text shows, but no whole run.
+    static func imageTokensAreAccountedFor(_ turn: ConversationTurnRecord, tokens: [Int32],
+                                           family: ModelFamily) -> Bool {
+        let markers = family == .inkling2
+            ? InklingMultimodalPromptRenderer.imageMarkers
+            : MultimodalPromptRenderer.imageMarkers
+        guard turn.role == .user else {
+            return turn.images.isEmpty && imageRuns(in: tokens, family: family).isEmpty
+        }
+        guard !turn.images.isEmpty else {
+            return markers.allSatisfy { marker in
+                let held = tokens.count { $0 == marker.id }
+                return held == 0 || held <= occurrences(of: marker.text, in: turn.text)
+            }
+        }
+        let image = family == .inkling2
+            ? InklingMultimodalPromptRenderer.imageTokenID
+            : MultimodalPromptRenderer.imageTokenID
+        var covered = 0
+        for record in turn.images {
+            let (sum, overflow) = covered.addingReportingOverflow(max(0, record.softTokens))
+            covered = overflow ? Int.max : sum
+        }
+        return tokens.count { $0 == image } <= covered
+    }
+
+    /// Compared as bytes, as the tokenizer does: a combining character after
+    /// a marker is part of its last `Character`.
+    private static func occurrences(of marker: String, in text: String) -> Int {
+        let marker = Array(marker.utf8), text = Array(text.utf8)
+        var count = 0, index = 0
+        while index + marker.count <= text.count {
+            if text[index] == marker[0], text[index..<index + marker.count].elementsEqual(marker) {
+                count += 1
+                index += marker.count
+            } else {
+                index += 1
+            }
+        }
+        return count
     }
 
     /// Whether a Qwen turn's image runs are exactly its records.
@@ -244,40 +344,6 @@ public struct ConversationDocument: Sendable {
         let (product, overflow) = rows.multipliedReportingOverflow(by: columns)
         guard !overflow, product == softTokens else { return nil }
         return (rows, columns)
-    }
-
-    /// Finds the nth run of image placeholders inside one turn's tokens, where
-    /// n counts only the images of that same turn.
-    ///
-    /// Located rather than stored: a recorded offset and a recorded token
-    /// sequence can disagree, and then the tower's features land on text.
-    /// With `markers`, the run must sit directly between the opening and the
-    /// closing marker, as Qwen's template writes it.
-    private static func imageSpan(in tokens: [Int32], softTokens: Int,
-                                  offset: Int, alreadyPlaced: Int,
-                                  placeholder: Int32,
-                                  markers: (open: Int32, close: Int32)? = nil) -> Int? {
-        var index = 0
-        var seen = 0
-        while index < tokens.count {
-            guard tokens[index] == placeholder else {
-                index += 1
-                continue
-            }
-            var end = index
-            while end < tokens.count, tokens[end] == placeholder { end += 1 }
-            if seen == alreadyPlaced {
-                guard end - index == softTokens else { return nil }
-                if let markers {
-                    guard index > 0, tokens[index - 1] == markers.open,
-                          end < tokens.count, tokens[end] == markers.close else { return nil }
-                }
-                return offset + index
-            }
-            seen += 1
-            index = end
-        }
-        return nil
     }
 
     /// The thumbnail, not the model input.

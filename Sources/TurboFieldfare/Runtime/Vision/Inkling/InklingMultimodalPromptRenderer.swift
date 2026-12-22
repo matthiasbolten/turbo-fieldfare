@@ -6,7 +6,30 @@ import Foundation
 /// token. Image rows replace the embeddings of exactly those tokens.
 public enum InklingMultimodalPromptRenderer {
     public static let imageTokenID = Int32(200_054)
+    /// `<|message_user|>`, `<|content_image|>` and `<|end_message|>`: an image
+    /// is a section of its own, the first two directly before its tokens and
+    /// the last directly after them.
+    public static let messageUserID = Int32(200_000)
+    public static let contentImageID = Int32(200_005)
+    public static let endMessageID = Int32(200_010)
     public static var placeholder: String { InklingChatTemplate.imagePlaceholder }
+
+    /// The image rows of every whole image section in `tokenIDs`. The section
+    /// has to start with `<|message_user|>`: a text message that ends with a
+    /// spelled-out image mark and image token gets its `<|end_message|>` from
+    /// the template, and is still text.
+    public static func imageRuns(in tokenIDs: [Int32]) -> [Range<Int>] {
+        MultimodalPromptRenderer.framedImageRuns(
+            in: tokenIDs, open: contentImageID, image: imageTokenID, close: endMessageID)
+            .filter { $0.lowerBound >= 2 && tokenIDs[$0.lowerBound - 2] == messageUserID }
+    }
+
+    /// The tokens only an image or typed text can put into a user message,
+    /// with the text each is spelled as.
+    public static let imageMarkers = [
+        (id: contentImageID, text: InklingChatTemplate.Marks.contentImageMark),
+        (id: imageTokenID, text: InklingChatTemplate.imagePlaceholder),
+    ]
 
     public struct Tokens: Sendable, Equatable {
         /// The rendered template, one placeholder per image.

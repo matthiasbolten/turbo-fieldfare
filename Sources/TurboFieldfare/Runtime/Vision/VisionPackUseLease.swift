@@ -35,8 +35,9 @@ public final class VisionPackUseLease: @unchecked Sendable {
         }
         let createErrno = errno
         guard createErrno == EROFS || createErrno == EACCES || createErrno == EPERM else {
-            throw VisionPackError.invalidMetadata(
-                "could not open use lock at \(lockURL.path): errno \(createErrno)")
+            throw VisionPackError.unreadable(
+                call: "open(use lock)", errno: createErrno,
+                "could not open use lock at \(lockURL.path)")
         }
         // A verified pack can live where the process cannot write: a read-only
         // DMG or share, or another user's directory. `flock(LOCK_SH)` works on
@@ -51,8 +52,9 @@ public final class VisionPackUseLease: @unchecked Sendable {
         }
         let openErrno = errno
         guard openErrno == ENOENT, createErrno == EROFS else {
-            throw VisionPackError.invalidMetadata(
-                "could not open use lock at \(lockURL.path): errno \(openErrno)")
+            throw VisionPackError.unreadable(
+                call: "open(use lock)", errno: openErrno,
+                "could not open use lock at \(lockURL.path)")
         }
         // No lock file and a read-only volume: no mutator can exist there, so
         // using the pack without a lock is sound. Hold the companion itself so
@@ -62,9 +64,9 @@ public final class VisionPackUseLease: @unchecked Sendable {
         let companion = open(companionURL.standardizedFileURL.path, O_RDONLY | O_CLOEXEC)
         guard companion >= 0 else {
             let companionErrno = errno
-            throw VisionPackError.invalidMetadata(
-                "could not open vision companion at \(companionURL.path): "
-                    + "errno \(companionErrno)")
+            throw VisionPackError.unreadable(
+                call: "open(vision companion)", errno: companionErrno,
+                "could not open vision companion at \(companionURL.path)")
         }
         return VisionPackUseLease(lockFileURL: lockURL, descriptor: companion)
     }
@@ -116,8 +118,9 @@ public final class VisionPackUseLease: @unchecked Sendable {
             if flock(descriptor, LOCK_SH | LOCK_NB) == 0 { return }
             let savedErrno = errno
             guard savedErrno == EWOULDBLOCK else {
-                throw VisionPackError.invalidMetadata(
-                    "could not acquire use lock at \(path): errno \(savedErrno)")
+                throw VisionPackError.unreadable(
+                    call: "flock(use lock)", errno: savedErrno,
+                    "could not acquire use lock at \(path)")
             }
             guard ContinuousClock.now < deadline else {
                 throw VisionPackError.invalidMetadata(

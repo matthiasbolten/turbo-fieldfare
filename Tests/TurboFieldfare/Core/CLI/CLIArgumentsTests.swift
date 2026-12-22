@@ -320,6 +320,10 @@ import TurboFieldfare
         #expect(throws: ArgsError.requiredMissing("--score-tokens")) {
             try Args.parse(["--model", "m", "--prompt", "hi", "--logits-out", "out.f16"])
         }
+        #expect(throws: ArgsError.mutuallyExclusive("--score-tokens", "--image")) {
+            try Args.parse(["--model", "m", "--image", "a.png",
+                            "--score-tokens", "ids.json", "--logits-out", "out.f16"])
+        }
         #expect(throws: ArgsError.mutuallyExclusive("--score-tokens", "--prompt")) {
             try Args.parse(["--model", "m", "--prompt", "hi",
                             "--score-tokens", "ids.json", "--logits-out", "out.f16"])

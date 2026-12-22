@@ -20,6 +20,13 @@ import TurboFieldfare
 
     private static let placeholder = MultimodalPromptRenderer.imageTokenID
 
+    /// A picture's tokens as the prompt frames them.
+    private static func run(_ count: Int) -> [Int32] {
+        [MultimodalPromptRenderer.beginImageTokenID]
+            + Array(repeating: placeholder, count: count)
+            + [MultimodalPromptRenderer.endImageTokenID]
+    }
+
     private static func meta(id: UUID = UUID(),
                              boundary: ConversationBoundary = ConversationBoundary())
         -> ConversationMeta {
@@ -152,7 +159,7 @@ import TurboFieldfare
                 role: .user, at: Date(), text: "look",
                 images: [Self.image("a", softTokens: 4)],
                 // Three placeholders where the record claims four.
-                tokens: [1] + Array(repeating: Self.placeholder, count: 3) + [2])),
+                tokens: [1] + Self.run(3) + [2])),
             .turn(ConversationTurnRecord(
                 role: .assistant, at: Date(), text: "ok", tokens: [9])),
         ]
@@ -179,8 +186,8 @@ import TurboFieldfare
     /// one image in each of two turns.
     @Test func aconversationWithImagesInTwoTurnsReplays() throws {
         // Two user turns, one picture each, with text either side of the run.
-        let first = [Int32(1)] + Array(repeating: Self.placeholder, count: 4) + [2]
-        let second = [Int32(3), 4] + Array(repeating: Self.placeholder, count: 4) + [5]
+        let first = [Int32(1)] + Self.run(4) + [2]
+        let second = [Int32(3), 4] + Self.run(4) + [5]
         let records: [TranscriptRecord] = [
             .turn(ConversationTurnRecord(
                 role: .user, at: Date(), text: "one",
@@ -202,11 +209,12 @@ import TurboFieldfare
         }
 
         #expect(lineage.images.count == 2)
-        // First turn: one text token, then the run.
-        #expect(lineage.images[0].tokenLowerBound == 1)
+        // First turn: one text token and the opening marker, then the run.
+        #expect(lineage.images[0].tokenLowerBound == 2)
         #expect(lineage.images[0].tokenCount == 4)
-        // Second: six tokens of turn one, one of the reply, then two of text.
-        #expect(lineage.images[1].tokenLowerBound == 6 + 1 + 2)
+        // Second: eight tokens of turn one, one of the reply, then two of
+        // text and the marker.
+        #expect(lineage.images[1].tokenLowerBound == 8 + 1 + 3)
         #expect(lineage.images[1].tokenCount == 4)
         // And every placeholder the lineage points at really is one.
         for placed in lineage.images {
@@ -252,7 +260,7 @@ import TurboFieldfare
             .turn(ConversationTurnRecord(
                 role: .user, at: Date(), text: "what is this?",
                 images: [image],
-                tokens: [1] + Array(repeating: Self.placeholder, count: 256) + [2])),
+                tokens: [1] + Self.run(256) + [2])),
             .turn(ConversationTurnRecord(
                 role: .assistant, at: Date(), text: "a roof.", tokens: [4, 5])),
         ]

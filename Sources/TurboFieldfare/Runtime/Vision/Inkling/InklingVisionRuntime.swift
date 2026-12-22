@@ -102,8 +102,10 @@ public final class InklingVisionRuntime: VisionTower {
 
     private func pack() throws -> InklingVisionPack {
         if let heldPack { return heldPack }
-        let opened = try InklingVisionPack.open(textModelURL: textModelURL, context: context,
-                                                visionPackURL: packURL)
+        let opened = try VisionPackError.opening {
+            try InklingVisionPack.open(textModelURL: textModelURL, context: context,
+                                       visionPackURL: packURL)
+        }
         heldPack = opened
         return opened
     }
@@ -127,9 +129,12 @@ public final class InklingVisionRuntime: VisionTower {
         let image = try preprocess()
         try checkCancellation()
         defer { if residencyPolicy == .onDemand { heldPack = nil } }
-        let output = try encoder.encode(
-            pixels: image.pixels, height: image.geometry.paddedHeight,
-            width: image.geometry.paddedWidth, weights: try pack())
+        let weights = try pack()
+        let output = try Self.reportingBadWeights {
+            try encoder.encode(
+                pixels: image.pixels, height: image.geometry.paddedHeight,
+                width: image.geometry.paddedWidth, weights: weights)
+        }
         guard output.tokenCount == image.geometry.tokenCount else {
             throw VisionRuntimeError.invalidInput(
                 "the tower produced \(output.tokenCount) tokens for a "
@@ -140,6 +145,21 @@ public final class InklingVisionRuntime: VisionTower {
             hiddenSize: output.hiddenSize, gpuNanoseconds: output.gpuNanoseconds,
             scratchBytes: 0, attentionVariant: nil, projectorPath: nil,
             expertResidencyTransition: transition, preprocessing: nil, layout: .inkling2)
+    }
+
+    /// A tensor the tower needs and the pack lacks, or has in another size, is
+    /// the pack's fault. The image and the GPU stay errors of their own.
+    static func reportingBadWeights<T>(_ body: () throws -> T) throws -> T {
+        do {
+            return try body()
+        } catch let error as InklingVisionError {
+            switch error {
+            case .missingTensor, .wrongTensorSize:
+                throw VisionPackError.invalidMetadata("\(error)")
+            case .unsupportedConfig, .invalidImage, .commandFailed:
+                throw error
+            }
+        }
     }
 
     private func drainGPU() throws -> UInt64 {

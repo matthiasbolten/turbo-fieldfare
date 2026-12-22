@@ -112,8 +112,10 @@ public final class QwenVisionRuntime: VisionTower {
     /// The held pack, or a newly mapped one, with its folded patch weight.
     /// Nothing is held by this call.
     private func preparedPack() throws -> (pack: QwenVisionPack, folded: QwenFoldedPatchWeight) {
-        let pack = try heldPack ?? QwenVisionPack.open(textModelURL: textModelURL, context: context,
-                                                       visionPackURL: packURL)
+        let pack = try heldPack ?? VisionPackError.opening {
+            try QwenVisionPack.open(textModelURL: textModelURL, context: context,
+                                    visionPackURL: packURL)
+        }
         return (pack, try pack.foldedPatchWeight(using: encoder))
     }
 

@@ -377,9 +377,14 @@ pack's files on every image request and on both endpoints: once a check finds
 the pack deleted, truncated or replaced, image support is off (`missing` or
 `invalid`, requests with images get `vision_unavailable`) until the server
 restarts, including conversations whose images are already in the prompt
-cache. Putting the pack back after that does not turn it on again. Files the OS leaves in
-the folder, such as `.DS_Store`, do not count. `GET /health` reports the
-same state under `vision`, as `ready`, `missing`, `invalid`, or `unsupported`.
+cache. Putting the pack back after that does not turn it on again. A pack that
+cannot be opened or used while an image is encoded also gives
+`vision_unavailable`, and the server log names the reason. Images are encoded
+after a streamed response has started, so with `"stream": true` this error
+arrives as an event under HTTP 200, followed by `[DONE]`; without streaming it
+is HTTP 400. Files the OS leaves in the folder, such as `.DS_Store`, do not
+count. `GET /health` reports the same state under `vision`, as `ready`,
+`missing`, `invalid`, or `unsupported`.
 `unsupported` means the image tower cannot run on this Mac; it requires M2 or
 newer. Text requests remain available.
 

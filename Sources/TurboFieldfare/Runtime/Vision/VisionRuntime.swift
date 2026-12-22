@@ -298,6 +298,7 @@ public final class VisionRuntime {
             directoryURL: companion,
             compatibleTextSourceSnapshotHash: source,
             compatibleTextManifestSha256: textManifestSHA)
+        try Gemma4VisionWeightLayout.check(store.manifest.tensors)
         let runtimeEnvironment = resolvedKernelEnvironment(environment)
         return try VisionRuntime(
             context: context,
@@ -738,10 +739,6 @@ public final class VisionRuntime {
             try checkCancellation()
             let prefix = "vision_tower.encoder.layers.\(layer)."
             let names = store.tensorNames(withPrefix: prefix)
-            guard names.count == 13 else {
-                throw VisionRuntimeError.invalidInput(
-                    "layer \(layer) expected 13 tensors, found \(names.count)")
-            }
             let weights = try mapRegion(names)
             let shared = splitsStagesForProfile ? nil : try makeCommandBuffer()
             func offset(_ suffix: String) throws -> Int {

@@ -159,6 +159,8 @@ struct InklingMultimodalPromptTokenTests {
             #expect(tokens.tokenIDs == c.input_ids, "\(c.name)")
             #expect(tokens.imageRanges.flatMap { Array($0) } == c.image_positions, "\(c.name)")
             #expect(tokens.imageRanges.map(\.count) == c.image_tokens, "\(c.name)")
+            #expect(InklingMultimodalPromptRenderer.imageRuns(in: tokens.tokenIDs)
+                    == tokens.imageRanges, "\(c.name)")
             // Each image costs its tokens plus the three section tokens the
             // budget counts.
             let marks = try #require(tokenizer.inklingTokens)

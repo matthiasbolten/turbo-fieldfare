@@ -55,7 +55,7 @@ struct OutputPaneView: View {
             history: model.transcriptHistory,
             contextBreak: model.transcriptContextBreak,
             conversationEpoch: model.displayedTranscriptID,
-            lastAnswer: model.outputResponsePlainText,
+            lastAnswer: model.displayedAnswerPlainText,
             conversationPlainText: model.outputConversationPlainText,
             requestNewChat: model.isTurnInFlight ? nil : { model.newChat() },
             // Blank while a stored copy is on screen. The live fields hold the
@@ -73,7 +73,7 @@ struct OutputPaneView: View {
             runIdentity: model.runIdentity)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .overlay(alignment: .topTrailing) {
-                if !model.isRunning && !model.outputResponsePlainText.isEmpty {
+                if !model.isRunning && !model.displayedAnswerPlainText.isEmpty {
                     copyResponseButton
                         .padding(8)
                 }
@@ -182,7 +182,7 @@ struct OutputPaneView: View {
     }
 
     private func copyResponse() {
-        copy(model.outputResponsePlainText)
+        copy(model.displayedAnswerPlainText)
         withAnimation(.easeIn(duration: 0.15)) {
             responseCopyFeedbackID = UUID()
         }

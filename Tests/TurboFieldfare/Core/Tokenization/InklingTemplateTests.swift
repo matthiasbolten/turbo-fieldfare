@@ -36,6 +36,9 @@ struct InklingTemplateTests {
         #expect(marks.endSampling == 200_006)
         #expect(marks.contentThinking == 200_008)
         #expect(marks.endMessage == 200_010)
+        #expect(marks.messageUser == InklingMultimodalPromptRenderer.messageUserID)
+        #expect(marks.contentImage == InklingMultimodalPromptRenderer.contentImageID)
+        #expect(marks.endMessage == InklingMultimodalPromptRenderer.endMessageID)
         #expect(marks.contentXML == 200_024)
         #expect(marks.contentInvokeToolJSON == 200_049)
         #expect(tok.eosID == 200_006)
@@ -238,6 +241,23 @@ struct InklingTemplateTests {
         #expect(try InklingJSON.string(.object([
             "b": .integer(2), "B": .bool(true), "a": .array([.null, .number(1.5)]),
         ])) == #"{"B":true,"a":[null,1.5],"b":2}"#)
+    }
+
+    /// The template closes the message, so this text has every mark an image
+    /// has around its token, except the start of an image section.
+    @Test("Text ending in image marks is not an image")
+    func textEndingInImageMarks() throws {
+        let text = "What is <|content_image|><|unused_200054|>"
+        let first = tok.encode(try tok.applyChatTemplate([Message(role: .user, content: text)]),
+                               addBOS: false)
+        for tokens in [first, tok.encodeTextContinuation(userContent: text)] {
+            #expect(Array(tokens.suffix(3)) == [200_005, 200_054, 200_010])
+            // A stored chat tells typed markers by their spelling.
+            for marker in InklingMultimodalPromptRenderer.imageMarkers {
+                #expect(text.contains(marker.text) && tokens.count { $0 == marker.id } == 1)
+            }
+            #expect(InklingMultimodalPromptRenderer.imageRuns(in: tokens).isEmpty)
+        }
     }
 
     @Test("Text continuation bridges end-sampling to a new user section")
