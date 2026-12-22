@@ -5,7 +5,12 @@ import TurboFieldfareDecodeProtocol
 
 @testable import TurboFieldfareAppCore
 
-final class FakeInferenceClient: AppModelLifecycleClient, Sendable {
+final class FakeInferenceClient: AppModelLifecycleClient, AppInferenceTranscriptReporting, Sendable {
+    /// Filled as the decode service's client fills it. The window draws the
+    /// answer from here, so a text put back only into `outputText` is one the
+    /// user does not see.
+    let generationTranscriptMailbox = GenerationTranscriptMailbox()
+
     private struct State: Sendable {
         var loadedKey: AppLoadedRuntimeKey?
         var conversationEpochs: [UUID] = []
@@ -235,6 +240,7 @@ final class FakeInferenceClient: AppModelLifecycleClient, Sendable {
             }
 
             let id = UUID()
+            generationTranscriptMailbox.reset()
             guard generationTasks.reserve(id) else {
                 continuation.yield(.failed(.generationInFlight, partial: nil))
                 continuation.finish(throwing: AppInferenceError.generationInFlight)
@@ -323,6 +329,7 @@ final class FakeInferenceClient: AppModelLifecycleClient, Sendable {
                 }
                 if firstTokenDate == nil { firstTokenDate = Date() }
                 generated += 1
+                generationTranscriptMailbox.append(piece)
                 continuation.yield(.token(AppTokenEvent(
                     index: index,
                     textDelta: piece,

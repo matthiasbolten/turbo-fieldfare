@@ -1463,6 +1463,15 @@ Bildgrenzen, Dispatch-Fehler, Stützstellen, Tests und dieser Abschnitt.
       Chat abgelehnt, fehlt im geladenen Chat nicht mehr der letzte
       Austausch. Kopieren aus einem gespeicherten Chat nimmt nicht mehr den
       letzten Austausch des geladenen mit.
+    - Mit laufendem Modell geprüft (22.12., `1d88fca`, M3 Max 48 GB,
+      macOS 26.7.3): Server und App mit allen drei Bildmodellen, CLI mit
+      Gemma und Qwen, Pack-Fehler an einer Kopie des Packs.
+      Bild-Chats aus der App setzen fort, auch mit getippten Bildmarken;
+      Kopien ohne Datensatz oder ohne Anfangsmarke sind gesperrt. Mit
+      ausgeschöpften Dateideskriptoren kommt HTTP 500, das nächste Bild
+      geht wieder. Dabei fiel auf, dass nach einem abgelehnten Senden im
+      geladenen Chat zwar die Frage wieder dastand, nicht aber die Antwort;
+      das ist behoben. Kopieren ist nur durch Tests geprüft.
     - `--score-tokens` lehnt `--image` ab, statt es zu ignorieren.
 
 ### Phase 6 – Validierung und Messung

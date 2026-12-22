@@ -3022,6 +3022,10 @@ public final class AppModel {
             outputPromptText = held.prompt
             outputImageAttachments = held.images
             outputText = held.answer
+            // The transcript draws the mailbox where there is one, also an
+            // empty one, so the answer has to be back in there as well.
+            generationTranscriptMailbox?.reset()
+            generationTranscriptMailbox?.append(held.answer)
             outputReasoningText = held.reasoning
         }
         return false

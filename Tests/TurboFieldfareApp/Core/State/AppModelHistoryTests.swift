@@ -2835,6 +2835,8 @@ extension AppModelHistoryTests {
         #expect(model.outputPromptText == "held")
         #expect(model.outputImageAttachments.isEmpty)
         #expect(model.outputResponsePlainText == heldAnswer)
+        // What the window draws, rather than what Copy takes.
+        #expect(client.generationTranscriptMailbox.completeText == heldAnswer)
         #expect(model.transcriptHistory.isEmpty)
         #expect(model.outputConversationPlainText == "You:\nheld\n\nAnswer:\n\(heldAnswer)")
     }
