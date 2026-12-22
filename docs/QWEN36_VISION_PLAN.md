@@ -1382,10 +1382,24 @@ Bildgrenzen, Dispatch-Fehler, Stützstellen, Tests und dieser Abschnitt.
     Folgefrage auf das Bild im Cache und neues Bild `vision_unavailable`,
     `/health` `missing`, `/v1/models` nur `text`; das zurückgelegte Pack
     bleibt bis zum Neustart aus, Textanfragen laufen weiter.
+  - App (22.12., `285c3ef`, `Scripts/build_app.sh`, eigener Datenordner,
+    Kontext 8K, 16 Slots, Standard-Sampling): Zebra-Bild 512×512 → „This is
+    a zebra.“; Folgefrage „Right.“ (cached 284 von 312). Nach „New Chat“ und
+    Wiederöffnen beschreibt die Antwort den Hintergrund richtig. Zwei Bilder
+    in einer Runde (512×512 und 512×256, 256 und 128 Token) werden in
+    Reihenfolge erkannt. Nach einem Neustart der App spielt sie alle drei
+    Bilder wieder ein und nennt Farbe und f-förmige Schalllöcher der Gitarre
+    (cached 801 von 846). Eine abgebrochene Antwort lässt ein Token übrig
+    (`needsReplay`); nach dem Wiederöffnen beginnt die nächste Runde damit
+    und antwortet.
+  - Die Antwort auf „more animal or background?“ zum breiten Bild war dort
+    falsch. Der Server gibt mit demselben Verlauf ohne Wiederherstellen
+    dieselbe falsche Aussage; nach dem Prozentsatz gefragt, nennt er an jeder
+    Bildposition 60–70 % und den richtigen Hintergrund. Das spricht für einen
+    Schätzfehler des Modells und gegen einen Fehler beim Einspielen.
 - Noch offen:
-  - Die App selbst (Bild senden, Verlauf schließen und wieder öffnen,
-    mehrere Bildrunden) ist nur auf Dokument- und Protokollebene getestet,
-    nicht in der laufenden App.
+  - Eine Bildrunde direkt nach einer abgebrochenen Antwort ist nur im
+    Dokumenttest geprüft, nicht in der laufenden App.
   - Austausch und Abschneiden des Packs sind nur an `VisionPackWatch` mit
     kleinen Testdateien geprüft, das Löschen im Betrieb auch am echten
     Server mit `on-demand`, nicht mit `keep-ready`. Ein Austausch genau
