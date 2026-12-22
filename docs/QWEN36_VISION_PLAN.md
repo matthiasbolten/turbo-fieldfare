@@ -1499,18 +1499,43 @@ Kontext 4096 (Qualität 8192), `--temperature 0`.
   mit Bild (134 Token) und Inkling mit Bild (160 Token) geben denselben Text
   aus; Qwen 3.6 mit Text ebenso (200 Token), und seine Logits über
   280 Token sind bitgleich.
-- **End-to-End-Referenz** (Abschnitt 6, Punkt 3; ohne Installation
-  gelesen): `mlx-vlm` 0.8.6 enthält `qwen3_5_moe`, setzt die Tower-Features
-  in die Embeddings ein und berechnet 3D-Positionen und Δ über
-  `get_rope_index`. Es verlangt `mlx` ≥ 0.32.4 und `transformers` ≥ 5.14.0.
-  Ein Vergleich braucht das vollständige `Qwen3.6-35B-A3B-4bit` (rund
-  20 GB). Noch nicht entschieden.
+- **End-to-End-Referenz** (Abschnitt 6, Punkt 3): Vergleich mit `mlx-vlm`
+  0.8.5 (`mlx` 0.32.5, `transformers` 5.27.1, `torch` 2.15.0) und dem
+  vollständigen `mlx-community/Qwen3.6-35B-A3B-4bit`, Revision `38740b8`,
+  Prüfsummen geprüft.
+  - **Weg:** Die Referenz antwortet greedy (100–128 Token), danach bewerten
+    beide Seiten dieselben Token. `--score-tokens` nimmt keine Bilder an;
+    unsere Logits stammen deshalb aus einem Messbuild von `3a15c0f` mit
+    demselben Prefill- und Decode-Weg. Acht Fälle: fünf mit einem Bild,
+    Eule/Violine im Vergleich, ein Verlauf mit zwei Bildern, einmal nur Text.
+  - **Prompt:** Token-IDs in allen acht Fällen gleich.
+  - **Logits** (996 Antwort-Positionen, KL in Nat gegen die Referenz in
+    FP32):
+
+    | Pfad | KL Mittel | KL Median | KL p99 | Top-1 |
+    | --- | --- | --- | --- | --- |
+    | TurboFieldfare | 0,0022 | 0,00002 | 0,032 | 98,59 % |
+    | `mlx-vlm` BF16 | 0,0033 | 0,00006 | 0,044 | 98,69 % |
+
+    Mit Bild ist die Abweichung größer als im Textfall (0,0003), bei
+    `mlx-vlm` BF16 ebenso (0,0015). Eule/Violine und der Verlauf lagen als
+    JPEG bei 0,0057 und 0,0039, mit denselben Pixeln als PNG bei 0,0015 und
+    0,0013: Der Rest ist der JPEG-Dekoder.
+  - **Gegenprobe:** Gegen absichtlich falsche Referenzen steigt die KL über
+    die sieben Bildfälle (868 Positionen, JPEG-Paare als PNG) von 0,0015 auf
+    0,0041 (Höhe und Breite vertauscht), 0,0047 (Δ in der Antwort fehlt) und
+    0,0082 (reine Textpositionen). In jedem einzelnen Fall liegt unser
+    Runner der richtigen Variante am nächsten.
+  - Auch die Referenz erkennt die beiden Marsbilder nicht. Das ist also eine
+    Grenze des Modells, kein Fehler im Bildweg.
+  - Nicht verglichen: die Logits innerhalb des Prompts und Bilder über
+    1.024 Token, die die Referenz weniger stark verkleinert.
 - **Testsuite** (`Scripts/test.sh`, in drei Teilen nebeneinander, nur einer
   mit Modell): Kern 873, App 665, Server 208, Repack 164, Decode-Service 48,
   Format 39 und 3 grün. In MacPresentation (408) scheitern wie bisher nur
   die drei von der Systemsprache abhängigen Tests.
-- **Noch offen:** ein End-to-End-Vergleich mit einem Referenzmodell und eine
-  Messung mit Bild auf einem Mac mit 8 GB RAM (mindestens M2).
+- **Noch offen:** eine Messung mit Bild auf einem Mac mit 8 GB RAM
+  (mindestens M2).
 
 ## 4. Risiken
 
@@ -1583,6 +1608,7 @@ Rastertransport kommen neu hinzu.
    unterstützt, wird zuerst ohne Installation geprüft. Das Ergebnis wird vor
    Phase 6 vorgelegt; erst dann fällt die Entscheidung über eine
    Installation. Bis dahin genügen Tower-Referenz und Hybridmodell.
+   Am 22.12. freigegeben und durchgeführt; Ergebnis unter Phase 6.
 4. **Branch:** lokaler Branch `qwen36-vision`, abgezweigt von
    `inkling2-vision`; Push in den eigenen Fork nur auf Ansage.
 
