@@ -1441,6 +1441,77 @@ Bildgrenzen, Dispatch-Fehler, Stützstellen, Tests und dieser Abschnitt.
 - Ganze Testsuite; Gemma und Inkling mit Bild unverändert, Qwen 3.6 mit
   Text unverändert.
 
+**Stand (22.12., gemessen):** M3 Max 48 GB, macOS 26.7.3, Swift 6.4.4,
+Release-Build von `73a6651` (Quellcode wie `285c3ef`), Qwen 3.6, 16 Slots,
+Kontext 4096 (Qualität 8192), `--temperature 0`.
+
+- **Bilder (Server):**
+  - Tabelle 900×640 als Markdown, dazu Datum, Kennung und eine Zeile in
+    18 px: fehlerfrei. Folgefrage richtig, cached 749 von 782.
+  - Bildschirmfoto 1280×800 mit Code in 18 px und Statuszeile in 13 px:
+    Zeichen für Zeichen richtig, nur eine Leerzeile fehlt.
+  - Balkendiagramm: Farben, Jahre und Reihenfolge richtig.
+  - Eule und Cello im Vergleich, Folgefrage (cached 628 von 659), drittes
+    Bild als Fortsetzung (670 von 953), Aufzählung aller drei (972 von 999):
+    richtig.
+  - `natural-square.png` und `natural-panorama.jpg` (Marsoberfläche):
+    Struktur und Farbe stimmen, das Motiv wird für getrockneten Schlamm
+    beziehungsweise behauenen Stein gehalten. Inkling nennt beim ersten Bild
+    den Mars.
+  - Wiederöffnen in der App: siehe Phase 5.
+- **Zeit** (Netzbetrieb, frischer Prozess, ein Vorlauf, dann drei
+  Durchgänge; Spanne):
+
+  | Bild | Bild-Token | Encode | Prefill (Token) | Decode |
+  | --- | --- | --- | --- | --- |
+  | 256×256 | 64 | 0,17–0,52 s | 7,3–7,7 s (82) | 32,6–33,5 tok/s |
+  | 512×512 | 256 | 0,49 s | 8,4–8,8 s (274) | 33,2–33,9 tok/s |
+  | 768×768 | 576 | 1,52 s | 10,2–10,5 s (594) | 33,4–33,8 tok/s |
+  | 1024×1024 | 1.024 | 4,00–4,07 s | 13,1–13,3 s (1.042) | 32,8–33,7 tok/s |
+  | 4000×3000 | 972 | 3,90–3,92 s | 12,8–14,5 s (990) | 32,0–32,9 tok/s |
+  | nur Text | – | – | 12,5–12,6 s (1.032) | 31,7–32,3 tok/s |
+
+  Der erste Prefill eines Prozesses enthält rund 7 s, die nicht von der
+  Token-Zahl abhängen. Der Tower wächst wie in Risiko 9 erwartet stärker als
+  linear. Bei 1.024 Token braucht er knapp ein Drittel der Prefill-Zeit;
+  ohne die 7 s, also in einem laufenden Prozess, wären es rund zwei Drittel
+  (abgeleitet, nicht eigens gemessen).
+- **Speicherspitze** (`/usr/bin/time -l`, je ein Lauf, Akkubetrieb,
+  Messbuild): nur Text 1.674–1.676 MiB Footprint; mit Bild 1.678 (64 Token),
+  1.681 (256), 1.704 (576), 1.702 (1.024) und 1.790 MiB (12 Megapixel).
+  `keep-ready` ändert die Spitze bei einem Bild nicht (1.700 MiB). Das Pack
+  (855 MiB auf der Platte) ist eingeblendet und zählt nicht zum Footprint;
+  auf 8 GB RAM ist das nicht gemessen.
+- **Experten-I/O** (Messbuild mit Zähler in einer Quellkopie; gelesene
+  Bytes im Prefill, Bild-Prompt 1.042 Token gegen Text 1.032 Token):
+
+  | Chunk | mit Bild | nur Text | Mehr |
+  | --- | --- | --- | --- |
+  | 64 | 152,3 GB | 109,6 GB | 39 % |
+  | 128 (Vorgabe) | 94,8 GB | 69,0 GB | 37 % |
+  | 256 | 56,5 GB | 42,1 GB | 34 % |
+
+  Bilder erzeugen keine zusätzlichen Chunks, weil der Prefill sie teilen
+  darf. Das Mehr entsteht durch den Inhalt: Bild-Token verteilen sich auf
+  mehr Experten. Die Bytes sind `pread`-Aufrufe; auf diesem Mac kommen sie
+  überwiegend aus dem Seitencache, auf 8 GB eher von der SSD.
+- **Unverändert gegenüber `a83b04d`** (vor Phase 0, eigener Build): Gemma
+  mit Bild (134 Token) und Inkling mit Bild (160 Token) geben denselben Text
+  aus; Qwen 3.6 mit Text ebenso (200 Token), und seine Logits über
+  280 Token sind bitgleich.
+- **End-to-End-Referenz** (Abschnitt 6, Punkt 3; ohne Installation
+  gelesen): `mlx-vlm` 0.8.6 enthält `qwen3_5_moe`, setzt die Tower-Features
+  in die Embeddings ein und berechnet 3D-Positionen und Δ über
+  `get_rope_index`. Es verlangt `mlx` ≥ 0.32.4 und `transformers` ≥ 5.14.0.
+  Ein Vergleich braucht das vollständige `Qwen3.6-35B-A3B-4bit` (rund
+  20 GB). Noch nicht entschieden.
+- **Testsuite** (`Scripts/test.sh`, in drei Teilen nebeneinander, nur einer
+  mit Modell): Kern 873, App 665, Server 208, Repack 164, Decode-Service 48,
+  Format 39 und 3 grün. In MacPresentation (408) scheitern wie bisher nur
+  die drei von der Systemsprache abhängigen Tests.
+- **Noch offen:** ein End-to-End-Vergleich mit einem Referenzmodell und eine
+  Messung mit Bild auf einem Mac mit 8 GB RAM (mindestens M2).
+
 ## 4. Risiken
 
 1. **Δ über alle Fortsetzungswege:** Server-Cache, App, Wiedereinspielen,
