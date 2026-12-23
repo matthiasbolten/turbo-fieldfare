@@ -64,7 +64,8 @@ model load.
 
 - **Turns.** Chat and HTTP requests run one after another. A chat message is
   always accepted and runs next, but it does not interrupt a request that is
-  running; the status bar then shows **Waiting for server request**. The queue
+  running; the status bar then shows **Waiting for server request**. Reopening a
+  saved chat and the message sent to it count as one turn. The queue
   size counts HTTP requests only. The next one gets status 429 and
   `queue_full`, as with the separate server.
 - **Stop.** The stop button ends the chat turn, never an HTTP request. A client
@@ -77,6 +78,10 @@ model load.
   open requests. The server needs a model loaded with sampling available. If
   the model was loaded for temperature 0 before you turned the server on, the
   app asks for a reload.
+- **Images** need at least 16 expert-cache slots on Gemma 4 and Qwen 3.6. With
+  fewer, the server refuses them and still answers text requests.
+- **Turning it off.** If the model process does not confirm that the server
+  ended, the app closes that process, and the model has to be loaded again.
 - **Port in use.** If another program holds the port, for example a separate
   `TurboFieldfareServer`, the section says so and offers **Try Again**.
 
@@ -413,7 +418,8 @@ after a streamed response has started, so with `"stream": true` this error
 arrives as an event under HTTP 200, followed by `[DONE]`; without streaming it
 is HTTP 400. Files the OS leaves in the folder, such as `.DS_Store`, do not
 count. `GET /health` reports the same state under `vision`, as `ready`,
-`missing`, `invalid`, or `unsupported`.
+`missing`, `invalid`, `unsupported`, or `too-few-cache-slots`. The last means
+the model runs with fewer than the 16 expert-cache slots images need.
 `unsupported` means the image tower cannot run on this Mac; it requires M2 or
 newer. Text requests remain available.
 

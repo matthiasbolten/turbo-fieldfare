@@ -35,6 +35,9 @@ actor LocalServerHost {
     /// One start, stop or model change at a time, in order of arrival.
     private var isChanging = false
     private var changeWaiters: [CheckedContinuation<Void, Never>] = []
+    private var activity = ServerActivity()
+    /// Reports again while a request runs, for the memory figure.
+    private var memoryReports: Task<Void, Never>?
 
     init(client: RealInferenceClient, writer: DecodeEventWriter) {
         self.client = client
@@ -149,9 +152,28 @@ actor LocalServerHost {
     }
 
     private func report(_ activity: ServerActivity) {
-        guard let running else { return }
+        self.activity = activity
+        sendStatus()
+        guard activity.isGenerating else {
+            memoryReports?.cancel()
+            memoryReports = nil
+            return
+        }
+        guard memoryReports == nil else { return }
+        memoryReports = Task { [weak self] in
+            while true {
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                await self?.sendStatus()
+            }
+        }
+    }
+
+    private func sendStatus() {
+        guard let running, !Task.isCancelled else { return }
         try? writer.write(DecodeServiceEvent(
             kind: .serverStatus, generationID: running.id,
+            currentMemoryBytes: AppMemorySampler().sample(),
+            visionTowerMappedBytes: client.currentVisionTowerBytes,
             serverIsGenerating: activity.isGenerating, serverQueued: activity.queued))
     }
 

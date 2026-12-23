@@ -153,6 +153,36 @@ struct LocalServerRealModelTests {
         #expect(try await waiting.0 == 200)
         #expect(order.withLock { $0 } == ["http 1", "chat", "http 2"])
 
+        // A saved chat is restored and then sent to. A request that waits runs
+        // after both, so the restored KV is still there for the turn.
+        let saved = UUID()
+        let kept = try await chat(client, first, epoch: saved, turn: 0)
+        let record = try #require(kept.end)
+        order.withLock { $0 = [] }
+        async let before = { let r = try await ask("Count from 1 to 100.", maxNew: 100); done("http 1"); return r }()
+        try await waitFor("generating") { $0.isGenerating }
+        async let behind = { let r = try await ask("Say hello.", maxNew: 8); done("http 2"); return r }()
+        try await waitFor("queued") { $0.queued == 1 }
+        let restored = UUID()
+        _ = try await client.restoreConversation(
+            AppConversationLineage(
+                tokenIDs: (record.promptTokenIDs ?? []) + (record.generatedTokenIDs ?? []),
+                boundaryTokenIDs: record.boundaryTokenIDs ?? [],
+                boundaryNeedsReplay: record.boundaryNeedsReplay ?? false, committedTurns: 1),
+            epoch: restored, options: Self.options, maxContextTokens: 4_096,
+            onPrefillProgress: { _, _ in })
+        // As long as the app may take between the two.
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(activity.withLock { $0 } == AppServerActivity(isGenerating: false, queued: 1))
+        let resumed = try await chat(client, second, epoch: restored, turn: 1)
+        done("chat")
+        #expect(resumed.text.contains("Zanzibar"))
+        #expect((resumed.end?.cachedPromptTokens ?? 0) > 0, "the chat was replayed twice")
+        #expect(try await before.0 == 200)
+        #expect(try await behind.0 == 200)
+        #expect(order.withLock { $0 } == ["http 1", "chat", "http 2"])
+        #expect((client.currentInferenceMemoryBytes ?? 0) > 0)
+
         // Stopping a chat that waits ends the wait, not the request.
         async let undisturbed = ask("Count from 1 to 100.", maxNew: 150)
         try await waitFor("generating") { $0.isGenerating }
@@ -212,7 +242,7 @@ struct LocalServerRealModelTests {
         #expect(try await get("/health").0 == 200)
 
         // Off, a reload during a request, and an unload each free the port.
-        await client.stopServer()
+        try await client.stopServer()
         await #expect(throws: URLError.self) { _ = try await get("/health") }
         _ = try await client.startServer(port: Self.port, queueLimit: 1)
         let interrupted = Task { try await ask("Count from 1 to 500.", maxNew: 800) }
@@ -224,6 +254,32 @@ struct LocalServerRealModelTests {
         #expect(try await ask("Say hello.", maxNew: 8).0 == 200)
         await client.unload()
         await #expect(throws: URLError.self) { _ = try await get("/health") }
+    }
+
+    /// Images need 16 slots. With 8 the server says so before it reads one.
+    @Test(.enabled(if: FileManager.default.fileExists(
+            atPath: "scratch/gemma4.vision.gturbo/manifest.json")),
+          .timeLimit(.minutes(5)))
+    func withEightSlotsImagesAreRefusedAndTextIsServed() async throws {
+        let data = FileManager.default.temporaryDirectory
+            .appendingPathComponent("local-server-smoke-\(UUID())", isDirectory: true)
+        try FileManager.default.createDirectory(at: data, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: data) }
+        let client = DecodeServiceInferenceClient(
+            serviceURL: LocalServerSmoke.service.standardizedFileURL, appDataDirectory: data)
+        defer { client.shutdownForTermination() }
+        try await client.ensureLoaded(
+            modelDirectory: LocalServerSmoke.model.standardizedFileURL, maxContextTokens: 4_096,
+            options: AppRuntimeOptions(expertCacheSlots: 8, prefillEnabled: false),
+            forceLogitsHead: true, onState: { _ in })
+        _ = try await client.startServer(port: Self.port, queueLimit: 1)
+        #expect(try await get("/health").1.contains("too-few-cache-slots"))
+        let (status, body) = try await ask(
+            "What is this?", maxNew: 8,
+            imageAt: URL(fileURLWithPath: "docs/assets/turbofieldfare-logo-rounded.png"))
+        #expect(status == 400)
+        #expect(body.contains("16 expert-cache slots"))
+        #expect(try await ask("Say hello.", maxNew: 4).0 == 200)
     }
 
     /// A replay without the image's features would answer as though the image

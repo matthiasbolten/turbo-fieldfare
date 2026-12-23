@@ -117,4 +117,19 @@ import Testing
         #expect(parsed.json == source)
         #expect(parsed.stagedImages.isEmpty)
     }
+
+    @Test func tooFewSlotsRefuseAnImageBeforeItIsStagedAndSayWhatHelps() throws {
+        let source = Data(#"{"model":"m","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,YWJj"}}]}]}"#.utf8)
+        let parser = StreamingChatRequestBody(
+            visionCapability: ServerModelSession.tooFewSlotsCapability)
+        var buffer = ByteBuffer(bytes: source)
+        do {
+            try parser.feed(&buffer)
+            _ = try parser.finish()
+            Issue.record("the image was accepted")
+        } catch ServerRequestError.invalid(let message, _, let code) {
+            #expect(code == "vision_unavailable")
+            #expect(message.contains("16 expert-cache slots"))
+        }
+    }
 }

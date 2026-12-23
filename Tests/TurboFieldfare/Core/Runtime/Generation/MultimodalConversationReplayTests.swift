@@ -53,6 +53,56 @@ import Testing
         }
     }
 
+    /// The same, able to prefill in chunks.
+    final class ChunkedStubRunner: ForwardRunner, ChunkedPrefillRunner, Sendable {
+        let base: StubRunner
+        init(_ base: StubRunner) { self.base = base }
+        var maxContext: Int { base.maxContext }
+        var counters: ForwardRunnerCounters { base.counters }
+        var continuationPosition: Int { base.continuationPosition }
+        func prepareForContinuation(expectedPosition: Int) throws {
+            try base.prepareForContinuation(expectedPosition: expectedPosition)
+        }
+        func reset() { base.reset() }
+        func produce(token: Int32, position: Int, into logits: MTLBuffer) async throws {
+            try await base.produce(token: token, position: position, into: logits)
+        }
+        func prefillChunked(tokens: ArraySlice<Int32>, startPosition: Int,
+                            outputMode: PrefillOutputMode, config: PrefillRuntimeConfig,
+                            into logits: MTLBuffer,
+                            onProgress: (Int) -> Void) async throws -> PrefillResult {
+            for (offset, token) in tokens.enumerated() {
+                try await produce(token: token, position: startPosition + offset, into: logits)
+            }
+            onProgress(tokens.count)
+            return PrefillResult(newPosition: startPosition + tokens.count, seed: .logitsWritten)
+        }
+    }
+
+    /// With prefill off, only the replay after an HTTP request runs in chunks,
+    /// and the result says so.
+    @Test func theResultNamesThePrefillThatRan() async throws {
+        let toy = try Qwen4Toy.build(seed: 0x0A4E_0003)
+        defer { try? FileManager.default.removeItem(at: toy.root) }
+        let ctx = try MetalContext()
+        nonisolated(unsafe) let model = try Model.load(directoryURL: toy.model, device: ctx.device, expecting: toy.arch)
+        let tokenizer = try await GFTokenizer.load(from: ChatMLTemplateTests.fixtureFolder()).adapted(to: .qwen4)
+        let vocab = 248_320
+        let conversation = MultimodalConversation(
+            model: model, context: ctx, tokenizer: tokenizer,
+            runner: ChunkedStubRunner(StubRunner(answer: tokenizer.endOfTurnID, vocab: vocab)),
+            scratch: try RawCompletionScratch(context: ctx, vocab: vocab, logitSoftcap: 0),
+            maxContext: 4_096)
+        var modes: [PrefillRuntimeConfig.Mode] = []
+        for text in ["one", "two", "three"] {
+            if text == "two" { await conversation.surrenderKV() }
+            modes.append(try await conversation.send(
+                parts: [.text(text)], config: GenerationConfig(maxNewTokens: 4, temperature: 0),
+                prefillConfig: .off).prefillMode)
+        }
+        #expect(modes == [.off, .chunked, .off])
+    }
+
     @Test(arguments: [0, 1]) func aFailedFirstStepIsReplayed(turnsBefore: Int) async throws {
         let toy = try Qwen4Toy.build(seed: 0x0A4E_0001)
         defer { try? FileManager.default.removeItem(at: toy.root) }

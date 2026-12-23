@@ -5,7 +5,12 @@ import Testing
 
 /// A lifecycle client that can also serve.
 private final class ServingClient: AppModelLifecycleClient, AppServerControlling,
-    @unchecked Sendable {
+    AppInferenceMemoryReporting, @unchecked Sendable {
+    let memory = Mutex<UInt64?>(nil)
+    var currentInferenceMemoryBytes: UInt64? { memory.withLock { $0 } }
+    let stopFailure = Mutex<AppInferenceError?>(nil)
+    /// Leaves a start unanswered until it is cancelled or the test ends it.
+    let startHangs = Mutex(false)
     let lifecycle = MockLifecycleInferenceClient()
     let calls = Mutex<[String]>([])
     let failure = Mutex<AppInferenceError?>(nil)
@@ -13,10 +18,14 @@ private final class ServingClient: AppModelLifecycleClient, AppServerControlling
 
     func startServer(port: Int, queueLimit: Int) async throws -> AppServerEndpoint {
         calls.withLock { $0.append("start \(port) \(queueLimit)") }
+        while startHangs.withLock({ $0 }) { try? await Task.sleep(for: .milliseconds(5)) }
         if let error = failure.withLock({ $0 }) { throw error }
         return AppServerEndpoint(port: port, modelID: "mock")
     }
-    func stopServer() async { calls.withLock { $0.append("stop") } }
+    func stopServer() async throws {
+        calls.withLock { $0.append("stop") }
+        if let error = stopFailure.withLock({ $0 }) { throw error }
+    }
     func observeServer(_ handler: @escaping @Sendable (AppServerNotification) -> Void) {
         observer.withLock { $0 = handler }
     }
@@ -153,6 +162,53 @@ private final class ServingClient: AppModelLifecycleClient, AppServerControlling
         #expect(!model.loadState.isReady)
         #expect(model.serverActivity == AppServerActivity())
         #expect(model.error != nil)
+    }
+
+    /// The process with the model died, not only a server that would not open.
+    /// Either the notification or the failed start can be first.
+    @Test(arguments: [false, true])
+    func aServiceLostWhileStartingNeedsTheModelAgain(notified: Bool) async throws {
+        let client = ServingClient()
+        let (model, directory) = try makeModel(client)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        client.startHangs.withLock { $0 = true }
+        model.setServerEnabled(true)
+        model.loadModel()
+        await wait(model) { $0.serverState == .starting }
+        client.failure.withLock { $0 = .connectionLost("gone") }
+        if notified { client.notify(.connectionLost("gone")) }
+        else { client.startHangs.withLock { $0 = false } }
+        await wait(model) { $0.serverState == .waitingForModel }
+        #expect(!model.loadState.isReady)
+        #expect(model.error != nil)
+        client.startHangs.withLock { $0 = false }
+    }
+
+    /// "Off" is a promise that the port is closed.
+    @Test func aStopWithoutConfirmationIsALostService() async throws {
+        let client = ServingClient()
+        let (model, directory) = try makeModel(client)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        model.setServerEnabled(true)
+        model.loadModel()
+        await wait(model) { $0.serverState.endpoint != nil }
+        client.stopFailure.withLock { $0 = .connectionLost("no answer") }
+        model.setServerEnabled(false)
+        await wait(model) { $0.serverState == .off }
+        #expect(!model.loadState.isReady)
+        #expect(model.error != nil)
+    }
+
+    @Test func requestsRefreshTheMemoryFigure() async throws {
+        let client = ServingClient()
+        let (model, directory) = try makeModel(client)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        model.setServerEnabled(true)
+        model.loadModel()
+        await wait(model) { $0.serverState.endpoint != nil }
+        client.memory.withLock { $0 = 987_654 }
+        client.notify(.activity(AppServerActivity(isGenerating: true, queued: 0)))
+        await wait(model) { $0.liveMemoryBytes == 987_654 }
     }
 
     @Test func aClientThatCannotServeOffersNothing() throws {

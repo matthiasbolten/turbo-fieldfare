@@ -72,10 +72,10 @@ enum DecodeServiceError: Error, CustomStringConvertible {
                     case .load: loadInFlight.enqueueLoad()
                     case .generate(let request): chatTurns.enqueue(request.generationID)
                     case .cancel:
-                        if chatTurns.cancel() { client.stop() }
+                        chatTurns.cancel { client.stop() }
                         loadInFlight.cancel()
                     case .cancelGeneration(let id):
-                        if chatTurns.cancel(id) { client.stop() }
+                        chatTurns.cancel(id) { client.stop() }
                     // Not queued: the command loop waits for a whole chat turn.
                     case .startHTTPServer(let request):
                         localServer.start(request)
@@ -94,7 +94,7 @@ enum DecodeServiceError: Error, CustomStringConvertible {
             // The app is gone or going. The server lives as long as it does,
             // and nothing may keep the loop waiting behind an HTTP request.
             localServer.stop(nil)
-            _ = chatTurns.cancel()
+            chatTurns.cancel {}
         }
         input.name = "TurboFieldfare.DecodeService.Input"
         input.qualityOfService = .userInitiated
@@ -103,7 +103,14 @@ enum DecodeServiceError: Error, CustomStringConvertible {
         var modelDirectory: URL?
         var loadedOptions: DecodeRuntimeOptions?
         var conversation = DecodeConversationGate()
-        while let command = await nextCommand(commands) {
+        // A restore keeps the model for the turn it was made for. After any
+        // other command that turn has had its chance, however it ended.
+        var restoredLast = false
+        while true {
+            if !restoredLast { await localServer.coordinator.endHold() }
+            guard let command = await nextCommand(commands) else { break }
+            if case .restoreConversation = command { restoredLast = true }
+            else { restoredLast = false }
             switch command {
             case .load(let request):
                 let directory = URL(fileURLWithPath: request.modelPath)
@@ -232,7 +239,7 @@ enum DecodeServiceError: Error, CustomStringConvertible {
                     let tokens = try await localServer.coordinator.run(priority: .interactive) {
                         waiting.cancel()
                         await localServer.chatWillUseKV()
-                        return try await client.restoreConversation(
+                        let tokens = try await client.restoreConversation(
                             lineage, epoch: request.epoch, options: options,
                             maxContextTokens: request.maxContextTokens
                         ) { done, total in
@@ -245,6 +252,11 @@ enum DecodeServiceError: Error, CustomStringConvertible {
                                 writeFailure.withLock { $0 = $0 ?? error }
                             }
                         }
+                        // The app restores a chat in order to send a message to
+                        // it. A request running in between would take the KV and
+                        // make that turn replay the chat a second time.
+                        await localServer.coordinator.holdForInteractive(limit: .seconds(10))
+                        return tokens
                     }
                     if let error = writeFailure.withLock({ $0 }) { throw error }
                     conversation.restore(to: request.epoch,
@@ -352,9 +364,6 @@ enum DecodeServiceError: Error, CustomStringConvertible {
                     let options = try appRuntimeOptions(request.runtimeOptions)
                     let continues = isConversationTurn
                     let stream: @Sendable () async throws -> Void = {
-                        guard chatTurns.start(request.generationID) else {
-                            throw CancellationError()
-                        }
                         await localServer.chatWillUseKV()
                         // The conversation already in the KV is what the image
                         // budget has to fit around; reserving zero admits an
@@ -380,7 +389,10 @@ enum DecodeServiceError: Error, CustomStringConvertible {
                             continuesConversation: continues,
                             conversationTokens: continues ? carried : 0,
                             reasoningEffort: request.reasoningEffort)
-                        for try await event in client.generate(generation) {
+                        guard let events = chatTurns.start(request.generationID, {
+                            client.generate(generation)
+                        }) else { throw CancellationError() }
+                        for try await event in events {
                             outbox.publish(event)
                         }
                     }

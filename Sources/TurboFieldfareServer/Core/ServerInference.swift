@@ -335,6 +335,8 @@ public actor ServerCoordinator {
     private var active: Bool { activePriority != nil }
     private var waiters: [Waiter] = []
     private var shuttingDown = false
+    /// Set while the model is kept free for the next interactive turn.
+    private var hold: UUID?
 
     /// `onActivity` runs on this actor with every change of the HTTP side, so
     /// it must not block.
@@ -350,6 +352,26 @@ public actor ServerCoordinator {
     public var activity: ServerActivity {
         ServerActivity(isGenerating: activePriority == .request,
                        queued: waiters.count { $0.priority == .request })
+    }
+
+    /// Keeps HTTP requests waiting until the next interactive turn has begun.
+    /// For the owner of an interactive turn whose work goes on in a second one:
+    /// without it, a request would run between the two. Ends by itself after
+    /// `limit`, so a second turn that never comes cannot block the server.
+    public func holdForInteractive(limit: Duration) {
+        let id = UUID()
+        hold = id
+        Task {
+            try? await Task.sleep(for: limit)
+            if self.hold == id { self.endHold() }
+        }
+    }
+
+    /// The second turn will not come.
+    public func endHold() {
+        guard hold != nil else { return }
+        hold = nil
+        if !active { grantNext() }
     }
 
     private func reportActivity() {
@@ -380,7 +402,13 @@ public actor ServerCoordinator {
         try Task.checkCancellation()
         guard !shuttingDown else { throw CancellationError() }
         if priority == .request {
-            guard admittedCount <= queueLimit else { throw ServerRequestError.queueFull }
+            // One more than may wait, for the request that runs. None runs while
+            // the chat has the model, so then the extra one is refused here,
+            // before its prompt is prepared.
+            let running = activePriority == .interactive || hold != nil ? 0 : 1
+            guard admittedCount < queueLimit + running else {
+                throw ServerRequestError.queueFull
+            }
             admittedCount += 1
         }
         defer { if priority == .request { admittedCount -= 1 } }
@@ -396,8 +424,9 @@ public actor ServerCoordinator {
                          onQueued: @escaping @Sendable () -> Void) async throws {
         try Task.checkCancellation()
         guard !shuttingDown else { throw CancellationError() }
-        if !active {
+        if !active, priority == .interactive || hold == nil {
             activePriority = priority
+            if priority == .interactive { hold = nil }
             reportActivity()
             return
         }
@@ -436,10 +465,15 @@ public actor ServerCoordinator {
     }
 
     private func release() {
-        if waiters.isEmpty {
-            activePriority = nil
-        } else {
-            let next = waiters.removeFirst()
+        activePriority = nil
+        grantNext()
+    }
+
+    /// Chats are at the front, so a hold only ever keeps requests back.
+    private func grantNext() {
+        if let next = waiters.first, next.priority == .interactive || hold == nil {
+            waiters.removeFirst()
+            if next.priority == .interactive { hold = nil }
             activePriority = next.priority
             next.continuation.resume()
         }
@@ -780,7 +814,8 @@ public actor ServerModelSession: ServerInferenceBackend {
             visionRuntime = nil
             visionCapability = "missing"
         }
-        let visionWatch = VisionPackWatch(capability: visionCapability,
+        let visionWatch = VisionPackWatch(capability: slotCheckedCapability(
+                                            visionCapability, model: model, runner: runner),
                                           packURL: resolvedVisionPackURL,
                                           baseline: packBeforeOpen)
         return ServerModelSession(context: context,
@@ -844,7 +879,9 @@ public actor ServerModelSession: ServerInferenceBackend {
         } else {
             capability = "missing"
         }
-        let watch = VisionPackWatch(capability: capability, packURL: shared.visionPackURL,
+        let watch = VisionPackWatch(capability: slotCheckedCapability(
+                                        capability, model: shared.model, runner: shared.runner),
+                                    packURL: shared.visionPackURL,
                                     baseline: shared.visionPackBaseline?.inspection)
         let maxContext = shared.runner.maxContext
         return ServerModelSession(
@@ -856,7 +893,7 @@ public actor ServerModelSession: ServerInferenceBackend {
             promptCacheDomain: try promptCacheDomain(
                 model: shared.model, runtime: shared.configuration, maxContext: maxContext,
                 templateURL: try chatTemplateURL(forModelDirectory: shared.modelDirectory)),
-            visionRuntime: capability == "ready" ? shared.visionRuntime : nil,
+            visionRuntime: watch.lastKnown == "ready" ? shared.visionRuntime : nil,
             visionCapability: watch.lastKnown,
             visionWatch: watch,
             visionResidencyPolicy: shared.visionResidencyPolicy)
@@ -866,6 +903,25 @@ public actor ServerModelSession: ServerInferenceBackend {
     /// write the KV. The next request prefills its whole prompt.
     public func releaseKV() {
         promptCache.invalidate()
+    }
+
+    static let tooFewSlotsCapability = "too-few-cache-slots"
+
+    /// Images only run under chunked prefill, which `RealForwardRunner` refuses
+    /// below its slot minimum, and only after the image was encoded.
+    static func slotCheckedCapability(_ capability: String, model: Model,
+                                      runner: any ForwardRunner) -> String {
+        slotCheckedCapability(
+            capability, slots: model.routedExpertCacheSlotCount(layer: 0),
+            runnerNeedsMinimum: runner is RealForwardRunner)
+    }
+
+    static func slotCheckedCapability(_ capability: String, slots: Int?,
+                                      runnerNeedsMinimum: Bool) -> String {
+        guard capability == "ready", runnerNeedsMinimum, let slots,
+              slots < RuntimeConfiguration.minimumExpertCacheSlotsForChunkedPrefill
+        else { return capability }
+        return tooFewSlotsCapability
     }
 
     static func hardwareVisionCapability(

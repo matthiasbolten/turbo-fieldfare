@@ -36,12 +36,15 @@ final class ChatTurnCancellation: @unchecked Sendable {
         if isWithdrawn { task.cancel() }
     }
 
-    /// The turn has the model. False when it was withdrawn before.
-    func start(_ id: UUID) -> Bool {
+    /// The turn has the model. Nil when it was withdrawn before. `run` hands
+    /// it to the runtime under the lock, so there is no moment in which a stop
+    /// finds the turn neither waiting here nor known to the runtime.
+    func start<T>(_ id: UUID, _ run: () -> T) -> T? {
         lock.withLock {
-            if case .withdrawn = turns[id] { return false }
+            if case .withdrawn = turns[id] { return nil }
+            let started = run()
             turns[id] = .running
-            return true
+            return started
         }
     }
 
@@ -49,10 +52,11 @@ final class ChatTurnCancellation: @unchecked Sendable {
         lock.withLock { turns[id] = nil }
     }
 
-    /// Stops the turn, or every turn when `id` is nil. Returns true when one of
-    /// them is running, which only the runtime can stop.
-    func cancel(_ id: UUID? = nil) -> Bool {
-        let (tasks, isRunning) = lock.withLock { () -> ([Task<Void, Never>], Bool) in
+    /// Stops the turn, or every turn when `id` is nil. `stopRunning` is called
+    /// when one of them is running, which only the runtime can stop. Under the
+    /// lock, so it cannot reach a turn that starts after this one.
+    func cancel(_ id: UUID? = nil, stopRunning: () -> Void) {
+        let tasks = lock.withLock { () -> [Task<Void, Never>] in
             var tasks: [Task<Void, Never>] = []
             var isRunning = false
             for (key, phase) in turns where id == nil || key == id {
@@ -64,9 +68,9 @@ final class ChatTurnCancellation: @unchecked Sendable {
                 case .running: isRunning = true
                 }
             }
-            return (tasks, isRunning)
+            if isRunning { stopRunning() }
+            return tasks
         }
         for task in tasks { task.cancel() }
-        return isRunning
     }
 }

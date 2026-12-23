@@ -36,8 +36,9 @@ public protocol AppServerControlling: AnyObject, Sendable {
     /// Opens the server on the loaded model, or throws with a reason the user
     /// can act on. Loading or unloading a model ends it.
     func startServer(port: Int, queueLimit: Int) async throws -> AppServerEndpoint
-    /// Ends the server and the requests it is working on.
-    func stopServer() async
+    /// Ends the server and the requests it is working on. Throws when nothing
+    /// confirmed that it ended; the connection to the service is then closed.
+    func stopServer() async throws
     /// `handler` runs on any thread, in order.
     func observeServer(_ handler: @escaping @Sendable (AppServerNotification) -> Void)
 }

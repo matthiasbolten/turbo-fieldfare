@@ -58,7 +58,7 @@ final class GenerationTaskRegistry: Sendable {
 /// template) behind the `AppInferenceClient` event stream, with an explicit
 /// load lifecycle so the resident weights stay warm across generations.
 public final class RealInferenceClient: AppModelLifecycleClient, @unchecked Sendable {
-    private let session: RealInferenceSession
+    let session: RealInferenceSession
     /// Bytes of image tower held mapped, readable without awaiting the session.
     public var currentVisionTowerBytes: UInt64? {
         session.towerBytes.withLock { $0 }
@@ -211,6 +211,13 @@ public final class RealInferenceClient: AppModelLifecycleClient, @unchecked Send
                 continuation.finish(throwing: AppInferenceError.generationInFlight)
                 return
             }
+            // Cleared here and not when the task gets to run: a stop that
+            // arrives in between is meant for this turn. Neither may survive
+            // into it from the last one. A stale stop would end it after one
+            // token, and a stale `decodeBegan` would swallow a stop pressed
+            // while it is still hashing its images.
+            session.stopRequested.withLock { $0 = false }
+            session.decodeBegan.withLock { $0 = false }
             let task = Task { [self] in
                 await session.run(request: request,
                                   memorySampler: memorySampler,
@@ -753,6 +760,8 @@ actor RealInferenceSession {
         var generatedTokenIDs: [Int32]?
         var boundaryTokenIDs: [Int32]?
         var boundaryNeedsReplay: Bool?
+        /// How the turn prefilled, when that can differ from what was asked.
+        var prefillMode: PrefillRuntimeConfig.Mode?
     }
 
     /// The open conversation, or a new one on the same runner.
@@ -850,7 +859,8 @@ actor RealInferenceSession {
                 promptTokenIDs: turn.promptTokenIDs,
                 generatedTokenIDs: turn.generatedTokenIDs,
                 boundaryTokenIDs: turn.uncommittedBoundaryTokenIDs,
-                boundaryNeedsReplay: turn.boundaryNeedsReplay)
+                boundaryNeedsReplay: turn.boundaryNeedsReplay,
+                prefillMode: turn.prefillMode)
         } catch let error as MultimodalConversationError {
             // Mapped rather than flattened: a lineage that broke can only be
             // cleared, an exhausted context is the user's to act on, and an
@@ -878,14 +888,6 @@ actor RealInferenceSession {
     func run(request: AppGenerationRequest,
              memorySampler: AppMemorySampler,
              continuation: AsyncThrowingStream<AppInferenceEvent, Error>.Continuation) async {
-        // Cleared here, before either branch and before anything a stop could
-        // race. Resetting them inside the conversational branch left the
-        // single-prompt path with a flag nothing ever lowered — after one Stop
-        // every later generation returned exactly one token — and left a stale
-        // `decodeBegan` that swallowed a Stop pressed while the next turn was
-        // still hashing its images.
-        stopRequested.withLock { $0 = false }
-        decodeBegan.withLock { $0 = false }
         var prefillConfig = request.runtimeOptions.prefillConfig
         // Image spans only run under chunked prefill, and the app's prefill
         // toggle can select `.off`. Coerce rather than fail after the encodes:
@@ -913,12 +915,6 @@ actor RealInferenceSession {
             // This turn takes the KV back. A conversation that gave it away
             // knows that it has to replay.
             kvIsLent = false
-            let executedPrefillMode: PrefillExecutedMode =
-                prefillConfig.mode == .chunked ? .chunked : .off
-            let prefillDiagnostics = PrefillExecutionDiagnostics(config: prefillConfig,
-                                                                 executedMode: executedPrefillMode,
-                                                                 kvStorageMode: .fp16)
-
             let report: @Sendable (RawDecodeProgress) -> Void = { event in
                 switch event {
                 case .prefill(let done, let total):
@@ -966,6 +962,13 @@ actor RealInferenceSession {
                     report: report)
             }
             let result = outcome
+            // A turn that replays the chat after an HTTP request prefills in
+            // chunks even with prefill off.
+            let prefillDiagnostics = PrefillExecutionDiagnostics(
+                config: prefillConfig,
+                executedMode: (result.prefillMode ?? prefillConfig.mode) == .chunked
+                    ? .chunked : .off,
+                kvStorageMode: .fp16)
 
             let diagnostics = makeDiagnostics(request: request,
                                               memorySampler: memorySampler,

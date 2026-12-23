@@ -72,13 +72,57 @@ import TurboFieldfareDecodeProtocol
 
         try socket.send(DecodeServiceEvent(
             kind: .serverStatus, generationID: request.requestID,
+            currentMemoryBytes: 123, visionTowerMappedBytes: 45,
             serverIsGenerating: true, serverQueued: 1))
-        try socket.peer.close()
         var notifications = seen.makeAsyncIterator()
         #expect(await notifications.next()
             == .activity(AppServerActivity(isGenerating: true, queued: 1)))
+        #expect(client.currentInferenceMemoryBytes == 123)
+        #expect(client.currentInferenceTowerBytes == 45)
+        try socket.peer.close()
         guard case .connectionLost? = await notifications.next() else {
             Issue.record("the loss was not reported"); return
+        }
+    }
+
+    /// Whatever ends a start that is not an answer is a lost service, so that
+    /// the app does not offer to retry a server in a process that is gone.
+    @Test func aServiceThatDiesWhileStartingIsALostConnection() async throws {
+        let (client, socket) = try await loadedClient()
+        defer { client.shutdownForTermination() }
+        let starting = Task { try await client.startServer(port: 9_003, queueLimit: 0) }
+        _ = try await socket.readCommand()
+        try socket.peer.close()
+        do {
+            _ = try await starting.value
+            Issue.record("a lost start succeeded")
+        } catch let error as AppInferenceError {
+            guard case .connectionLost = error else { Issue.record("\(error)"); return }
+        }
+    }
+
+    @Test func aStopNeedsItsConfirmation() async throws {
+        for confirmed in [true, false] {
+            let (client, socket) = try await loadedClient()
+            defer { client.shutdownForTermination() }
+            let stopping = Task { try await client.stopServer() }
+            guard case .stopHTTPServer(let id) = try await socket.readCommand() else {
+                Issue.record("expected a stop"); return
+            }
+            if confirmed {
+                try socket.send(DecodeServiceEvent(kind: .serverStopped, generationID: id))
+                try await stopping.value
+                #expect(client.installedRouter != nil)
+            } else {
+                try socket.peer.close()
+                do {
+                    try await stopping.value
+                    Issue.record("an unconfirmed stop succeeded")
+                } catch let error as AppInferenceError {
+                    guard case .connectionLost = error else { Issue.record("\(error)"); return }
+                }
+                #expect(client.installedRouter == nil)
+            }
         }
     }
 

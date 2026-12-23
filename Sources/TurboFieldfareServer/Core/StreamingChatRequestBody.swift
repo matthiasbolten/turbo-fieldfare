@@ -70,6 +70,15 @@ final class StreamingChatRequestBody {
     /// after the request has queued behind a generation.
     private let visionCapability: String
 
+    private static func unavailableMessage(_ capability: String) -> String {
+        switch capability {
+        case "disabled": "image support is disabled"
+        case ServerModelSession.tooFewSlotsCapability:
+            "image support needs at least 16 expert-cache slots; reload the model with more"
+        default: "image support is unavailable"
+        }
+    }
+
     init(attachmentRoot: URL = ServerAttachmentDirectory.root,
          visionCapability: String = "ready") {
         self.attachmentRoot = attachmentRoot
@@ -254,9 +263,7 @@ final class StreamingChatRequestBody {
             if header.hasPrefix("data:image/") {
                 guard visionCapability == "ready" else {
                     throw ServerRequestError.invalid(
-                        message: visionCapability == "disabled"
-                            ? "image support is disabled"
-                            : "image support is unavailable",
+                        message: Self.unavailableMessage(visionCapability),
                         param: "messages", code: "vision_unavailable")
                 }
                 guard ServerAttachmentStore.allowedDataURLHeaders.contains(header) else {

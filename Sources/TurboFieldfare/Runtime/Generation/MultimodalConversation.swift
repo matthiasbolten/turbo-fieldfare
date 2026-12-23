@@ -298,6 +298,9 @@ public struct MultimodalTurnResult: Sendable {
     public let generatedTokenIDs: [Int32]
     public let uncommittedBoundaryTokenIDs: [Int32]
     public let boundaryNeedsReplay: Bool
+    /// How the turn prefilled. Images, and a replay after `surrenderKV()`, run
+    /// in chunks also when the caller asked for prefill off.
+    public let prefillMode: PrefillRuntimeConfig.Mode
 }
 
 /// A stateful multi-turn conversation that owns its own KV lineage.
@@ -804,7 +807,8 @@ public actor MultimodalConversation {
                 promptTokenIDs: boundary + turn.effectiveTokenIDs,
                 generatedTokenIDs: answer,
                 uncommittedBoundaryTokenIDs: [],
-                boundaryNeedsReplay: false)
+                boundaryNeedsReplay: false,
+                prefillMode: effectivePrefill.mode)
         }
         promptSnapshot = nil
         kvTokenIDs = result.kvBackedTokenIDs
@@ -856,7 +860,8 @@ public actor MultimodalConversation {
             promptTokenIDs: boundary + turn.effectiveTokenIDs,
             generatedTokenIDs: generatedTokenIDs,
             uncommittedBoundaryTokenIDs: uncommittedBoundary,
-            boundaryNeedsReplay: boundaryNeedsReplay)
+            boundaryNeedsReplay: boundaryNeedsReplay,
+            prefillMode: effectivePrefill.mode)
     }
 
     /// Rebuilds the KV of a stored conversation by prefilling its own token IDs,

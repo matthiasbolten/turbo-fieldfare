@@ -518,13 +518,22 @@ public final class DecodeServiceInferenceClient: AppModelLifecycleClient,
         return AppServerEndpoint(port: port, modelID: modelID)
     }
 
-    public func stopServer() async {
+    public func stopServer() async throws {
+        // Without a service there is no server either.
         guard let handles = currentHandles() else { return }
         let requestID = UUID()
-        try? write(.stopHTTPServer(requestID), to: handles.input,
-                   expecting: handles.responses)
-        _ = try? await handles.responses.next(
-            matching: requestID, timeout: Self.serverCommandTimeout)
+        try write(.stopHTTPServer(requestID), to: handles.input,
+                  expecting: handles.responses)
+        // A service that does not answer is ended with its connection: an open
+        // port nobody can close is worse than a model that has to load again.
+        try await transport(expecting: handles.responses) {
+            let event = try await handles.responses.next(
+                matching: requestID, timeout: Self.serverCommandTimeout)
+            guard event.kind == .serverStopped else {
+                throw AppInferenceError.connectionLost(
+                    "the decode service did not confirm that the local server ended")
+            }
+        }
     }
 
     public func shutdownForTermination() {
@@ -687,6 +696,12 @@ public final class DecodeServiceInferenceClient: AppModelLifecycleClient,
 
     private func makeRouter(output: FileHandle) -> DecodeServiceResponseRouter {
         DecodeServiceResponseRouter(output: output, onServerStatus: { [weak self] event in
+            if let bytes = event.currentMemoryBytes {
+                self?.inferenceMemory.withLock { $0 = bytes }
+            }
+            if let tower = event.visionTowerMappedBytes {
+                self?.inferenceTowerMemory.withLock { $0 = tower }
+            }
             self?.notifyServerObserver(.activity(AppServerActivity(
                 isGenerating: event.serverIsGenerating ?? false,
                 queued: event.serverQueued ?? 0)))

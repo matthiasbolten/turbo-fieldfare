@@ -266,4 +266,20 @@ private final class StateRecorder: @unchecked Sendable {
         defer { lock.unlock() }
         return states
     }
+
+    /// The turn's own task may not have run yet when the user stops it. It must
+    /// not take the stop for one left over from the turn before.
+    @Test func aStopRightAfterTheStartIsNotForgotten() async {
+        let client = RealInferenceClient()
+        let request = AppGenerationRequest(
+            modelDirectory: FileManager.default.temporaryDirectory, prompt: "hello",
+            maxNewTokens: 1, maxContextTokens: 512, runtimeOptions: AppRuntimeOptions())
+        let stopped = client.generate(request)
+        client.stop()
+        do { for try await _ in stopped {} } catch {}
+        #expect(client.session.stopRequested.withLock { $0 })
+        // And the next turn starts without it.
+        do { for try await _ in client.generate(request) {} } catch {}
+        #expect(!client.session.stopRequested.withLock { $0 })
+    }
 }

@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import Synchronization
 import Testing
 import TurboFieldfareAppCore
 import TurboFieldfareDecodeProtocol
@@ -12,33 +13,60 @@ import TurboFieldfareDecodeProtocol
         turns.enqueue(id)
         let task = Task { while !Task.isCancelled { await Task.yield() } }
         turns.attach(task, to: id)
-        #expect(!turns.cancel(id))
+        turns.cancel(id) { Issue.record("nothing runs yet") }
         await task.value
-        #expect(!turns.start(id))
+        #expect(turns.start(id) { true } == nil)
     }
 
     @Test func aStopBeforeTheTurnHasATaskStillCounts() async {
         let turns = ChatTurnCancellation()
         let id = UUID()
         turns.enqueue(id)
-        #expect(!turns.cancel(id))
+        turns.cancel(id) { Issue.record("nothing runs yet") }
         let task = Task { while !Task.isCancelled { await Task.yield() } }
         turns.attach(task, to: id)
         await task.value
-        #expect(!turns.start(id))
+        #expect(turns.start(id) { true } == nil)
     }
 
     @Test func aRunningTurnIsLeftToTheRuntimeAndOnlyByItsOwnID() {
         let turns = ChatTurnCancellation()
         let id = UUID()
         turns.enqueue(id)
-        #expect(turns.start(id))
-        #expect(!turns.cancel(UUID()))
-        #expect(turns.cancel(id))
-        #expect(turns.cancel())
+        var stops = 0
+        #expect(turns.start(id) { true } == true)
+        turns.cancel(UUID()) { stops += 1 }
+        #expect(stops == 0)
+        turns.cancel(id) { stops += 1 }
+        turns.cancel { stops += 1 }
+        #expect(stops == 2)
         turns.finish(id)
-        #expect(!turns.cancel(id))
-        #expect(!turns.cancel())
+        turns.cancel(id) { stops += 1 }
+        turns.cancel { stops += 1 }
+        #expect(stops == 2)
+    }
+
+    /// A stop that comes while the turn is handed over waits, and then finds
+    /// it with the runtime.
+    @Test func aStopDuringTheHandoverReachesTheRuntime() async {
+        let turns = ChatTurnCancellation()
+        let id = UUID()
+        turns.enqueue(id)
+        let handedOver = Mutex(false)
+        let stopped = DispatchSemaphore(value: 0)
+        let seen = Mutex<Bool?>(nil)
+        _ = turns.start(id) {
+            Thread {
+                turns.cancel(id) { seen.withLock { $0 = handedOver.withLock { $0 } } }
+                stopped.signal()
+            }.start()
+            Thread.sleep(forTimeInterval: 0.05)
+            handedOver.withLock { $0 = true }
+        }
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global().async { stopped.wait(); continuation.resume() }
+        }
+        #expect(seen.withLock { $0 } == true)
     }
 }
 

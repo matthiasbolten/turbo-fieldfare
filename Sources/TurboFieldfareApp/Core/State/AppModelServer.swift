@@ -114,17 +114,28 @@ extension AppModel {
             // Also while starting: the first request can be faster than the
             // answer to the start.
             switch serverState {
-            case .starting, .running: serverActivity = activity
+            case .starting, .running:
+                serverActivity = activity
+                // The service sends its memory along; without a chat turn
+                // nothing else would refresh the figure.
+                sampleLiveMemory()
             default: break
             }
         case .connectionLost(let reason):
-            // A turn or a load that is running reports the loss itself. With
-            // only the server in use nobody else would notice.
-            guard serverState.endpoint != nil, loadState.isReady, !isTurnInFlight else { return }
-            let lost = AppInferenceError.connectionLost(reason)
-            recordLostServiceConnection(lost)
-            error = lost
+            // With no server in use, the next turn or load finds out.
+            switch serverState {
+            case .starting, .running, .stopping: serviceWasLost(.connectionLost(reason))
+            default: break
+            }
         }
+    }
+
+    /// The process with the model is gone, not only the server in it. A turn or
+    /// a load that is running reports that itself.
+    private func serviceWasLost(_ lost: AppInferenceError) {
+        guard loadState.isReady, !isTurnInFlight else { return }
+        recordLostServiceConnection(lost)
+        error = lost
     }
 
     /// The service ends the server by itself when the model goes; this only
@@ -149,7 +160,13 @@ extension AppModel {
             serverState = .stopping
             serverTask = Task { [weak self] in
                 await previous?.value
-                await controller.stopServer()
+                do {
+                    try await controller.stopServer()
+                } catch {
+                    guard let self, generation == self.serverGeneration else { return }
+                    self.serviceWasLost((error as? AppInferenceError)
+                        ?? .connectionLost("\(error)"))
+                }
                 guard let self, generation == self.serverGeneration else { return }
                 self.serverState = .off
             }
@@ -168,6 +185,14 @@ extension AppModel {
             do {
                 result = .running(try await controller.startServer(
                     port: settings.port, queueLimit: settings.queueLimit))
+            } catch AppInferenceError.connectionLost(let reason) {
+                guard let self, generation == self.serverGeneration else { return }
+                self.serviceWasLost(.connectionLost(reason))
+                guard generation == self.serverGeneration else { return }
+                // A turn is running and reports the loss.
+                self.serverState = .failed(
+                    AppInferenceError.connectionLost(reason).diagnosticMessage)
+                return
             } catch {
                 result = .failed((error as? AppInferenceError)?.diagnosticMessage ?? "\(error)")
             }

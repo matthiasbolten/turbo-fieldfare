@@ -157,6 +157,10 @@ Bedienung: [OPENAI_SERVER](OPENAI_SERVER.md#run-it-inside-the-mac-app). Aufbau:
 - **Hauptschleife (3.3):** Sie wartet weiter auf jeden Chat-Turn; das hält die
   Reihenfolge der Gesprächsbefehle. Start, Stopp und Abbrechen des Servers
   laufen an ihr vorbei, HTTP-Anfragen ohnehin.
+- **Gespeicherter Chat:** Wiederherstellen und Senden sind zwei Befehle.
+  Dazwischen hält der Koordinator das Modell höchstens zehn Sekunden für den
+  Chat frei, sonst würde eine wartende Anfrage den KV-Cache übernehmen und das
+  Gespräch müsste zweimal vorgerechnet werden.
 - **Wartestatus (3.2):** Er ist kein eigenes Event. Die App leitet ihn ab: Ein
   Turn läuft, und der Server generiert.
 - **Oberfläche (3.4):** Das HUD zeigt ein Symbol und die Zahl der wartenden

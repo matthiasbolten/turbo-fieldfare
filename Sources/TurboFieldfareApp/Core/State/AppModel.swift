@@ -2624,7 +2624,7 @@ public final class AppModel {
 
     /// Memory comes from the process doing the work: the decode service when
     /// there is one, this process otherwise.
-    private func sampleLiveMemory() {
+    func sampleLiveMemory() {
         if let reporter = client as? any AppInferenceMemoryReporting {
             if let bytes = reporter.currentInferenceMemoryBytes {
                 liveMemoryBytes = bytes
