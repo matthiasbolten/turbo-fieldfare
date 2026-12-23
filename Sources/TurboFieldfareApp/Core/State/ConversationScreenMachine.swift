@@ -242,7 +242,9 @@ public struct ConversationScreenMachine: Equatable, Sendable {
         case .replayNotStarted(let id, let error):
             // The same hand-back without the lineage end: the service was
             // never asked, so the held conversation and its pictures stay.
-            return endReplay(id: id, state: .continuable, error: error)
+            // A stop is not an error to report.
+            return endReplay(id: id, state: .continuable,
+                             error: error == .cancelled ? nil : error)
 
         case .replayRefused(let id, let error, let state):
             return endReplay(id: id, state: state, error: error)
@@ -313,7 +315,7 @@ public struct ConversationScreenMachine: Equatable, Sendable {
 
     private mutating func endReplay(id: UUID,
                                     state: ConversationContinuability,
-                                    error: AppInferenceError) -> [Effect] {
+                                    error: AppInferenceError?) -> [Effect] {
         guard case .replaying(let replayingID, let document, let pending,
                               let renderID) = screen,
               replayingID == id else { return [] }

@@ -68,7 +68,9 @@ model load.
   saved chat and the message sent to it count as one turn. The queue
   size counts HTTP requests only. The next one gets status 429 and
   `queue_full`, as with the separate server.
-- **Stop.** The stop button ends the chat turn, never an HTTP request. A client
+- **Stop.** The stop button ends the chat turn, never an HTTP request. While a
+  message waits for a request, it takes the message back, also one to a saved
+  chat that still has to be read in again. A client
   that disconnects ends only its own request.
 - **Context is read again.** The model keeps one KV cache. An HTTP request
   after a chat turn starts without a reusable prefix, and the next chat turn
@@ -80,8 +82,8 @@ model load.
   app asks for a reload.
 - **Images** need at least 16 expert-cache slots on Gemma 4 and Qwen 3.6. With
   fewer, the server refuses them and still answers text requests.
-- **Turning it off.** If the model process does not confirm that the server
-  ended, the app closes that process, and the model has to be loaded again.
+- **Turning it off.** Chatting goes on without a reload. If the model process
+  does not confirm that the server ended, the app closes that process, and the model has to be loaded again.
 - **Port in use.** If another program holds the port, for example a separate
   `TurboFieldfareServer`, the section says so and offers **Try Again**.
 

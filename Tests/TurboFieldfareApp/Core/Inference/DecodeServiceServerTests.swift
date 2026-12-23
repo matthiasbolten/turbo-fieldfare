@@ -101,6 +101,83 @@ import TurboFieldfareDecodeProtocol
         }
     }
 
+    @Test func aStopThatFailedInTheServiceIsNotOff() async throws {
+        let (client, socket) = try await loadedClient()
+        defer { client.shutdownForTermination() }
+        let stopping = Task { try await client.stopServer() }
+        guard case .stopHTTPServer(let id) = try await socket.readCommand() else {
+            Issue.record("expected a stop"); return
+        }
+        try socket.send(DecodeServiceEvent(
+            kind: .serverFailed, generationID: id, error: "still open"))
+        do {
+            try await stopping.value
+            Issue.record("a failed stop succeeded")
+        } catch AppInferenceError.connectionLost(let reason) {
+            #expect(reason.contains("still open"))
+        }
+        #expect(client.installedRouter == nil)
+    }
+
+    /// Whoever drops the stream leaves nothing running in the service. Many
+    /// times, since the reader could be faster than the stop.
+    @Test func anAbandonedTurnIsAlwaysStopped() async throws {
+        let (client, socket) = try await loadedClient()
+        defer { client.shutdownForTermination() }
+        let model = try makeCompleteModelInstall("server-abandon")
+        defer { try? FileManager.default.removeItem(at: model) }
+        for _ in 0..<200 {
+            let run = Task {
+                for try await _ in client.generate(AppGenerationRequest(
+                    modelDirectory: model, prompt: "hello", maxNewTokens: 1,
+                    maxContextTokens: 512, runtimeOptions: AppRuntimeOptions())) {}
+            }
+            guard case .generate(let command) = try await socket.readCommand() else {
+                Issue.record("expected a turn"); return
+            }
+            run.cancel()
+            guard case .cancelGeneration(command.generationID) = try await socket.readCommand()
+            else { Issue.record("the turn was left running"); return }
+            _ = try? await run.value
+        }
+    }
+
+    @Test func aStopBeforeTheCommandIsWrittenFollowsIt() {
+        let turns = ServiceTurnRegistry()
+        let id = UUID()
+        #expect(!turns.stop().isKnown)
+        turns.begin(id)
+        #expect(!turns.stop(UUID()).isKnown)
+        let early = turns.stop(id)
+        #expect(early.isKnown)
+        #expect(early.toCancel.isEmpty)
+        #expect(turns.didSend(id))
+        #expect(turns.stop().toCancel == [id])
+        turns.end(id)
+        #expect(!turns.stop(id).isKnown)
+    }
+
+    @Test func aWaitingRestoreIsWithdrawnByItsID() async throws {
+        let (client, socket) = try await loadedClient()
+        defer { client.shutdownForTermination() }
+        let restoring = Task {
+            try await client.restoreConversation(
+                AppConversationLineage(tokenIDs: [1, 2, 3], committedTurns: 1),
+                epoch: UUID(), options: AppRuntimeOptions(), maxContextTokens: 512,
+                onPrefillProgress: { _, _ in })
+        }
+        guard case .restoreConversation(let request) = try await socket.readCommand() else {
+            Issue.record("expected a restore"); return
+        }
+        client.cancel()
+        guard case .cancelGeneration(request.requestID) = try await socket.readCommand() else {
+            Issue.record("the stop did not name the restore"); return
+        }
+        try socket.send(DecodeServiceEvent(kind: .cancelled, generationID: request.requestID))
+        await #expect(throws: AppInferenceError.cancelled) { _ = try await restoring.value }
+        #expect(client.installedRouter != nil)
+    }
+
     @Test func aStopNeedsItsConfirmation() async throws {
         for confirmed in [true, false] {
             let (client, socket) = try await loadedClient()

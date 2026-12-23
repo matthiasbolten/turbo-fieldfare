@@ -193,4 +193,8 @@ struct ServerCoordinatorTests {
         #expect(capability("ready", 8, false) == "ready")
         #expect(capability("missing", 8) == "missing")
     }
+
+    @Test func theLargestQueueLimitIsUsable() async throws {
+        #expect(try await ServerCoordinator(queueLimit: .max).run { 1 } == 1)
+    }
 }

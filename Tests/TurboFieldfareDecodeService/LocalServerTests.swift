@@ -116,4 +116,39 @@ import TurboFieldfareDecodeProtocol
         #expect(LocalServerHost.message(for: AppInferenceError.reloadRequired, port: 8_080)
             == "Reload the model to use the local server.")
     }
+
+    /// Its port may still be open, so "stopped" would be a guess.
+    @Test(arguments: [false, true]) func onlyAClosedServerIsReportedAsStopped(fails: Bool) async throws {
+        struct Failure: Error {}
+        let pipe = Pipe()
+        let host = LocalServerHost(client: RealInferenceClient(),
+                                   writer: DecodeEventWriter(pipe.fileHandleForWriting))
+        await host.adopt(LocalServerHost.Running(
+            id: UUID(), modelID: "m", releaseKV: {},
+            shutdown: { if fails { throw Failure() } }))
+        // The failure stays known: the first stop is not the user's.
+        host.stop(nil)
+        let id = UUID()
+        host.stop(id)
+        let event = try DecodeFrameCodec.read(
+            DecodeServiceEvent.self, from: pipe.fileHandleForReading)
+        #expect(event.generationID == id)
+        #expect(event.kind == (fails ? .serverFailed : .serverStopped))
+        #expect((event.error != nil) == fails)
+    }
+
+    /// A load that finds its model already there keeps the image tower, so the
+    /// tower's files stay the ones it is compared with.
+    @Test func thePackBelongsToTheLoadThatOpenedIt() async {
+        let host = LocalServerHost(client: RealInferenceClient(),
+                                   writer: DecodeEventWriter(Pipe().fileHandleForWriting))
+        func load(_ name: String, count: Int) async -> String? {
+            await host.modelWillChange(loading: URL(fileURLWithPath: "/nonexistent/\(name).gturbo"))
+            await host.modelDidLoad(loadCount: count)
+            return await host.visionPackInUse.url?.lastPathComponent
+        }
+        #expect(await load("a", count: 1) == "a.vision.gturbo")
+        #expect(await load("b", count: 1) == "a.vision.gturbo")
+        #expect(await load("b", count: 2) == "b.vision.gturbo")
+    }
 }

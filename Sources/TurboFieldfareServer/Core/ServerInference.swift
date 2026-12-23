@@ -406,7 +406,7 @@ public actor ServerCoordinator {
             // the chat has the model, so then the extra one is refused here,
             // before its prompt is prepared.
             let running = activePriority == .interactive || hold != nil ? 0 : 1
-            guard admittedCount < queueLimit + running else {
+            guard admittedCount - running < queueLimit else {
                 throw ServerRequestError.queueFull
             }
             admittedCount += 1

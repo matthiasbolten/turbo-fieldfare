@@ -71,6 +71,7 @@ enum DecodeServiceError: Error, CustomStringConvertible {
                     switch command {
                     case .load: loadInFlight.enqueueLoad()
                     case .generate(let request): chatTurns.enqueue(request.generationID)
+                    case .restoreConversation(let request): chatTurns.enqueue(request.requestID)
                     case .cancel:
                         chatTurns.cancel { client.stop() }
                         loadInFlight.cancel()
@@ -162,7 +163,7 @@ enum DecodeServiceError: Error, CustomStringConvertible {
                     modelDirectory = nil
                     try await load.value
                     modelDirectory = directory
-                    await localServer.modelDidLoad()
+                    await localServer.modelDidLoad(loadCount: client.loadCount)
                     loadedOptions = request.runtimeOptions
                     // A load builds a new runner and a new KV, so whatever
                     // lineage was open no longer has tokens behind it.
@@ -197,6 +198,7 @@ enum DecodeServiceError: Error, CustomStringConvertible {
                     return
                 }
             case .restoreConversation(let request):
+                defer { chatTurns.finish(request.requestID) }
                 guard modelDirectory != nil else {
                     // Not `try?`: the app waits out the whole restore deadline
                     // for a terminal event that never lands. A lost write is an
@@ -216,6 +218,9 @@ enum DecodeServiceError: Error, CustomStringConvertible {
                     }
                     continue
                 }
+                // False until the restore has the model. Stopped before that,
+                // it has touched nothing.
+                let hasBegun = Mutex(false)
                 // The gate opens only after the KV actually holds the tokens.
                 // Opening it first and failing the replay would leave the app
                 // free to send turns onto a lineage that does not exist.
@@ -236,8 +241,11 @@ enum DecodeServiceError: Error, CustomStringConvertible {
                         }
                     }
                     defer { waiting.cancel() }
-                    let tokens = try await localServer.coordinator.run(priority: .interactive) {
+                    let restore: @Sendable () async throws -> Int = {
                         waiting.cancel()
+                        guard chatTurns.start(request.requestID, {
+                            hasBegun.withLock { $0 = true }
+                        }) != nil else { throw CancellationError() }
                         await localServer.chatWillUseKV()
                         let tokens = try await client.restoreConversation(
                             lineage, epoch: request.epoch, options: options,
@@ -258,6 +266,20 @@ enum DecodeServiceError: Error, CustomStringConvertible {
                         await localServer.coordinator.holdForInteractive(limit: .seconds(10))
                         return tokens
                     }
+                    // In a task of its own, so that a stop can end the wait.
+                    let result = Mutex<Result<Int, any Error>>(.failure(CancellationError()))
+                    let turn = Task {
+                        do {
+                            let tokens = try await localServer.coordinator.run(
+                                priority: .interactive, restore)
+                            result.withLock { $0 = .success(tokens) }
+                        } catch {
+                            result.withLock { $0 = .failure(error) }
+                        }
+                    }
+                    chatTurns.attach(turn, to: request.requestID)
+                    await turn.value
+                    let tokens = try result.withLock { $0 }.get()
                     if let error = writeFailure.withLock({ $0 }) { throw error }
                     conversation.restore(to: request.epoch,
                                          committedTurns: request.committedTurns)
@@ -266,18 +288,21 @@ enum DecodeServiceError: Error, CustomStringConvertible {
                         conversationTokenCount: tokens,
                         conversationEpoch: request.epoch))
                 } catch {
+                    let isWithdrawn = error is CancellationError && !hasBegun.withLock { $0 }
                     // The lineage that was open is gone with the KV the restore
                     // reset, and the event says so: reporting the old epoch as
                     // still open, and leaving the gate to admit its next turn,
                     // was a turn prefilled as an opening one under a transcript
-                    // showing every exchange before it.
-                    conversation.restoreFailed()
+                    // showing every exchange before it. A restore withdrawn
+                    // while it waited leaves both as they were.
+                    if !isWithdrawn { conversation.restoreFailed() }
                     // Same reasoning as the reset path: a terminal event that
                     // never lands leaves the app waiting out its whole timeout
                     // for a reply that cannot come.
                     do {
                         try writer.write(DecodeServiceEvent(
-                            kind: .failed, generationID: request.requestID,
+                            kind: isWithdrawn ? .cancelled : .failed,
+                            generationID: request.requestID,
                             // The cause, not the sentence: the client phrases
                             // it, and forwarding the phrasing made the app show
                             // it twice.

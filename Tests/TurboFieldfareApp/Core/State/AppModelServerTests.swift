@@ -104,6 +104,9 @@ private final class ServingClient: AppModelLifecycleClient, AppServerControlling
         await wait(model) { $0.serverState == .off }
         #expect(client.calls.withLock { $0 } == ["start 9100 2", "stop"])
         #expect(model.serverReloadNote == nil)
+        // The session can sample, and greedy decoding needs less than that.
+        #expect(!model.hasStaleLoadedRuntime)
+        #expect(!model.canReloadModel)
 
         model.setServerEnabled(true)
         await wait(model) { $0.serverState.endpoint != nil }

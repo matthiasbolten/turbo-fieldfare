@@ -15,10 +15,11 @@ actor LocalServerHost {
         case stop(UUID?)
     }
 
-    private struct Running {
+    struct Running {
         let id: UUID
-        let server: TurboFieldfareHTTPServer
-        let session: ServerModelSession
+        let modelID: String
+        let releaseKV: @Sendable () async -> Void
+        let shutdown: @Sendable () async throws -> Void
     }
 
     nonisolated let coordinator: ServerCoordinator
@@ -26,12 +27,25 @@ actor LocalServerHost {
     private let writer: DecodeEventWriter
     private nonisolated let commands: AsyncStream<Command>.Continuation
     private var running: Running?
+    /// Why a server could not be closed. Its port may still be open, so from
+    /// then on nothing here claims that the server ended, and the app ends this
+    /// process when the user switches the server off.
+    private var shutdownFailure: String?
     /// False from the moment the model is about to go until the next one is
     /// loaded. A server started in between would keep the old model alive
     /// beside the new one.
     private var modelIsLoaded = false
-    private var visionPackURL: URL?
-    private var visionPackBaseline: ServerSharedRuntime.VisionPackBaseline?
+    /// The pack's files as they were before a load opened them. They belong to
+    /// the tower of that load: one that finds its model already there keeps the
+    /// tower, and so the files it is compared with.
+    private var visionPack = VisionPack()
+    private var nextVisionPack = VisionPack()
+
+    struct VisionPack {
+        var url: URL?
+        var baseline: ServerSharedRuntime.VisionPackBaseline?
+        var loadCount: Int?
+    }
     /// One start, stop or model change at a time, in order of arrival.
     private var isChanging = false
     private var changeWaiters: [CheckedContinuation<Void, Never>] = []
@@ -71,15 +85,24 @@ actor LocalServerHost {
         await stopRunning()
         // Looked at before the load opens the pack, so the server's later
         // checks compare with the files the tower was opened from.
-        visionPackURL = directory.flatMap { try? VisionPackLocation.companionURL(forTextModel: $0) }
-        visionPackBaseline = visionPackURL.map(ServerSharedRuntime.VisionPackBaseline.init)
+        let url = directory.flatMap { try? VisionPackLocation.companionURL(forTextModel: $0) }
+        nextVisionPack = VisionPack(
+            url: url, baseline: url.map(ServerSharedRuntime.VisionPackBaseline.init))
     }
 
-    func modelDidLoad() { modelIsLoaded = true }
+    /// `loadCount` is `RealInferenceClient.loadCount` after the load.
+    func modelDidLoad(loadCount: Int) {
+        modelIsLoaded = true
+        guard visionPack.loadCount != loadCount else { return }
+        visionPack = nextVisionPack
+        visionPack.loadCount = loadCount
+    }
+
+    var visionPackInUse: VisionPack { visionPack }
 
     /// Called inside a chat turn, before it writes the KV.
     func chatWillUseKV() async {
-        await running?.session.releaseKV()
+        await running?.releaseKV()
     }
 
     private func perform(_ command: Command) async {
@@ -89,12 +112,17 @@ actor LocalServerHost {
         case .start(let request):
             await stopRunning()
             do {
+                if let shutdownFailure {
+                    throw AppInferenceError.unknown(
+                        "The last local server could not be closed (\(shutdownFailure)). "
+                            + "Turn the server off to end it.")
+                }
                 let started = try await startServer(request)
                 running = started
                 try? writer.write(DecodeServiceEvent(
                     kind: .serverStarted, generationID: request.requestID,
                     serverPort: request.port,
-                    serverModelID: request.modelID ?? started.session.defaultModelID))
+                    serverModelID: started.modelID))
             } catch {
                 try? writer.write(DecodeServiceEvent(
                     kind: .serverFailed, generationID: request.requestID,
@@ -104,7 +132,9 @@ actor LocalServerHost {
             await stopRunning()
             if let requestID {
                 try? writer.write(DecodeServiceEvent(
-                    kind: .serverStopped, generationID: requestID))
+                    kind: shutdownFailure == nil ? .serverStopped : .serverFailed,
+                    generationID: requestID,
+                    error: shutdownFailure.map { "the local server could not be closed: \($0)" }))
             }
         }
     }
@@ -124,10 +154,11 @@ actor LocalServerHost {
             visionRuntime: shared.visionRuntime,
             visionRuntimeError: shared.visionRuntimeError,
             visionResidencyPolicy: shared.visionResidencyPolicy,
-            visionPackURL: visionPackURL, visionPackBaseline: visionPackBaseline))
+            visionPackURL: visionPack.url, visionPackBaseline: visionPack.baseline))
         await coordinator.setQueueLimit(request.queueLimit)
+        let modelID = request.modelID ?? session.defaultModelID
         let server = TurboFieldfareHTTPServer(
-            modelID: request.modelID ?? session.defaultModelID,
+            modelID: modelID,
             queueLimit: request.queueLimit,
             backend: SharedModelBackend(session: session, client: client),
             coordinator: coordinator,
@@ -137,16 +168,26 @@ actor LocalServerHost {
         do {
             _ = try await server.start(port: request.port)
         } catch {
-            try? await server.shutdown()
+            await close { try await server.shutdown() }
             throw error
         }
-        return Running(id: request.requestID, server: server, session: session)
+        return Running(id: request.requestID, modelID: modelID,
+                       releaseKV: { await session.releaseKV() },
+                       shutdown: { try await server.shutdown() })
     }
 
     private func stopRunning() async {
         guard let current = running else { return }
         running = nil
-        do { try await current.server.shutdown() } catch {
+        await close(current.shutdown)
+    }
+
+    /// For tests: a server that is already running.
+    func adopt(_ server: Running) { running = server }
+
+    private func close(_ shutdown: @Sendable () async throws -> Void) async {
+        do { try await shutdown() } catch {
+            shutdownFailure = "\(error)"
             FileHandle.standardError.write(Data("Local server shutdown: \(error)\n".utf8))
         }
     }

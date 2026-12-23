@@ -266,4 +266,17 @@ import Testing
         #expect(model.loadState == .notLoaded)
         #expect(model.loadedRuntimeKey == nil)
     }
+
+    @Test func aSessionServesNoMoreThanItWasLoadedFor() {
+        func key(_ head: Bool, _ context: Int = 512) -> AppLoadedRuntimeKey {
+            AppLoadedRuntimeKey(
+                modelDirectory: URL(fileURLWithPath: "/tmp/model"), maxContextTokens: context,
+                options: AppRuntimeOptions(), forceLogitsHead: head)
+        }
+        #expect(key(true).serves(key(false)))
+        #expect(key(true).serves(key(true)))
+        #expect(key(false).serves(key(false)))
+        #expect(!key(false).serves(key(true)))
+        #expect(!key(true).serves(key(false, 1_024)))
+    }
 }

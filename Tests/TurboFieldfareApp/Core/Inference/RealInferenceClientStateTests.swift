@@ -282,4 +282,18 @@ private final class StateRecorder: @unchecked Sendable {
         do { for try await _ in client.generate(request) {} } catch {}
         #expect(!client.session.stopRequested.withLock { $0 })
     }
+
+    /// A load that replaces nothing keeps the count, one that drops the old
+    /// model does not, also when it then fails.
+    @Test func aLoadThatStartsIsCounted() async {
+        let client = RealInferenceClient()
+        #expect(await client.loadCount == 0)
+        for expected in 1...2 {
+            _ = try? await client.ensureLoaded(
+                modelDirectory: URL(fileURLWithPath: "/nonexistent/model.gturbo"),
+                maxContextTokens: 512, options: AppRuntimeOptions(), forceLogitsHead: true,
+                onState: { _ in })
+            #expect(await client.loadCount == expected)
+        }
+    }
 }

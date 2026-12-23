@@ -37,7 +37,7 @@ public final class DecodeServiceInferenceClient: AppModelLifecycleClient,
     private let connection = Mutex(Connection())
     private let serverObserver = Mutex<(@Sendable (AppServerNotification) -> Void)?>(nil)
     /// The turn `cancel()` stops, or nil when none is running.
-    private let activeGeneration = Mutex<UUID?>(nil)
+    let serviceTurns = ServiceTurnRegistry()
     private let commandWriteLock = NSLock()
     private let appDataDirectory: URL
     private let serviceURL: URL
@@ -233,10 +233,9 @@ public final class DecodeServiceInferenceClient: AppModelLifecycleClient,
         -> AsyncThrowingStream<AppInferenceEvent, Error> {
         AsyncThrowingStream { continuation in
             let generationID = UUID()
+            serviceTurns.begin(generationID)
             let task = Task.detached(priority: .userInitiated) { [self] in
-                defer {
-                    activeGeneration.withLock { if $0 == generationID { $0 = nil } }
-                }
+                defer { serviceTurns.end(generationID) }
                 do {
                     try request.validate()
                     guard let handles = currentHandles() else {
@@ -264,9 +263,13 @@ public final class DecodeServiceInferenceClient: AppModelLifecycleClient,
                         conversationEpoch: request.conversationEpoch,
                         turnIndex: request.turnIndex,
                         reasoningEffort: request.reasoningEffort)
-                    activeGeneration.withLock { $0 = generationID }
+                    // Given up before the service heard of it.
+                    try Task.checkCancellation()
                     try write(.generate(command), to: handles.input,
                               expecting: handles.responses)
+                    if serviceTurns.didSend(generationID) {
+                        sendCancel(.cancelGeneration(generationID))
+                    }
 
                     var expectedSequence: UInt64 = 1
                     var lastMetricYield = Date.distantPast
@@ -289,7 +292,7 @@ public final class DecodeServiceInferenceClient: AppModelLifecycleClient,
 
                         // Over in the service, so there is nothing left to stop.
                         if [.finished, .cancelled, .failed].contains(event.kind) {
-                            activeGeneration.withLock { if $0 == generationID { $0 = nil } }
+                            serviceTurns.end(generationID)
                         }
                         if event.kind == .memory {
                             // The stored reading is not observed by the UI, so
@@ -367,10 +370,13 @@ public final class DecodeServiceInferenceClient: AppModelLifecycleClient,
                 }
             }
             continuation.onTermination = { [weak self] _ in
+                // Only a turn that is still running, and only that turn. Asked
+                // before the reader is cancelled: the reader ends the turn's
+                // entry on its way out, and the service would go on with a turn
+                // nobody waits for.
+                let turns = self?.serviceTurns.stop(generationID).toCancel ?? []
                 task.cancel()
-                // Only a turn that is still running, and only that turn.
-                let isActive = self?.activeGeneration.withLock { $0 == generationID } == true
-                if isActive { self?.sendCancel(.cancelGeneration(generationID)) }
+                for id in turns { self?.sendCancel(.cancelGeneration(id)) }
             }
         }
     }
@@ -431,6 +437,8 @@ public final class DecodeServiceInferenceClient: AppModelLifecycleClient,
                 "the decode service connection is gone")
         }
         let requestID = UUID()
+        serviceTurns.begin(requestID)
+        defer { serviceTurns.end(requestID) }
         try write(.restoreConversation(DecodeRestoreConversationRequest(
             epoch: epoch,
             tokenIDs: lineage.tokenIDs,
@@ -449,6 +457,7 @@ public final class DecodeServiceInferenceClient: AppModelLifecycleClient,
             maxContextTokens: maxContextTokens,
             runtimeOptions: Self.decodeRuntimeOptions(options),
             requestID: requestID)), to: handles.input, expecting: handles.responses)
+        if serviceTurns.didSend(requestID) { sendCancel(.cancelGeneration(requestID)) }
         while true {
             let event = try await transport(expecting: handles.responses) {
                 try await handles.responses.next(
@@ -464,6 +473,10 @@ public final class DecodeServiceInferenceClient: AppModelLifecycleClient,
                 }
             case .memory:
                 continue
+            case .cancelled:
+                // Withdrawn while it waited for an HTTP request. The KV still
+                // holds what it held.
+                throw AppInferenceError.cancelled
             case .conversationRestored:
                 // The service's count, not the lineage's length. They agree when
                 // the replay did what the record said, and when they do not it
@@ -481,10 +494,12 @@ public final class DecodeServiceInferenceClient: AppModelLifecycleClient,
         }
     }
 
-    /// Stops the chat turn that is running. HTTP requests go on.
+    /// Stops the chat turn that is running, or withdraws a restore that still
+    /// waits for the model. HTTP requests go on.
     public func cancel() {
-        let generation = activeGeneration.withLock { $0 }
-        sendCancel(generation.map { .cancelGeneration($0) } ?? .cancel)
+        let stopped = serviceTurns.stop()
+        guard stopped.isKnown else { return sendCancel(.cancel) }
+        for id in stopped.toCancel { sendCancel(.cancelGeneration(id)) }
     }
 
     private func sendCancel(_ command: DecodeServiceCommand) {
@@ -531,7 +546,8 @@ public final class DecodeServiceInferenceClient: AppModelLifecycleClient,
                 matching: requestID, timeout: Self.serverCommandTimeout)
             guard event.kind == .serverStopped else {
                 throw AppInferenceError.connectionLost(
-                    "the decode service did not confirm that the local server ended")
+                    event.error
+                        ?? "the decode service did not confirm that the local server ended")
             }
         }
     }

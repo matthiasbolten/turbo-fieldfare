@@ -183,6 +183,26 @@ struct LocalServerRealModelTests {
         #expect(order.withLock { $0 } == ["http 1", "chat", "http 2"])
         #expect((client.currentInferenceMemoryBytes ?? 0) > 0)
 
+        // A restore that waits can be withdrawn. The request goes on, and the
+        // chat that was open is still the one the service takes turns for.
+        async let ahead = ask("Count from 1 to 100.", maxNew: 100)
+        try await waitFor("generating") { $0.isGenerating }
+        let withdrawnRestore = Task { try await client.restoreConversation(
+            AppConversationLineage(
+                tokenIDs: (record.promptTokenIDs ?? []) + (record.generatedTokenIDs ?? []),
+                boundaryTokenIDs: record.boundaryTokenIDs ?? [],
+                boundaryNeedsReplay: record.boundaryNeedsReplay ?? false, committedTurns: 1),
+            epoch: UUID(), options: Self.options, maxContextTokens: 4_096,
+            onPrefillProgress: { _, _ in }) }
+        try await Task.sleep(for: .milliseconds(300))
+        client.cancel()
+        await #expect(throws: AppInferenceError.cancelled) { _ = try await withdrawnRestore.value }
+        #expect(activity.withLock { $0.isGenerating }, "the request was stopped with the restore")
+        let (aheadStatus, aheadBody) = try await ahead
+        #expect(aheadStatus == 200)
+        #expect(aheadBody.contains(#""completion_tokens":100"#))
+        #expect(try await chat(client, second, epoch: restored, turn: 2).text.contains("Zanzibar"))
+
         // Stopping a chat that waits ends the wait, not the request.
         async let undisturbed = ask("Count from 1 to 100.", maxNew: 150)
         try await waitFor("generating") { $0.isGenerating }

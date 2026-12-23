@@ -18,6 +18,11 @@ final class FakeInferenceClient: AppModelLifecycleClient, AppInferenceTranscript
         var stopRequested = false
         var restoredLineages: [AppConversationLineage] = []
         var restoreFailure: AppInferenceError?
+        /// A restore that waits for an HTTP request, as the service lets it.
+        var restoreMustWait = false
+        var isRestoreWaiting = false
+        var restoreWithdrawn = false
+        var canWithdrawRestore = true
         var generationFailure: AppInferenceError?
         /// What the KV would hold, so a stored conversation records a count.
         var conversationTokens = 0
@@ -161,6 +166,15 @@ final class FakeInferenceClient: AppModelLifecycleClient, AppInferenceTranscript
         state.value.withLock { $0.restoreFailure = error }
     }
 
+    func setRestoreMustWait(_ waits: Bool, canBeWithdrawn: Bool = true) {
+        state.value.withLock {
+            $0.restoreMustWait = waits
+            $0.canWithdrawRestore = canBeWithdrawn
+        }
+    }
+
+    var isRestoreWaiting: Bool { state.value.withLock { $0.isRestoreWaiting } }
+
     func failNextGeneration(with error: AppInferenceError) {
         state.value.withLock { $0.generationFailure = error }
     }
@@ -172,6 +186,16 @@ final class FakeInferenceClient: AppModelLifecycleClient, AppInferenceTranscript
         maxContextTokens: Int,
         onPrefillProgress: @escaping @Sendable (Int, Int) -> Void
     ) async throws -> Int {
+        defer {
+            state.value.withLock { $0.isRestoreWaiting = false; $0.restoreWithdrawn = false }
+        }
+        while state.value.withLock({ value in
+            value.isRestoreWaiting = value.restoreMustWait
+            return value.restoreMustWait
+        }) {
+            if state.value.withLock({ $0.restoreWithdrawn }) { throw AppInferenceError.cancelled }
+            try? await Task.sleep(for: .milliseconds(1))
+        }
         if let failure = state.value.withLock({ value -> AppInferenceError? in
             defer { value.restoreFailure = nil }
             guard let failure = value.restoreFailure else { return nil }
@@ -213,7 +237,7 @@ final class FakeInferenceClient: AppModelLifecycleClient, AppInferenceTranscript
                 guard let loaded = state.value.withLock({ $0.loadedKey }) else {
                     throw AppInferenceError.modelNotLoaded
                 }
-                guard loaded == expected else { throw AppInferenceError.reloadRequired }
+                guard loaded.serves(expected) else { throw AppInferenceError.reloadRequired }
             } catch {
                 let appError = error as? AppInferenceError ?? .unknown("\(error)")
                 continuation.yield(.failed(appError, partial: nil))
@@ -261,6 +285,7 @@ final class FakeInferenceClient: AppModelLifecycleClient, AppInferenceTranscript
     }
 
     func cancel() {
+        state.value.withLock { $0.restoreWithdrawn = $0.isRestoreWaiting && $0.canWithdrawRestore }
         switch cancelSemantics {
         case .hardAbort:
             generationTasks.takeCurrent()?.cancel()

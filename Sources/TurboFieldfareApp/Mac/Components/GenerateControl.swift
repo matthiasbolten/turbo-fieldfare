@@ -7,7 +7,7 @@ struct GenerateControl: View {
     private let controlHeight: CGFloat = 34
 
     var body: some View {
-        if model.isRunning {
+        if model.showsStopControl {
             runningPill
         } else {
             generateButton

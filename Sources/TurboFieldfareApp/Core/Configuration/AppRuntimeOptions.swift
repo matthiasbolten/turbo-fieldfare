@@ -160,6 +160,14 @@ public struct AppLoadedRuntimeKey: Equatable, Sendable {
         self.forceLogitsHead = forceLogitsHead
     }
 
+    /// Whether a session loaded like this can run what `needed` asks for. One
+    /// with the logits head also decodes greedily.
+    public func serves(_ needed: AppLoadedRuntimeKey) -> Bool {
+        var loaded = self
+        if !needed.forceLogitsHead { loaded.forceLogitsHead = false }
+        return loaded == needed
+    }
+
     /// The options this session was actually loaded with. A run has to be built
     /// from these rather than from the current settings, or a pending change the
     /// user has not reloaded for is refused by the loaded session.

@@ -176,6 +176,12 @@ public final class RealInferenceClient: AppModelLifecycleClient, @unchecked Send
         try await session.sharedRuntime()
     }
 
+    /// Changes when a load really replaces the model and its image tower, and
+    /// not when the model asked for was already there.
+    public var loadCount: Int {
+        get async { await session.loadCount }
+    }
+
     /// Hands the KV to the other user of the runner. An open conversation keeps
     /// its record, and its next turn prefills it again.
     public func lendKV() async {
@@ -344,6 +350,7 @@ actor RealInferenceSession {
     /// boundaries to stop at, and half a prefilled prompt is not a turn worth
     /// keeping — so a stop there has to cancel and let the conversation rewind.
     nonisolated let decodeBegan = Mutex<Bool>(false)
+    private(set) var loadCount = 0
 
     private var visionRuntime: (any VisionTower)? {
         didSet { publishTowerBytes() }
@@ -489,6 +496,7 @@ actor RealInferenceSession {
     func ensureLoaded(key: SessionLoadKey,
                       onState: @Sendable (AppModelLoadState) -> Void) async throws {
         if loadedKey == key, runner != nil { return }
+        loadCount += 1
 
         conversation = nil
         conversationTokens.withLock { $0 = 0 }

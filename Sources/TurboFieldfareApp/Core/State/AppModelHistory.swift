@@ -738,6 +738,10 @@ extension AppModel {
                 ?? AppInferenceError.conversationRestoreFailed("\(error)")
             return .replayRefused(id: id, error: refusal)
         }
+        // Stopped before the service was asked.
+        guard !isCancellationPending else {
+            return .replayNotStarted(id: id, error: .cancelled)
+        }
         do {
             let epoch = UUID()
             let kvTokens = try await lifecycle.restoreConversation(
@@ -762,6 +766,9 @@ extension AppModel {
             // needed was the service back.
             let appError = (restoreError as? AppInferenceError)
                 ?? .conversationRestoreFailed("\(restoreError)")
+            // Withdrawn while it waited for an HTTP request: the held
+            // conversation is still in the KV.
+            if appError == .cancelled { return .replayNotStarted(id: id, error: appError) }
             if case .connectionLost = appError {
                 // The transport has already dropped the connection, so this is
                 // the same loss a generation reports, and it has to leave the

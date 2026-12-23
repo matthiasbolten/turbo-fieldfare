@@ -523,7 +523,7 @@ public final class AppModel {
 
     public var hasStaleLoadedRuntime: Bool {
         guard loadState.isReady, let loadedRuntimeKey else { return false }
-        return loadedRuntimeKey != currentRuntimeKey
+        return !loadedRuntimeKey.serves(currentRuntimeKey)
     }
 
     // The three lifecycle actions gate on the whole send, not on `isRunning`:
@@ -798,7 +798,19 @@ public final class AppModel {
             && (imageAttachments.isEmpty || isImageInputAvailable)
     }
 
-    public var canCancel: Bool { isRunning && !isCancellationPending }
+    public var canCancel: Bool {
+        (isRunning || canWithdrawReplay) && !isCancellationPending
+    }
+
+    /// The message is for a saved chat, and an HTTP request has the model, so
+    /// the replay has not begun. Once it has, the KV is being replaced and
+    /// there is nothing to go back to.
+    private var canWithdrawReplay: Bool { screen.isReplaying && isWaitingForServer }
+
+    /// Stop takes Generate's place.
+    public var showsStopControl: Bool {
+        isRunning || canWithdrawReplay || (screen.isReplaying && isCancellationPending)
+    }
 
     /// The message has been sent and nothing has come back yet.
     ///
@@ -2878,9 +2890,19 @@ public final class AppModel {
             outputImageAttachments = turn.images.map(ChatImage.staged)
             outputText = ""
             isDrawnAsTheLiveTurn = true
-            if await !replayIntoKV(id: replayID, restoring: held) {
+            isCancellationPending = false
+            let isReplayed = await replayIntoKV(id: replayID, restoring: held)
+            let isStopped = isCancellationPending
+            isCancellationPending = false
+            if !isReplayed {
                 // The machine's `.restoreComposer` effect has already handed
                 // the message back with the reason it could not be replayed.
+                return
+            }
+            if isStopped {
+                // The stop came as the replay began. The chat is in the KV
+                // now, but its message must not run.
+                restoreComposer(turn, error: nil, withdrawingFromTranscript: true)
                 return
             }
         }

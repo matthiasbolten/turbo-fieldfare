@@ -2019,6 +2019,65 @@ import TurboFieldfare
                 "the failed restore left a fast path to a KV that no longer exists")
     }
 
+    /// An HTTP request can keep a message to a saved chat waiting for long. The
+    /// user can take it back, and the chat the model holds is not lost by it.
+    ///
+    /// `tooLate`: the replay begins at the moment of the stop and goes through.
+    /// Then the saved chat is the live one, but its message must not run.
+    @MainActor
+    @Test(arguments: [false, true])
+    func aMessageWaitingBehindAServerRequestCanBeTakenBack(tooLate: Bool) async throws {
+        let client = FakeInferenceClient(eventDelay: .milliseconds(1))
+        let (model, root) = try await readyModel(client)
+        defer { try? FileManager.default.removeItem(at: root) }
+        model.promptText = "first"
+        model.send()
+        try await finish(model)
+        let saved = try #require(model.history.selection)
+        model.newChat()
+        model.promptText = "held"
+        model.send()
+        try await finish(model)
+        let held = try #require(model.storedConversationID)
+        let answer = model.outputResponsePlainText
+        model.openConversation(id: saved)
+        try await waitUntil { await model.screen.document?.id == saved }
+
+        client.setRestoreMustWait(true, canBeWithdrawn: !tooLate)
+        model.promptText = "second"
+        model.send()
+        try await waitUntil { client.isRestoreWaiting }
+        #expect(!model.canCancel, "without a request in the way the replay runs")
+        #expect(!model.showsStopControl)
+        model.serverActivity = AppServerActivity(isGenerating: true, queued: 0)
+        #expect(model.canCancel)
+        #expect(model.showsStopControl)
+        model.cancel()
+        #expect(!model.canCancel)
+        if tooLate { client.setRestoreMustWait(false) }
+        try await waitUntil { await !model.isTurnInFlight }
+
+        #expect(model.promptText == "second")
+        #expect(model.error == nil, "a stop is not an error")
+        #expect(!model.isCancellationPending)
+        #expect(client.restoredLineages.count == (tooLate ? 1 : 0))
+        #expect(client.gateRejections.isEmpty)
+        #expect(model.storedConversationID == (tooLate ? saved : held))
+        #expect(model.serviceEpoch == model.conversation.epoch)
+        if !tooLate { #expect(model.outputResponsePlainText == answer) }
+
+        // It can be sent again.
+        client.setRestoreMustWait(false)
+        model.serverActivity = AppServerActivity()
+        #expect(model.canRun)
+        model.send()
+        try await finish(model)
+        #expect(model.error == nil)
+        #expect(client.gateRejections.isEmpty)
+        #expect(client.restoredLineages.count == 1)
+        #expect(model.conversation.turns.count == 4)
+    }
+
     /// Switching between two stored chats shows the one that was clicked, and
     /// only that one.
     ///
