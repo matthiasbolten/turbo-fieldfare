@@ -27,7 +27,8 @@ struct LocalServerRealModelTests {
 
     private func chat(_ client: DecodeServiceInferenceClient, _ prompt: String,
                       epoch: UUID? = nil, turn: Int? = nil, maxNew: Int = 32,
-                      images: [StagedImage] = [],
+                      images: [StagedImage] = [], model: URL = LocalServerSmoke.model,
+                      effort: String? = nil,
                       onFirstToken: @Sendable () -> Void = {}) async throws -> Turn {
         var result = Turn()
         // Without an epoch: a new chat, as the app's New Chat opens one, also
@@ -36,10 +37,10 @@ struct LocalServerRealModelTests {
         let epoch = epoch ?? UUID()
         if turn == 0 { try await client.resetConversation(epoch: epoch) }
         for try await event in client.generate(AppGenerationRequest(
-            modelDirectory: LocalServerSmoke.model.standardizedFileURL, prompt: prompt, imageAttachments: images,
+            modelDirectory: model.standardizedFileURL, prompt: prompt, imageAttachments: images,
             maxNewTokens: maxNew, maxContextTokens: 4_096, temperature: 0,
             runtimeOptions: Self.options, continuesConversation: true,
-            conversationEpoch: epoch, turnIndex: turn)) {
+            conversationEpoch: epoch, turnIndex: turn, reasoningEffort: effort)) {
             switch event {
             case .token(let token):
                 if result.text.isEmpty { onFirstToken() }
@@ -61,7 +62,8 @@ struct LocalServerRealModelTests {
         return ((response as? HTTPURLResponse)?.statusCode ?? 0, String(decoding: data, as: UTF8.self))
     }
 
-    private func ask(_ prompt: String, maxNew: Int, imageAt url: URL? = nil) async throws -> (Int, String) {
+    private func ask(_ prompt: String, maxNew: Int, imageAt url: URL? = nil,
+                     modelID: String = "gemma-4-26b-a4b-it", effort: String? = nil) async throws -> (Int, String) {
         var request = URLRequest(
             url: URL(string: "http://127.0.0.1:\(Self.port)/v1/chat/completions")!)
         request.httpMethod = "POST"
@@ -73,10 +75,12 @@ struct LocalServerRealModelTests {
             content = [["type": "image_url", "image_url": ["url": data]],
                        ["type": "text", "text": prompt]]
         }
-        request.httpBody = try JSONSerialization.data(withJSONObject: [
-            "model": "gemma-4-26b-a4b-it", "temperature": 0, "max_completion_tokens": maxNew,
+        var fields: [String: Any] = [
+            "model": modelID, "temperature": 0, "max_completion_tokens": maxNew,
             "messages": [["role": "user", "content": content]],
-        ])
+        ]
+        if let effort { fields["reasoning_effort"] = effort }
+        request.httpBody = try JSONSerialization.data(withJSONObject: fields)
         let (data, response) = try await URLSession.shared.data(for: request)
         return ((response as? HTTPURLResponse)?.statusCode ?? 0, String(decoding: data, as: UTF8.self))
     }
@@ -288,6 +292,137 @@ struct LocalServerRealModelTests {
         await #expect(throws: URLError.self) { _ = try await get("/health") }
         _ = try await client.startServer(port: Self.port, queueLimit: 1)
         #expect(try await ask("Say hello.", maxNew: 8).0 == 200)
+        await client.unload()
+        await #expect(throws: URLError.self) { _ = try await get("/health") }
+    }
+
+    enum Family: String, CaseIterable {
+        case gemma4, qwen36, qwen4, inkling2
+        var model: URL { URL(fileURLWithPath: "scratch/\(rawValue).gturbo", isDirectory: true) }
+        var isInstalled: Bool {
+            [model.path, "scratch/\(rawValue).vision.gturbo"].allSatisfy {
+                FileManager.default.fileExists(atPath: $0 + "/manifest.json")
+            }
+        }
+        var modelID: String {
+            switch self {
+            case .gemma4: "gemma-4-26b-a4b-it"
+            case .qwen36: "qwen3.6-35b-a3b"
+            case .qwen4: "qwen4-35b-a3b"
+            case .inkling2: "inkling-2-mini"
+            }
+        }
+        /// Without thinking, and with. The record of a turn with thinking has
+        /// to be replayed as the model wrote it.
+        var efforts: [String?] {
+            switch self {
+            case .gemma4, .qwen36: [nil]
+            case .qwen4: ["off", "low"]
+            case .inkling2: ["none", "low"]
+            }
+        }
+    }
+
+    /// What the families do differently, one model after the other: replaying
+    /// a chat after a request, a restore, an image, and a stop.
+    @Test(.timeLimit(.minutes(10)), arguments: Family.allCases.filter(\.isInstalled))
+    func everyInstalledModelSharesItselfWithTheServer(family: Family) async throws {
+        let data = FileManager.default.temporaryDirectory
+            .appendingPathComponent("local-server-smoke-\(UUID())", isDirectory: true)
+        try FileManager.default.createDirectory(at: data, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: data) }
+        let client = DecodeServiceInferenceClient(
+            serviceURL: LocalServerSmoke.service.standardizedFileURL, appDataDirectory: data)
+        defer { client.shutdownForTermination() }
+        try await client.ensureLoaded(
+            modelDirectory: family.model.standardizedFileURL, maxContextTokens: 4_096,
+            options: Self.options, forceLogitsHead: true, onState: { _ in })
+        let endpoint = try await client.startServer(port: Self.port, queueLimit: 1)
+        #expect(endpoint.modelID == family.modelID)
+        #expect(try await get("/v1/models").1.contains(family.modelID))
+        func show(_ what: String, _ text: String) {
+            print("[\(family)] \(what): \(text.replacingOccurrences(of: "\n", with: "⏎"))")
+        }
+        let plain = family.efforts[0]
+        func request(_ prompt: String, maxNew: Int = 60, imageAt url: URL? = nil) async throws -> String {
+            let (status, body) = try await ask(prompt, maxNew: maxNew, imageAt: url,
+                                               modelID: family.modelID, effort: plain)
+            #expect(status == 200, "\(body)")
+            show("http", body)
+            return body
+        }
+
+        for effort in family.efforts {
+            var record: AppDiagnostics?
+            for disturbed in [false, true] {
+                let epoch = UUID()
+                let opening = try await chat(
+                    client, "My cat is called Zanzibar. Reply with just: OK", epoch: epoch,
+                    turn: 0, maxNew: 400, model: family.model, effort: effort)
+                record = opening.end
+                if disturbed {
+                    #expect(try await request("What is 2+3? Reply with just the number.").contains("5"))
+                }
+                let reply = try await chat(
+                    client, "What is my cat called? Reply with just the name.", epoch: epoch,
+                    turn: 1, maxNew: 400, model: family.model, effort: effort)
+                show("effort \(effort ?? "-") disturbed \(disturbed) cached \(reply.end?.cachedPromptTokens ?? -1)", reply.text)
+                #expect(reply.text.contains("Zanzibar"))
+                #expect((reply.end?.cachedPromptTokens == 0) == disturbed)
+            }
+            // The same chat from its record, as from the sidebar.
+            let end = try #require(record)
+            _ = try await request("Say hello.")
+            let restored = UUID()
+            _ = try await client.restoreConversation(
+                AppConversationLineage(
+                    tokenIDs: (end.promptTokenIDs ?? []) + (end.generatedTokenIDs ?? []),
+                    boundaryTokenIDs: end.boundaryTokenIDs ?? [],
+                    boundaryNeedsReplay: end.boundaryNeedsReplay ?? false, committedTurns: 1),
+                epoch: restored, options: Self.options, maxContextTokens: 4_096,
+                onPrefillProgress: { _, _ in })
+            let resumed = try await chat(
+                client, "What is my cat called? Reply with just the name.", epoch: restored,
+                turn: 1, maxNew: 400, model: family.model, effort: effort)
+            show("effort \(effort ?? "-") restored", resumed.text)
+            #expect(resumed.text.contains("Zanzibar"))
+            #expect((resumed.end?.cachedPromptTokens ?? 0) > 0)
+        }
+
+        // An image in the chat, a request with another in between. The answer
+        // to the second question is only in the picture.
+        let store = AppImageAttachmentStore()
+        let image = try store.stage(
+            URL(fileURLWithPath: "docs/assets/turbofieldfare-logo-rounded.png"))
+        defer { try? FileManager.default.removeItem(at: image.fileURL) }
+        let other = URL(fileURLWithPath:
+            "Tests/TurboFieldfare/Core/Runtime/Vision/Fixtures/images/nasa-pia21216.jpg")
+        for disturbed in [false, true] {
+            let epoch = UUID()
+            let opening = try await chat(
+                client, "Is there an animal in this picture? Reply with just yes or no.",
+                epoch: epoch, turn: 0, maxNew: 400, images: [image], model: family.model,
+                effort: plain)
+            show("image opening", opening.text)
+            #expect(!opening.text.lowercased().contains("bird"))
+            if disturbed { _ = try await request("Describe this image in one sentence.", imageAt: other) }
+            let reply = try await chat(
+                client, "Which kind of animal is it? Reply with just one word.", epoch: epoch,
+                turn: 1, maxNew: 400, model: family.model, effort: plain)
+            #expect((reply.end?.cachedPromptTokens == 0) == disturbed)
+            show("image disturbed \(disturbed)", reply.text)
+            #expect(["bird", "robin", "fieldfare"].contains { reply.text.lowercased().contains($0) },
+                    "the chat's image is gone")
+        }
+
+        // Stopping a chat leaves the server working.
+        let (started, startedContinuation) = AsyncStream.makeStream(of: Void.self)
+        async let stopped = chat(client, "Count from 1 to 500.", maxNew: 800, model: family.model,
+                                 effort: plain) { startedContinuation.finish() }
+        for await _ in started {}
+        client.cancel()
+        #expect((try await stopped.end?.generatedTokens ?? 800) < 800)
+        #expect(try await request("What is 2+3? Reply with just the number.").contains("5"))
         await client.unload()
         await #expect(throws: URLError.self) { _ = try await get("/health") }
     }
