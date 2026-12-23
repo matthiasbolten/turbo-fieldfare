@@ -246,7 +246,9 @@ import TurboFieldfare
         let staged = try attachments.stage(source)
         model.setComposerAttachmentsForTesting([staged])
         await gate.open()
+        let ended = client.endedConversations
         await deletion.value
+        #expect(client.endedConversations == ended + 1, "its images stay in memory otherwise")
         #expect(model.history.entry(held) == nil)
         #expect(model.history.selection == viewed)
         #expect(model.screen.conversationID == viewed)
@@ -2132,6 +2134,11 @@ import TurboFieldfare
         #expect(model.storedConversationID == (tooLate ? saved : held))
         #expect(model.serviceEpoch == model.conversation.epoch)
         if !tooLate { #expect(model.outputResponsePlainText == answer) }
+        #expect(model.outputPromptText == (tooLate ? "first" : "held"))
+        // The saved chat is on screen either way, from its file or live.
+        #expect(model.outputConversationPlainText.contains("You:\nfirst"))
+        #expect(!model.outputConversationPlainText.contains("second"))
+        #expect(!model.displayedAnswerPlainText.isEmpty)
 
         // It can be sent again.
         client.setRestoreMustWait(false)
@@ -2143,6 +2150,47 @@ import TurboFieldfare
         #expect(client.gateRejections.isEmpty)
         #expect(client.restoredLineages.count == 1)
         #expect(model.conversation.turns.count == 4)
+    }
+
+    /// A replay that fails gives the held chat its live fields back. When they
+    /// drew a rewound message, the exchange before it has to stay as well.
+    @MainActor
+    @Test func aFailedReplayKeepsTheExchangeBeforeARewoundMessage() async throws {
+        let client = FakeInferenceClient(eventDelay: .milliseconds(1))
+        let (model, root) = try await readyModel(client)
+        defer { try? FileManager.default.removeItem(at: root) }
+        model.promptText = "saved"
+        model.send()
+        try await finish(model)
+        let saved = try #require(model.history.selection)
+        model.newChat()
+        model.promptText = "held"
+        model.send()
+        try await finish(model)
+        let held = try #require(model.storedConversationID)
+        client.failNextGeneration(with: .unknown("failed"))
+        model.promptText = "rewound"
+        model.send()
+        try await finish(model)
+        let shown = model.outputConversationPlainText
+        #expect(shown.contains("You:\nheld"))
+        #expect(shown.contains("You:\nrewound"))
+
+        model.openConversation(id: saved)
+        try await waitUntil { await model.screen.document?.id == saved }
+        client.setRestoreMustWait(true)
+        model.promptText = "never runs"
+        model.send()
+        try await waitUntil { client.isRestoreWaiting }
+        model.serverActivity = AppServerActivity(isGenerating: true, queued: 0)
+        model.cancel()
+        try await waitUntil { await !model.isTurnInFlight }
+        #expect(client.restoredLineages.isEmpty)
+
+        model.openConversation(id: held)
+        #expect(model.screen == .live)
+        #expect(model.transcriptHistory.map(\.user.text) == ["held"])
+        #expect(model.outputConversationPlainText == shown)
     }
 
     /// Switching between two stored chats shows the one that was clicked, and

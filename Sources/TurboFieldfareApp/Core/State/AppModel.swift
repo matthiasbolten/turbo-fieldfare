@@ -80,7 +80,13 @@ public final class AppModel {
     /// Thinking text of the current or last run (Inkling); empty otherwise.
     public var outputReasoningText: String = ""
     public var runState: RunState = .idle
-    public var runtimeOptions = AppRuntimeOptions()
+    public var runtimeOptions = AppRuntimeOptions() {
+        didSet {
+            if runtimeOptions.prefillEnabled != oldValue.prefillEnabled {
+                serverPrefillDidChange()
+            }
+        }
+    }
     public var maxNewTokensOverride: Int?
     /// Settable only through `setMaxContextTokens`, because changing it changes
     /// which stored conversations can be continued — and what is on screen has
@@ -250,6 +256,13 @@ public final class AppModel {
     /// What the generation stage left behind, read by the stage that decides
     /// whether the message is committed or goes back to the composer.
     private var turnOutcome: TurnOutcome = .committed
+    /// The run whose message the live fields still draw although it was
+    /// rewound. Only while it is `runIdentity`: every later message or exchange
+    /// put into the live fields raises that.
+    private var rewoundRunIdentity: Int?
+    /// Whether the live fields draw a message that is not in the conversation,
+    /// instead of its newest exchange.
+    private var liveFieldsHoldRewoundTurn: Bool { rewoundRunIdentity == runIdentity }
     /// The send waiting for its turn to end, with the run it belongs to.
     private var turnCompletion:
         (generation: Int, continuation: CheckedContinuation<Void, Never>)?
@@ -933,8 +946,11 @@ public final class AppModel {
             return screen.document?.pairs ?? []
         case .live, .unreadable:
             let pairs = conversation.completedPairs
-            let live = conversation.hasTurnInFlight ? pairs
-                : (pairs.isEmpty ? pairs : Array(pairs.dropLast()))
+            // The newest pair is left to the live fields, but only while they
+            // draw it. They keep a rewound message until the next send, and
+            // holding the pair back then left it out of the transcript.
+            let live = conversation.hasTurnInFlight || liveFieldsHoldRewoundTurn
+                ? pairs : Array(pairs.dropLast())
             return conversation.outOfContextPairs + live
         }
     }
@@ -2722,6 +2738,12 @@ public final class AppModel {
         // and sent two resets for one new chat. The old conversation ends now,
         // though: its images stay in memory as long as it does, and with only
         // the local server in use no next turn would come.
+        endServiceConversation()
+    }
+
+    /// Gives up the conversation the service holds, and with it the images it
+    /// keeps in memory for a replay.
+    func endServiceConversation() {
         if serviceEpoch != nil, loadState.isReady {
             (client as? AppModelLifecycleClient)?.endConversation()
         }
@@ -2848,6 +2870,7 @@ public final class AppModel {
         let images: [ChatImage]
         let answer: String
         let reasoning: String
+        let isRewound: Bool
     }
 
     /// The one path a message takes, in stages.
@@ -2898,7 +2921,8 @@ public final class AppModel {
             let held = LiveTurnPresentation(
                 epoch: conversation.epoch, prompt: outputPromptText,
                 images: outputImageAttachments, answer: outputResponsePlainText,
-                reasoning: outputReasoningText)
+                reasoning: outputReasoningText,
+                isRewound: liveFieldsHoldRewoundTurn)
             runIdentity &+= 1
             generationTranscriptMailbox?.reset()
             outputReasoningText = ""
@@ -2920,6 +2944,7 @@ public final class AppModel {
                 // The stop came as the replay began. The chat is in the KV
                 // now, but its message must not run.
                 restoreComposer(turn, error: nil, withdrawingFromTranscript: true)
+                showNewestExchangeInLiveFields()
                 return
             }
         }
@@ -2933,6 +2958,7 @@ public final class AppModel {
             restoreComposer(turn, error: .invalidRequest(
                 "This conversation is already sending a turn."),
                 withdrawingFromTranscript: isDrawnAsTheLiveTurn)
+            if isDrawnAsTheLiveTurn { showNewestExchangeInLiveFields() }
             return
         }
 
@@ -2947,6 +2973,7 @@ public final class AppModel {
                 turn,
                 error: (error as? AppInferenceError) ?? .unknown("\(error)"),
                 withdrawingFromTranscript: isDrawnAsTheLiveTurn)
+            if isDrawnAsTheLiveTurn { showNewestExchangeInLiveFields() }
             return
         }
 
@@ -2967,6 +2994,7 @@ public final class AppModel {
             restoreComposer(turn, error: .invalidRequest(
                 "Could not prepare the attached images for this run: \(error)"),
                 withdrawingFromTranscript: isDrawnAsTheLiveTurn)
+            if isDrawnAsTheLiveTurn { showNewestExchangeInLiveFields() }
             return
         }
         request.imageAttachments = retained
@@ -3095,8 +3123,28 @@ public final class AppModel {
             generationTranscriptMailbox?.reset()
             generationTranscriptMailbox?.append(held.answer)
             outputReasoningText = held.reasoning
+            if held.isRewound { rewoundRunIdentity = runIdentity }
         }
         return false
+    }
+
+    /// Draws the newest exchange of a chat that was replayed for a message that
+    /// then did not run.
+    ///
+    /// Between turns `transcriptHistory` leaves that exchange to the live
+    /// fields. After a replay they held the message instead, and with it
+    /// withdrawn the exchange was in neither place.
+    private func showNewestExchangeInLiveFields() {
+        guard case .live = screen, !conversation.hasTurnInFlight,
+              let newest = conversation.completedPairs.last else { return }
+        runIdentity &+= 1
+        outputPromptText = newest.user.text
+        outputImageAttachments = newest.user.images
+        outputText = newest.assistant.text
+        generationTranscriptMailbox?.reset()
+        generationTranscriptMailbox?.append(newest.assistant.text)
+        // Not part of a stored chat.
+        outputReasoningText = ""
     }
 
     /// Puts a turn that never reached the model, or one the runtime rewound,
@@ -3297,8 +3345,13 @@ public final class AppModel {
         // next run overwrote without releasing — one staged file per image,
         // until quit. Recorded rather than handed back here: the send pipeline
         // is holding the message, and it is the one place that gives it back.
-        if conversation.abandonTurn() != nil { turnOutcome = .rewound }
+        if conversation.abandonTurn() != nil { recordRewoundTurn() }
         finishTerminalRun()
+    }
+
+    private func recordRewoundTurn() {
+        turnOutcome = .rewound
+        rewoundRunIdentity = runIdentity
     }
 
     private func materializeServiceTranscript() {
@@ -3321,7 +3374,7 @@ public final class AppModel {
             // them retype it.
             abandoned = conversation.abandonTurn()
         }
-        if abandoned != nil { turnOutcome = .rewound }
+        if abandoned != nil { recordRewoundTurn() }
         finishTerminalRun()
         if case .connectionLost = appError {
             recordLostServiceConnection(appError)

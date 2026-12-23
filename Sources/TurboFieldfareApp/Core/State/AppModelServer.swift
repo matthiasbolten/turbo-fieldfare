@@ -133,6 +133,9 @@ extension AppModel {
             default: break
             }
         case .connectionLost(let reason):
+            // Of a service that was replaced meanwhile: the model in use now
+            // is not affected.
+            if (client as? any AppServerControlling)?.isConnectedToService == true { return }
             // With no server in use, the next turn or load finds out.
             switch serverState {
             case .starting, .running, .stopping: serviceWasLost(.connectionLost(reason))
@@ -209,10 +212,12 @@ extension AppModel {
             await previous?.value
             guard let current = self?.serverGeneration, current == generation else { return }
             self?.serverMayBeOpen = true
+            guard let prefillEnabled = self?.runtimeOptions.prefillEnabled else { return }
             let result: AppServerState
             do {
                 result = .running(try await controller.startServer(
-                    port: settings.port, queueLimit: settings.queueLimit))
+                    port: settings.port, queueLimit: settings.queueLimit,
+                    prefillEnabled: prefillEnabled))
             } catch AppInferenceError.connectionLost(let reason) {
                 guard let self, generation == self.serverGeneration else { return }
                 self.serviceWasLost(.connectionLost(reason))
@@ -226,6 +231,18 @@ extension AppModel {
             }
             guard let self, generation == self.serverGeneration else { return }
             self.serverState = result
+            // Changed while the server was starting.
+            if self.runtimeOptions.prefillEnabled != prefillEnabled {
+                self.serverPrefillDidChange()
+            }
         }
+    }
+
+    /// Prefill is chosen per request, so a running server takes it over without
+    /// a reload or a restart.
+    func serverPrefillDidChange() {
+        guard serverState.endpoint != nil else { return }
+        (client as? any AppServerControlling)?
+            .setServerPrefill(runtimeOptions.prefillEnabled)
     }
 }

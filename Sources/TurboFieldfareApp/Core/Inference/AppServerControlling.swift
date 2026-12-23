@@ -35,10 +35,17 @@ public enum AppServerNotification: Equatable, Sendable {
 public protocol AppServerControlling: AnyObject, Sendable {
     /// Opens the server on the loaded model, or throws with a reason the user
     /// can act on. Loading or unloading a model ends it.
-    func startServer(port: Int, queueLimit: Int) async throws -> AppServerEndpoint
+    func startServer(port: Int, queueLimit: Int, prefillEnabled: Bool)
+        async throws -> AppServerEndpoint
+    /// Applies to the requests that begin after it, like the chat's own
+    /// setting. Does nothing while no server is open.
+    func setServerPrefill(_ isEnabled: Bool)
     /// Ends the server and the requests it is working on. Throws when nothing
     /// confirmed that it ended; the connection to the service is then closed.
     func stopServer() async throws
+    /// Whether a service is connected now. A loss is reported from another
+    /// thread and can arrive when the next service is already in use.
+    var isConnectedToService: Bool { get }
     /// `handler` runs on any thread, in order.
     func observeServer(_ handler: @escaping @Sendable (AppServerNotification) -> Void)
 }

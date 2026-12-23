@@ -111,7 +111,7 @@ struct LocalServerRealModelTests {
                 forceLogitsHead: true, onState: { _ in })
         }
         try await load()
-        let endpoint = try await client.startServer(port: Self.port, queueLimit: 1)
+        let endpoint = try await client.startServer(port: Self.port, queueLimit: 1, prefillEnabled: true)
         #expect(endpoint.modelID == "gemma-4-26b-a4b-it")
         #expect(try await get("/health").0 == 200)
         #expect(try await get("/v1/models").1.contains(endpoint.modelID))
@@ -272,25 +272,26 @@ struct LocalServerRealModelTests {
         #expect(taken)
         do {
             _ = try await client.startServer(
-                port: Int(UInt16(bigEndian: address.sin_port)), queueLimit: 1)
+                port: Int(UInt16(bigEndian: address.sin_port)), queueLimit: 1,
+                prefillEnabled: true)
             Issue.record("started on a port in use")
         } catch let error as AppInferenceError {
             #expect(error.diagnosticMessage.contains("already in use"))
         }
         await #expect(throws: URLError.self) { _ = try await get("/health") }
-        _ = try await client.startServer(port: Self.port, queueLimit: 1)
+        _ = try await client.startServer(port: Self.port, queueLimit: 1, prefillEnabled: true)
         #expect(try await get("/health").0 == 200)
 
         // Off, a reload during a request, and an unload each free the port.
         try await client.stopServer()
         await #expect(throws: URLError.self) { _ = try await get("/health") }
-        _ = try await client.startServer(port: Self.port, queueLimit: 1)
+        _ = try await client.startServer(port: Self.port, queueLimit: 1, prefillEnabled: true)
         let interrupted = Task { try await ask("Count from 1 to 500.", maxNew: 800) }
         try await waitFor("generating") { $0.isGenerating }
         try await load()
         #expect((try? await interrupted.value)?.0 != 200)
         await #expect(throws: URLError.self) { _ = try await get("/health") }
-        _ = try await client.startServer(port: Self.port, queueLimit: 1)
+        _ = try await client.startServer(port: Self.port, queueLimit: 1, prefillEnabled: true)
         #expect(try await ask("Say hello.", maxNew: 8).0 == 200)
         await client.unload()
         await #expect(throws: URLError.self) { _ = try await get("/health") }
@@ -337,7 +338,7 @@ struct LocalServerRealModelTests {
         try await client.ensureLoaded(
             modelDirectory: family.model.standardizedFileURL, maxContextTokens: 4_096,
             options: Self.options, forceLogitsHead: true, onState: { _ in })
-        let endpoint = try await client.startServer(port: Self.port, queueLimit: 1)
+        let endpoint = try await client.startServer(port: Self.port, queueLimit: 1, prefillEnabled: true)
         #expect(endpoint.modelID == family.modelID)
         #expect(try await get("/v1/models").1.contains(family.modelID))
         func show(_ what: String, _ text: String) {
@@ -427,6 +428,38 @@ struct LocalServerRealModelTests {
         await #expect(throws: URLError.self) { _ = try await get("/health") }
     }
 
+    /// The setting counts for each request, whatever the model was loaded with.
+    @Test(.timeLimit(.minutes(5))) func prefillCanBeChangedWhileTheServerRuns() async throws {
+        let data = FileManager.default.temporaryDirectory
+            .appendingPathComponent("local-server-smoke-\(UUID())", isDirectory: true)
+        try FileManager.default.createDirectory(at: data, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: data) }
+        let client = DecodeServiceInferenceClient(
+            serviceURL: LocalServerSmoke.service.standardizedFileURL, appDataDirectory: data)
+        defer { client.shutdownForTermination() }
+        try await client.ensureLoaded(
+            modelDirectory: LocalServerSmoke.model.standardizedFileURL, maxContextTokens: 4_096,
+            options: AppRuntimeOptions(prefillEnabled: false),
+            forceLogitsHead: true, onState: { _ in })
+        _ = try await client.startServer(port: Self.port, queueLimit: 1, prefillEnabled: true)
+        func seconds(_ topic: String) async throws -> Double {
+            let filler = String(repeating: "The \(topic) stood at the end of the long road. ",
+                                count: 50)
+            let start = ContinuousClock.now
+            #expect(try await ask(filler + "Reply with just: OK", maxNew: 2).0 == 200)
+            let took = ContinuousClock.now - start
+            return Double(took.components.seconds) + Double(took.components.attoseconds) / 1e18
+        }
+        _ = try await seconds("warm-up")
+        let on = try await seconds("house")
+        client.setServerPrefill(false)
+        let off = try await seconds("tree")
+        client.setServerPrefill(true)
+        let onAgain = try await seconds("church")
+        print("prefill on \(on) s, off \(off) s, on \(onAgain) s")
+        #expect(off > 1.5 * max(on, onAgain))
+    }
+
     /// Images need 16 slots. With 8 the server says so before it reads one.
     @Test(.enabled(if: FileManager.default.fileExists(
             atPath: "scratch/gemma4.vision.gturbo/manifest.json")),
@@ -443,7 +476,7 @@ struct LocalServerRealModelTests {
             modelDirectory: LocalServerSmoke.model.standardizedFileURL, maxContextTokens: 4_096,
             options: AppRuntimeOptions(expertCacheSlots: 8, prefillEnabled: false),
             forceLogitsHead: true, onState: { _ in })
-        _ = try await client.startServer(port: Self.port, queueLimit: 1)
+        _ = try await client.startServer(port: Self.port, queueLimit: 1, prefillEnabled: true)
         #expect(try await get("/health").1.contains("too-few-cache-slots"))
         let (status, body) = try await ask(
             "What is this?", maxNew: 8,
@@ -469,7 +502,7 @@ struct LocalServerRealModelTests {
         try await client.ensureLoaded(
             modelDirectory: LocalServerSmoke.model.standardizedFileURL, maxContextTokens: 4_096,
             options: Self.options, forceLogitsHead: true, onState: { _ in })
-        _ = try await client.startServer(port: Self.port, queueLimit: 1)
+        _ = try await client.startServer(port: Self.port, queueLimit: 1, prefillEnabled: true)
 
         let fixtures = URL(fileURLWithPath: "Tests/TurboFieldfare/Core/Runtime/Vision/Fixtures/images")
         let store = AppImageAttachmentStore()

@@ -417,8 +417,7 @@ public final class DecodeServiceInferenceClient: AppModelLifecycleClient,
     /// Nobody waits for it. Every later command goes behind it on the same
     /// socket, so it cannot reach the conversation that comes next.
     public func endConversation() {
-        guard let handles = currentHandles() else { return }
-        try? write(.endConversation, to: handles.input, expecting: handles.responses)
+        sendCommand(.endConversation)
     }
 
     /// Replays a stored conversation onto the service and waits for it to say
@@ -525,7 +524,10 @@ public final class DecodeServiceInferenceClient: AppModelLifecycleClient,
         for id in stopped.toCancel { sendCancel(.cancelGeneration(id)) }
     }
 
-    private func sendCancel(_ command: DecodeServiceCommand) {
+    private func sendCancel(_ command: DecodeServiceCommand) { sendCommand(command) }
+
+    /// For commands without an answer.
+    private func sendCommand(_ command: DecodeServiceCommand) {
         guard let handles = currentHandles() else { return }
         try? write(command, to: handles.input, expecting: handles.responses)
     }
@@ -538,11 +540,24 @@ public final class DecodeServiceInferenceClient: AppModelLifecycleClient,
         serverObserver.withLock { $0 = handler }
     }
 
-    public func startServer(port: Int, queueLimit: Int) async throws -> AppServerEndpoint {
+    /// Only looks. `currentHandles` also tears a dead connection down, which
+    /// can take a while.
+    public var isConnectedToService: Bool {
+        guard let router = installedRouter else { return false }
+        return !router.isTerminated
+    }
+
+    public func setServerPrefill(_ isEnabled: Bool) {
+        sendCommand(.setHTTPServerPrefill(isEnabled))
+    }
+
+    public func startServer(port: Int, queueLimit: Int, prefillEnabled: Bool)
+        async throws -> AppServerEndpoint {
         guard let handles = currentHandles() else {
             throw AppInferenceError.connectionLost("the decode service connection is gone")
         }
-        let request = DecodeStartServerRequest(port: port, queueLimit: queueLimit)
+        let request = DecodeStartServerRequest(
+            port: port, queueLimit: queueLimit, prefillEnabled: prefillEnabled)
         try write(.startHTTPServer(request), to: handles.input, expecting: handles.responses)
         let event = try await transport(expecting: handles.responses) {
             try await handles.responses.next(

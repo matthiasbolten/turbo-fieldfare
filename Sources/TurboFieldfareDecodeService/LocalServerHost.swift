@@ -13,12 +13,14 @@ actor LocalServerHost {
     private enum Command: Sendable {
         case start(DecodeStartServerRequest)
         case stop(UUID?)
+        case setPrefill(Bool)
     }
 
     struct Running {
         let id: UUID
         let modelID: String
         let releaseKV: @Sendable () async -> Void
+        let setPrefill: @Sendable (Bool) async -> Void
         let shutdown: @Sendable () async throws -> Void
     }
 
@@ -76,6 +78,9 @@ actor LocalServerHost {
     /// `requestID` is nil when the app is gone and nobody waits for the answer.
     nonisolated func stop(_ requestID: UUID?) { commands.yield(.stop(requestID)) }
 
+    /// In order with the starts, so it reaches the server it was meant for.
+    nonisolated func setPrefill(_ isEnabled: Bool) { commands.yield(.setPrefill(isEnabled)) }
+
     /// Called before a load or unload. Ends the server and its requests, and
     /// with them every reference it held to the model.
     func modelWillChange(loading directory: URL? = nil) async {
@@ -128,6 +133,8 @@ actor LocalServerHost {
                     kind: .serverFailed, generationID: request.requestID,
                     error: Self.message(for: error, port: request.port)))
             }
+        case .setPrefill(let isEnabled):
+            await running?.setPrefill(isEnabled)
         case .stop(let requestID):
             await stopRunning()
             if let requestID {
@@ -155,6 +162,7 @@ actor LocalServerHost {
             visionRuntimeError: shared.visionRuntimeError,
             visionResidencyPolicy: shared.visionResidencyPolicy,
             visionPackURL: visionPack.url, visionPackBaseline: visionPack.baseline))
+        await session.setPrefillEnabled(request.prefillEnabled)
         await coordinator.setQueueLimit(request.queueLimit)
         let modelID = request.modelID ?? session.defaultModelID
         let server = TurboFieldfareHTTPServer(
@@ -173,6 +181,7 @@ actor LocalServerHost {
         }
         return Running(id: request.requestID, modelID: modelID,
                        releaseKV: { await session.releaseKV() },
+                       setPrefill: { await session.setPrefillEnabled($0) },
                        shutdown: { try await server.shutdown() })
     }
 

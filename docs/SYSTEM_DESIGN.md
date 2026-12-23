@@ -562,6 +562,9 @@ runner and vision tower instead of loading its own.
   (`surrenderKV()`), and its next turn replays them. Before a chat turn, the
   server drops its prompt cache (`releaseKV()`). Neither side continues from
   the other's tokens.
+- **Prefill** is chosen per request in the chat, so the app also passes it to
+  the server, at the start and with every change. Each setting has its own
+  prompt-cache domain.
 - **Lifetime.** The server ends before the model is replaced or unloaded, and
   when the app goes away. All events to the app share one locked writer.
 

@@ -762,7 +762,11 @@ final class HistoryHarness {
             failures.append("the live conversation holds \(live.count) exchange(s), "
                 + "\(expected.count) expected")
         }
-        if onScreen.map(\.user.text) != reference.outOfContext + Array(live.dropLast()) {
+        // Every exchange once: the newest in the live fields when they draw it,
+        // and above them when they draw a message that was rewound.
+        let liveDrawsNewest = live.last != nil && model.outputPromptText == live.last
+        let above = liveDrawsNewest ? Array(live.dropLast()) : live
+        if onScreen.map(\.user.text) != reference.outOfContext + above {
             failures.append("the transcript above the live turn is not the rest of "
                 + "the conversation")
         }

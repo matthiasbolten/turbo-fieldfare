@@ -85,6 +85,21 @@ public struct RuntimeConfiguration: Sendable, Equatable {
         self.earlyExpertRead = earlyExpertRead
     }
 
+    /// The same configuration with prefill on or off. It stays off when the
+    /// expert cache has fewer slots than chunked prefill needs.
+    public func withPrefill(_ isEnabled: Bool) -> RuntimeConfiguration {
+        RuntimeConfiguration(
+            expertCacheSlots: expertCacheSlots,
+            expertCachePolicy: expertCachePolicy,
+            rdadvisePolicy: rdadvisePolicy,
+            prefillEnabled: isEnabled
+                && expertCacheSlots >= Self.minimumExpertCacheSlotsForChunkedPrefill,
+            prefillChunkTokens: prefillChunkTokens,
+            prefillAttentionPath: prefillAttentionPath,
+            forceLogitsHead: headPath == .logits,
+            earlyExpertRead: earlyExpertRead)
+    }
+
     public static var production: RuntimeConfiguration {
         RuntimeConfiguration()
     }

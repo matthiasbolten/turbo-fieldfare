@@ -1063,6 +1063,7 @@ extension AppModel {
                     if let viewed = screen.conversationID, viewed != id {
                         // Only the deleted lineage ends. The reader and its
                         // composer belong to a different, still-durable chat.
+                        endServiceConversation()
                         prepareServiceRecoveryForReplay(includingLiveTurn: true)
                         storedConversationID = nil
                         pendingServiceRecoveryConversationID = nil

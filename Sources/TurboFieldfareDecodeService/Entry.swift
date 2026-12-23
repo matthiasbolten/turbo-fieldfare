@@ -84,6 +84,9 @@ enum DecodeServiceError: Error, CustomStringConvertible {
                     case .stopHTTPServer(let requestID):
                         localServer.stop(requestID)
                         continue
+                    case .setHTTPServerPrefill(let isEnabled):
+                        localServer.setPrefill(isEnabled)
+                        continue
                     default: break
                     }
                     commands.append(command)
@@ -468,7 +471,8 @@ enum DecodeServiceError: Error, CustomStringConvertible {
                         continuation.resume()
                     }
                 }
-            case .cancel, .cancelGeneration, .startHTTPServer, .stopHTTPServer:
+            case .cancel, .cancelGeneration, .startHTTPServer, .stopHTTPServer,
+                 .setHTTPServerPrefill:
                 break // the input thread's
             case .unload(let requestID):
                 await localServer.modelWillChange()

@@ -57,12 +57,15 @@ import TurboFieldfareDecodeProtocol
         defer { client.shutdownForTermination() }
         let (seen, continuation) = AsyncStream.makeStream(of: AppServerNotification.self)
         client.observeServer { continuation.yield($0) }
-        let starting = Task { try await client.startServer(port: 9_001, queueLimit: 2) }
+        let starting = Task {
+            try await client.startServer(port: 9_001, queueLimit: 2, prefillEnabled: false)
+        }
         guard case .startHTTPServer(let request) = try await socket.readCommand() else {
             Issue.record("expected a start"); return
         }
         #expect(request.port == 9_001)
         #expect(request.queueLimit == 2)
+        #expect(!request.prefillEnabled)
         try socket.send(DecodeServiceEvent(
             kind: .serverStarted, generationID: request.requestID,
             serverPort: 9_001, serverModelID: "model"))
@@ -79,10 +82,16 @@ import TurboFieldfareDecodeProtocol
             == .activity(AppServerActivity(isGenerating: true, queued: 1)))
         #expect(client.currentInferenceMemoryBytes == 123)
         #expect(client.currentInferenceTowerBytes == 45)
+        client.setServerPrefill(true)
+        guard case .setHTTPServerPrefill(true) = try await socket.readCommand() else {
+            Issue.record("the setting was not passed on"); return
+        }
+        #expect(client.isConnectedToService)
         try socket.peer.close()
         guard case .connectionLost? = await notifications.next() else {
             Issue.record("the loss was not reported"); return
         }
+        #expect(!client.isConnectedToService)
     }
 
     /// Whatever ends a start that is not an answer is a lost service, so that
@@ -90,7 +99,7 @@ import TurboFieldfareDecodeProtocol
     @Test func aServiceThatDiesWhileStartingIsALostConnection() async throws {
         let (client, socket) = try await loadedClient()
         defer { client.shutdownForTermination() }
-        let starting = Task { try await client.startServer(port: 9_003, queueLimit: 0) }
+        let starting = Task { try await client.startServer(port: 9_003, queueLimit: 0, prefillEnabled: true) }
         _ = try await socket.readCommand()
         try socket.peer.close()
         do {
@@ -223,7 +232,7 @@ import TurboFieldfareDecodeProtocol
     @Test func aRefusedStartCarriesTheServicesReason() async throws {
         let (client, socket) = try await loadedClient()
         defer { client.shutdownForTermination() }
-        let starting = Task { try await client.startServer(port: 9_002, queueLimit: 0) }
+        let starting = Task { try await client.startServer(port: 9_002, queueLimit: 0, prefillEnabled: true) }
         guard case .startHTTPServer(let request) = try await socket.readCommand() else {
             Issue.record("expected a start"); return
         }

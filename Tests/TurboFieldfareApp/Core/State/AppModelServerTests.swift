@@ -16,7 +16,15 @@ private final class ServingClient: AppModelLifecycleClient, AppServerControlling
     let failure = Mutex<AppInferenceError?>(nil)
     private let observer = Mutex<(@Sendable (AppServerNotification) -> Void)?>(nil)
 
-    func startServer(port: Int, queueLimit: Int) async throws -> AppServerEndpoint {
+    let isConnected = Mutex(false)
+    var isConnectedToService: Bool { isConnected.withLock { $0 } }
+    /// What each start and each later change said about prefill.
+    let prefill = Mutex<[Bool]>([])
+    func setServerPrefill(_ isEnabled: Bool) { prefill.withLock { $0.append(isEnabled) } }
+
+    func startServer(port: Int, queueLimit: Int, prefillEnabled: Bool)
+        async throws -> AppServerEndpoint {
+        prefill.withLock { $0.append(prefillEnabled) }
         calls.withLock { $0.append("start \(port) \(queueLimit)") }
         while startHangs.withLock({ $0 }) { try? await Task.sleep(for: .milliseconds(5)) }
         if let error = failure.withLock({ $0 }) { throw error }
@@ -257,6 +265,55 @@ private final class ServingClient: AppModelLifecycleClient, AppServerControlling
         #expect(model.serverState == .waitingForModel)
         #expect(model.error == .connectionLost("gone"))
         #expect(model.pendingServiceLoss == nil)
+    }
+
+    /// The end of a replaced connection can be reported when the next service
+    /// is in use already.
+    @Test func aLateLossOfAReplacedServiceLeavesTheNewModelAlone() async throws {
+        let client = ServingClient()
+        let (model, directory) = try makeModel(client)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        model.setServerEnabled(true)
+        model.loadModel()
+        await wait(model) { $0.serverState.endpoint != nil }
+        client.isConnected.withLock { $0 = true }
+        client.notify(.connectionLost("the old one"))
+        // In order, so the loss has been looked at once this one is seen.
+        client.notify(.activity(AppServerActivity(isGenerating: true, queued: 3)))
+        await wait(model) { $0.serverActivity.queued == 3 }
+        #expect(model.loadState.isReady)
+        #expect(model.serverState.endpoint != nil)
+        #expect(model.error == nil)
+
+        client.isConnected.withLock { $0 = false }
+        client.notify(.connectionLost("this one"))
+        await wait(model) { !$0.loadState.isReady }
+        #expect(model.error == .connectionLost("this one"))
+    }
+
+    /// Like the chat, the server takes a changed Prefill over without a reload.
+    @Test func prefillFollowsTheSettingWithoutAReload() async throws {
+        let client = ServingClient()
+        let (model, directory) = try makeModel(client)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        model.runtimeOptions.prefillEnabled = false
+        model.loadModel()
+        await wait(model) { $0.loadState.isReady }
+        model.runtimeOptions.prefillEnabled = true
+        #expect(client.prefill.withLock { $0 } == [], "no server yet")
+        client.startHangs.withLock { $0 = true }
+        model.setServerEnabled(true)
+        await wait(model) { _ in client.prefill.withLock { $0 } == [true] }
+        // While it starts: said again once it runs.
+        model.runtimeOptions.prefillEnabled = false
+        client.startHangs.withLock { $0 = false }
+        await wait(model) { $0.serverState.endpoint != nil }
+        #expect(client.prefill.withLock { $0 } == [true, false])
+        model.runtimeOptions.prefillEnabled = true
+        model.runtimeOptions.rdadvisePolicy = .off
+        #expect(client.prefill.withLock { $0 } == [true, false, true])
+        #expect(client.calls.withLock { $0.count } == 1, "no restart")
+        #expect(!model.hasStaleLoadedRuntime)
     }
 
     /// "Off" is a promise that the port is closed.

@@ -87,7 +87,9 @@ model load.
 - **Port in use.** If another program holds the port, for example a separate
   `TurboFieldfareServer`, the section says so and offers **Try Again**.
 
-Context length and runtime options are the ones set in the app. The server ends
+Context length and runtime options are the ones the model was loaded with. Only
+**Prefill** can be changed while the server runs: it applies to the next request,
+which then reads its whole prompt again. The server ends
 when the app quits. It binds to `127.0.0.1` only, like the separate server, and
 has no password: every program on this Mac can use it while it is on.
 

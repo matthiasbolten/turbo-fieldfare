@@ -697,10 +697,17 @@ public actor ServerModelSession: ServerInferenceBackend {
     private let tokenizer: GFTokenizer
     private let runner: any ForwardRunner
     private let scratch: RawCompletionScratch
-    private let prefillConfig: PrefillRuntimeConfig
+    /// How prompts are prefilled, and the cache domain that goes with it.
+    struct PrefillProfile {
+        let config: PrefillRuntimeConfig
+        let domain: ServerPromptCacheDomain
+    }
+    private var prefill: PrefillProfile
+    /// Nil for a session whose setting is fixed at load.
+    private let prefillChoices: PrefillChoices?
+    struct PrefillChoices { let on: PrefillProfile; let off: PrefillProfile }
     private let maxContext: Int
     private let promptCacheMode: ServerPromptCacheMode
-    private let promptCacheDomain: ServerPromptCacheDomain
     private var promptCache = ServerPromptCache()
     public nonisolated let visionCapability: String
     /// The startup pack, rechecked before every image request and by
@@ -823,10 +830,10 @@ public actor ServerModelSession: ServerInferenceBackend {
                                   tokenizer: tokenizer,
                                   runner: runner,
                                   scratch: scratch,
-                                  prefillConfig: runtime.prefillConfig,
+                                  prefill: PrefillProfile(config: runtime.prefillConfig,
+                                                          domain: promptCacheDomain),
                                   maxContext: maxContext,
                                   promptCacheMode: promptCacheMode,
-                                  promptCacheDomain: promptCacheDomain,
                                   visionRuntime: visionRuntime,
                                   visionCapability: visionWatch.lastKnown,
                                   visionWatch: visionWatch,
@@ -884,15 +891,21 @@ public actor ServerModelSession: ServerInferenceBackend {
                                     packURL: shared.visionPackURL,
                                     baseline: shared.visionPackBaseline?.inspection)
         let maxContext = shared.runner.maxContext
+        let templateURL = try chatTemplateURL(forModelDirectory: shared.modelDirectory)
+        func profile(_ runtime: RuntimeConfiguration) throws -> PrefillProfile {
+            PrefillProfile(config: runtime.prefillConfig, domain: try promptCacheDomain(
+                model: shared.model, runtime: runtime, maxContext: maxContext,
+                templateURL: templateURL))
+        }
         return ServerModelSession(
             context: shared.context, model: shared.model, tokenizer: shared.tokenizer,
             runner: shared.runner, scratch: shared.scratch,
-            prefillConfig: shared.configuration.prefillConfig,
+            prefill: try profile(shared.configuration),
+            prefillChoices: PrefillChoices(
+                on: try profile(shared.configuration.withPrefill(true)),
+                off: try profile(shared.configuration.withPrefill(false))),
             maxContext: maxContext,
             promptCacheMode: .singlePrefix,
-            promptCacheDomain: try promptCacheDomain(
-                model: shared.model, runtime: shared.configuration, maxContext: maxContext,
-                templateURL: try chatTemplateURL(forModelDirectory: shared.modelDirectory)),
             visionRuntime: watch.lastKnown == "ready" ? shared.visionRuntime : nil,
             visionCapability: watch.lastKnown,
             visionWatch: watch,
@@ -903,6 +916,13 @@ public actor ServerModelSession: ServerInferenceBackend {
     /// write the KV. The next request prefills its whole prompt.
     public func releaseKV() {
         promptCache.invalidate()
+    }
+
+    /// Changes how the requests that begin from now on are prefilled. Only for
+    /// a shared session: the app lets the user change it without a reload.
+    public func setPrefillEnabled(_ isEnabled: Bool) {
+        guard let prefillChoices else { return }
+        prefill = isEnabled ? prefillChoices.on : prefillChoices.off
     }
 
     static let tooFewSlotsCapability = "too-few-cache-slots"
@@ -945,10 +965,10 @@ public actor ServerModelSession: ServerInferenceBackend {
                  tokenizer: GFTokenizer,
                  runner: any ForwardRunner,
                  scratch: RawCompletionScratch,
-                 prefillConfig: PrefillRuntimeConfig,
+                 prefill: PrefillProfile,
+                 prefillChoices: PrefillChoices? = nil,
                  maxContext: Int,
                  promptCacheMode: ServerPromptCacheMode,
-                 promptCacheDomain: ServerPromptCacheDomain,
                  visionRuntime: (any VisionTower)?,
                  visionCapability: String,
                  visionWatch: VisionPackWatch,
@@ -960,10 +980,10 @@ public actor ServerModelSession: ServerInferenceBackend {
         self.modelFamily = model.config.family
         self.runner = runner
         self.scratch = scratch
-        self.prefillConfig = prefillConfig
+        self.prefill = prefill
+        self.prefillChoices = prefillChoices
         self.maxContext = maxContext
         self.promptCacheMode = promptCacheMode
-        self.promptCacheDomain = promptCacheDomain
         self.visionRuntime = visionRuntime
         self.visionResidencyPolicy = visionResidencyPolicy
         self.visionCapability = visionCapability
@@ -1031,7 +1051,7 @@ public actor ServerModelSession: ServerInferenceBackend {
                 maxContext: maxContext, layout: visionRuntime?.featureLayout ?? .gemma4,
                 continuesCache: {
                     promptCacheMode == .singlePrefix && Self.continuesCache(
-                        request, cache: promptCache, domain: promptCacheDomain,
+                        request, cache: promptCache, domain: prefill.domain,
                         tokenizer: tokenizer, maxContext: maxContext)
                 })
         }
@@ -1351,6 +1371,9 @@ public actor ServerModelSession: ServerInferenceBackend {
                 (runner as? any PromptStateSnapshotting)?.discardPromptSnapshot()
             }
         }
+        // Fixed for the whole request: the setting may change while it runs, and
+        // the prefix has to be stored under what produced it.
+        let prefill = self.prefill
         let needsToolTemplate = Self.usesToolTemplate(request)
         let isMultimodal = request.multimodalMessages != nil
         if isMultimodal {
@@ -1371,13 +1394,13 @@ public actor ServerModelSession: ServerInferenceBackend {
         if promptCacheMode == .singlePrefix {
             if let imageLayout {
                 cacheMatch = promptCache.matchImagePrefix(
-                    domain: promptCacheDomain,
+                    domain: prefill.domain,
                     request: request,
                     promptIDs: imageLayout.tokenIDs,
                     imageRanges: imageLayout.imageRanges)
             } else {
                 cacheMatch = promptCache.match(
-                    domain: promptCacheDomain,
+                    domain: prefill.domain,
                     request: request,
                     renderedPromptIDs: renderedTextIDs,
                     tokenizer: tokenizer)
@@ -1495,7 +1518,8 @@ public actor ServerModelSession: ServerInferenceBackend {
             // Image spans only run under chunked prefill, and the app can share a
             // model that was loaded with prefill off.
             prefillConfig: multimodalInput == nil
-                ? prefillConfig : prefillConfig.coercedForImagePrompt() ?? prefillConfig,
+                ? prefill.config
+                : prefill.config.coercedForImagePrompt() ?? prefill.config,
             start: completionStart,
             capturePromptSnapshot: promptCacheMode == .singlePrefix,
             shouldStop: { shouldStop }) { progress in
@@ -1601,7 +1625,7 @@ public actor ServerModelSession: ServerInferenceBackend {
         // picture.
         if promptCacheMode == .singlePrefix {
             let publication = promptCache.publish(
-                domain: promptCacheDomain,
+                domain: prefill.domain,
                 request: request,
                 content: content,
                 calls: calls,

@@ -316,4 +316,58 @@ import Testing
         #expect(model.conversation.turns.count == 2, "the refused turn left no trace")
         #expect(model.promptText == "two", "the user gets their message back")
     }
+
+    enum Rewind: CaseIterable, Sendable { case failed, stopped, lineageLost }
+
+    /// The live fields keep a rewound message on screen. The exchange before it
+    /// was still held back for them, so it was in neither place.
+    @MainActor
+    @Test(arguments: Rewind.allCases)
+    func aRewoundMessageLeavesTheExchangeBeforeItInTheTranscript(rewind: Rewind) async throws {
+        let client = FakeInferenceClient(eventDelay: .milliseconds(rewind == .stopped ? 60 : 1))
+        let model = try await readyModel(client)
+        model.promptText = "one"
+        model.send()
+        await finish(model)
+        let first = model.outputConversationPlainText
+        #expect(first.hasPrefix("You:\none\n\nAnswer:\n"))
+
+        switch rewind {
+        case .failed: client.failNextGeneration(with: .unknown("failed"))
+        case .lineageLost:
+            client.failNextGeneration(with: .conversationLineageLost("lost"))
+        case .stopped: break
+        }
+        model.promptText = "two"
+        model.send()
+        if rewind == .stopped {
+            await SendWaiting.generationStarts(model)
+            while model.isTurnInFlight, model.livePrefillDone == 0 { await Task.yield() }
+            model.cancel()
+        }
+        await finish(model)
+
+        #expect(model.promptText == "two")
+        #expect(model.conversation.completedPairs.count == 1)
+        #expect(model.transcriptHistory.map(\.user.text) == ["one"])
+        #expect(model.outputConversationPlainText.hasPrefix(first + "\n\nYou:\ntwo"))
+        // The double drops its model with every injected failure.
+        guard rewind == .stopped else { return }
+
+        // The next message replaces it, and each exchange is drawn once.
+        model.send()
+        await finish(model)
+        #expect(model.error == nil)
+        #expect(model.transcriptHistory.map(\.user.text) == ["one"])
+        #expect(model.outputPromptText == "two")
+        model.promptText = "three"
+        model.send()
+        await finish(model)
+        #expect(model.transcriptHistory.map(\.user.text) == ["one", "two"])
+        #expect(model.outputPromptText == "three")
+
+        model.newChat()
+        #expect(model.transcriptHistory.isEmpty)
+        #expect(model.outputConversationPlainText.isEmpty)
+    }
 }

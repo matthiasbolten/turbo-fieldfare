@@ -234,13 +234,16 @@ public struct DecodeStartServerRequest: Codable, Sendable, Equatable {
     public var queueLimit: Int
     /// The model name the API reports; nil derives it from the loaded model.
     public var modelID: String?
+    /// The app's Prefill setting, which may differ from the one at load.
+    public var prefillEnabled: Bool
     public var requestID: UUID
 
     public init(port: Int, queueLimit: Int, modelID: String? = nil,
-                requestID: UUID = UUID()) {
+                prefillEnabled: Bool = true, requestID: UUID = UUID()) {
         self.port = port
         self.queueLimit = queueLimit
         self.modelID = modelID
+        self.prefillEnabled = prefillEnabled
         self.requestID = requestID
     }
 }
@@ -258,6 +261,9 @@ public enum DecodeServiceCommand: Codable, Sendable {
     case cancelGeneration(UUID)
     case startHTTPServer(DecodeStartServerRequest)
     case stopHTTPServer(UUID)
+    /// The Prefill setting for the HTTP requests that begin from now on. Has
+    /// no answer.
+    case setHTTPServerPrefill(Bool)
     case unload(UUID)
     case shutdown
 }

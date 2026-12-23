@@ -112,6 +112,22 @@ import TurboFieldfareDecodeProtocol
         #expect(stopped.generationID == stop)
     }
 
+    @Test func aChangedPrefillReachesTheRunningServer() async throws {
+        let pipe = Pipe()
+        let host = LocalServerHost(client: RealInferenceClient(),
+                                   writer: DecodeEventWriter(pipe.fileHandleForWriting))
+        let seen = Mutex<[Bool]>([])
+        await host.adopt(LocalServerHost.Running(
+            id: UUID(), modelID: "m", releaseKV: {},
+            setPrefill: { value in seen.withLock { $0.append(value) } }, shutdown: {}))
+        host.setPrefill(true)
+        host.setPrefill(false)
+        host.stop(UUID())
+        host.setPrefill(true)
+        _ = try DecodeFrameCodec.read(DecodeServiceEvent.self, from: pipe.fileHandleForReading)
+        #expect(seen.withLock { $0 } == [true, false])
+    }
+
     @Test func failuresNameWhatTheUserCanDo() {
         #expect(LocalServerHost.message(for: AppInferenceError.reloadRequired, port: 8_080)
             == "Reload the model to use the local server.")
@@ -124,7 +140,7 @@ import TurboFieldfareDecodeProtocol
         let host = LocalServerHost(client: RealInferenceClient(),
                                    writer: DecodeEventWriter(pipe.fileHandleForWriting))
         await host.adopt(LocalServerHost.Running(
-            id: UUID(), modelID: "m", releaseKV: {},
+            id: UUID(), modelID: "m", releaseKV: {}, setPrefill: { _ in },
             shutdown: { if fails { throw Failure() } }))
         // The failure stays known: the first stop is not the user's.
         host.stop(nil)

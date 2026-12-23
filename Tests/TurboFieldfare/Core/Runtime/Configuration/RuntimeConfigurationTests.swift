@@ -43,4 +43,17 @@ import Testing
         #expect(runtime.prefillConfig.mode == .chunked)
         #expect(runtime.prefillConfig.chunkTokens == chunkTokens)
     }
+
+    @Test func onlyPrefillChangesAndOnlyWithEnoughSlots() {
+        func make(slots: Int, prefill: Bool) -> RuntimeConfiguration {
+            RuntimeConfiguration(
+                expertCacheSlots: slots, expertCachePolicy: .lru, rdadvisePolicy: .adaptive,
+                prefillEnabled: prefill, prefillChunkTokens: 64,
+                prefillAttentionPath: .causalTiled, forceLogitsHead: true,
+                earlyExpertRead: .router)
+        }
+        #expect(make(slots: 16, prefill: false).withPrefill(true) == make(slots: 16, prefill: true))
+        #expect(make(slots: 16, prefill: true).withPrefill(false) == make(slots: 16, prefill: false))
+        #expect(make(slots: 8, prefill: false).withPrefill(true) == make(slots: 8, prefill: false))
+    }
 }
