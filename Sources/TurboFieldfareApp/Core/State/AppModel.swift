@@ -227,7 +227,7 @@ public final class AppModel {
     /// The service went away during a send, which may have ended well just
     /// before and then has nothing to report itself.
     var pendingServiceLoss: AppInferenceError?
-    let replayStop = ReplayStopFlag()
+    let runStop = RunStopFlag()
     private var loadTask: Task<Void, Never>?
     private var installTask: Task<Void, Never>?
     private var visionInstallTask: Task<Void, Never>?
@@ -2907,7 +2907,7 @@ public final class AppModel {
             outputText = ""
             isDrawnAsTheLiveTurn = true
             isCancellationPending = false
-            replayStop.isSet = false
+            runStop.isSet = false
             let isReplayed = await replayIntoKV(id: replayID, restoring: held)
             let isStopped = isCancellationPending
             isCancellationPending = false
@@ -3000,6 +3000,7 @@ public final class AppModel {
             options: request.runtimeOptions,
             forceLogitsHead: !request.isPureGreedy)
         isCancellationPending = false
+        runStop.isSet = false
         liveTokenCount = 0
         liveElapsedDecodeSeconds = 0
         livePrefillDone = 0
@@ -3017,11 +3018,17 @@ public final class AppModel {
         }
         // Off the main actor: an event stream whose producer runs inline would
         // hold the window for the length of the run.
-        let stream = Task.detached { [weak self, client, request, generation] in
+        let stream = Task.detached { [weak self, client, request, generation, runStop] in
             guard let self else { return }
             do {
                 try await self.openConversationIfNeeded()
-                for try await event in client.generate(request) {
+                // The chat had to be stored and opened first, and `cancel()`
+                // finds no turn in the client until `generate` returns. A stop
+                // from before that is seen here, on either side of the call.
+                if runStop.isSet { throw AppInferenceError.cancelled }
+                let events = client.generate(request)
+                if runStop.isSet { client.cancel() }
+                for try await event in events {
                     await self.apply(event, generation: generation)
                 }
             } catch let appError as AppInferenceError {
@@ -3147,8 +3154,9 @@ public final class AppModel {
     public func cancel() {
         guard canCancel else { return }
         isCancellationPending = true
-        // First, so that a restore not yet known to the client finds it.
-        replayStop.isSet = true
+        // First, so that a restore or a turn not yet known to the client finds
+        // it.
+        runStop.isSet = true
         client.cancel()
     }
 

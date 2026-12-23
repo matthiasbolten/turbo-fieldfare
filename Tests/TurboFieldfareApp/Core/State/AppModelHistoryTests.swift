@@ -2019,6 +2019,39 @@ import TurboFieldfare
                 "the failed restore left a fast path to a KV that no longer exists")
     }
 
+    /// The window shows a running turn before the client has one: the chat is
+    /// stored and opened first. A stop in that time was lost, and with it the
+    /// button, which takes one stop per turn.
+    @MainActor
+    @Test(arguments: [true, false])
+    func aStopBeforeTheClientKnowsTheTurnStillEndsIt(whileOpening: Bool) async throws {
+        let client = FakeInferenceClient(eventDelay: .milliseconds(1))
+        let (model, root) = try await readyModel(client)
+        defer { try? FileManager.default.removeItem(at: root) }
+        client.beforeNextTurnIsKnown(whileOpening: whileOpening) {
+            DispatchQueue.main.sync {
+                MainActor.assumeIsolated {
+                    #expect(model.canCancel)
+                    model.cancel()
+                }
+            }
+        }
+        model.promptText = "first"
+        model.send()
+        try await waitUntil { await !model.isTurnInFlight }
+        #expect(model.promptText == "first", "the message was answered")
+        #expect(model.conversation.turns.isEmpty)
+        #expect(!model.isCancellationPending)
+
+        // The stop was for that turn only.
+        #expect(model.canRun)
+        model.send()
+        try await finish(model)
+        #expect(model.error == nil)
+        #expect(model.conversation.turns.count == 2)
+        #expect(client.gateRejections.isEmpty)
+    }
+
     /// The service keeps a chat's images for a replay. Nothing else may come
     /// that would free them, when only the local server is used from now on.
     @MainActor

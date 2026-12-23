@@ -23,6 +23,10 @@ final class FakeInferenceClient: AppModelLifecycleClient, AppInferenceTranscript
         /// Holds a restore back before `cancel()` can find it.
         var restoreIsUnregistered = false
         var endedConversations = 0
+        /// Run once as a chat is opened, or as a turn reaches the client and
+        /// `cancel()` cannot find it yet.
+        var onReset: (@Sendable () -> Void)?
+        var onGenerate: (@Sendable () -> Void)?
         var isRestoreWaiting = false
         var restoreWithdrawn = false
         var canWithdrawRestore = true
@@ -144,6 +148,10 @@ final class FakeInferenceClient: AppModelLifecycleClient, AppInferenceTranscript
     }
 
     func resetConversation(epoch: UUID) async throws {
+        state.value.withLock { value in
+            defer { value.onReset = nil }
+            return value.onReset
+        }?()
         if let failure = state.value.withLock({ value -> AppInferenceError? in
             defer { value.resetFailure = nil }
             return value.resetFailure
@@ -178,6 +186,12 @@ final class FakeInferenceClient: AppModelLifecycleClient, AppInferenceTranscript
 
     func setRestoreIsUnregistered(_ value: Bool) {
         state.value.withLock { $0.restoreIsUnregistered = value }
+    }
+
+    func beforeNextTurnIsKnown(whileOpening: Bool, _ action: @escaping @Sendable () -> Void) {
+        state.value.withLock {
+            if whileOpening { $0.onReset = action } else { $0.onGenerate = action }
+        }
     }
 
     var endedConversations: Int { state.value.withLock { $0.endedConversations } }
@@ -260,6 +274,15 @@ final class FakeInferenceClient: AppModelLifecycleClient, AppInferenceTranscript
     }
 
     func generate(_ request: AppGenerationRequest) -> AsyncThrowingStream<AppInferenceEvent, Error> {
+        state.value.withLock { value in
+            defer { value.onGenerate = nil }
+            return value.onGenerate
+        }?()
+        return generateStream(request)
+    }
+
+    private func generateStream(_ request: AppGenerationRequest)
+        -> AsyncThrowingStream<AppInferenceEvent, Error> {
         AsyncThrowingStream { continuation in
             do {
                 try request.validate(requireModelDirectory: false)

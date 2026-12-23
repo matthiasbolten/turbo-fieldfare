@@ -51,9 +51,9 @@ public enum AppServerState: Equatable, Sendable {
     }
 }
 
-/// Whether the user stopped the replay that is running, readable off the main
-/// actor.
-final class ReplayStopFlag: Sendable {
+/// Whether the user stopped the replay or turn that is running, readable off
+/// the main actor.
+final class RunStopFlag: Sendable {
     private let value = Mutex(false)
     var isSet: Bool {
         get { value.withLock { $0 } }
