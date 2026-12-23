@@ -289,6 +289,70 @@ private actor FailingServerBackend: ServerInferenceBackend {
 
 @Suite("OpenAI HTTP server", .serialized)
 struct HTTPServerTests {
+    private static func chatRequest(port: Int) -> URLRequest {
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/v1/chat/completions")!)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "content-type")
+        request.httpBody = Data(
+            #"{"model":"test-model","messages":[{"role":"user","content":"hi"}]}"#.utf8)
+        return request
+    }
+
+    /// The Mac app's arrangement: the chat holds the model, `/health` still
+    /// answers, one request waits, the next one gets 429, and closing the
+    /// server ends its requests but not the chat's queue.
+    @Test func sharedCoordinatorServesBesideAChatAndOutlivesTheServer() async throws {
+        let coordinator = ServerCoordinator(queueLimit: 1)
+        let server = TurboFieldfareHTTPServer(
+            modelID: "test-model", queueLimit: 1, backend: ScriptedServerBackend(),
+            coordinator: coordinator)
+        let port = try #require(try await server.start(port: 0).localAddress?.port)
+        let (held, release) = AsyncStream.makeStream(of: Void.self)
+        let chat = Task {
+            try await coordinator.run(priority: .interactive) {
+                for await _ in held {}
+                return "chat"
+            }
+        }
+        while await !coordinator.isActive { await Task.yield() }
+
+        let health = try await URLSession.shared.data(
+            from: URL(string: "http://127.0.0.1:\(port)/health")!).1
+        #expect((health as? HTTPURLResponse)?.statusCode == 200)
+        let waiting = Task {
+            try await URLSession.shared.data(for: Self.chatRequest(port: port))
+        }
+        while await coordinator.activity.queued != 1 { try await Task.sleep(for: .milliseconds(2)) }
+        let (body, refused) = try await URLSession.shared.data(for: Self.chatRequest(port: port))
+        #expect((refused as? HTTPURLResponse)?.statusCode == 429)
+        #expect(String(decoding: body, as: UTF8.self).contains("queue_full"))
+
+        try await server.shutdown()
+        _ = try? await waiting.value
+        #expect(await coordinator.activity == ServerActivity())
+        #expect(await coordinator.isActive)
+        release.finish()
+        #expect(try await chat.value == "chat")
+        #expect(try await coordinator.run(priority: .interactive) { "next" } == "next")
+    }
+
+    @Test func aPortInUseIsRecognised() async throws {
+        let first = TurboFieldfareHTTPServer(
+            modelID: "test-model", queueLimit: 0, backend: ScriptedServerBackend())
+        let port = try #require(try await first.start(port: 0).localAddress?.port)
+        let second = TurboFieldfareHTTPServer(
+            modelID: "test-model", queueLimit: 0, backend: ScriptedServerBackend())
+        do {
+            _ = try await second.start(port: port)
+            Issue.record("two servers listen on one port")
+        } catch {
+            #expect(TurboFieldfareHTTPServer.isAddressInUse(error))
+        }
+        #expect(!TurboFieldfareHTTPServer.isAddressInUse(CancellationError()))
+        try? await second.shutdown()
+        try await first.shutdown()
+    }
+
     @Test func reasoningIsReturnedApartFromContent() async throws {
         let backend = ReasoningServerBackend()
         let server = TurboFieldfareHTTPServer(modelID: "test-model", queueLimit: 1, backend: backend)

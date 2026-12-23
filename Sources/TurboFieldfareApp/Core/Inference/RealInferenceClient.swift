@@ -165,6 +165,23 @@ public final class RealInferenceClient: AppModelLifecycleClient, @unchecked Send
             }
     }
 
+    /// The loaded model and everything a second user of it needs, for the
+    /// decode service's HTTP server. Throws when no model is loaded or it was
+    /// loaded without the logits head HTTP sampling needs.
+    ///
+    /// Whoever takes this must run nothing on it outside a turn it shares with
+    /// this client, call `lendKV()` before each run, and drop it before the
+    /// model is unloaded or replaced.
+    public func sharedRuntime() async throws -> AppSharedRuntime {
+        try await session.sharedRuntime()
+    }
+
+    /// Hands the KV to the other user of the runner. An open conversation keeps
+    /// its record, and its next turn prefills it again.
+    public func lendKV() async {
+        await session.lendKV()
+    }
+
     /// Whether a conversation is still open on the session.
     ///
     /// Exists so a test can assert that `unload()` released it. It cannot be
@@ -228,6 +245,23 @@ public final class RealInferenceClient: AppModelLifecycleClient, @unchecked Send
 
 }
 
+/// The parts of a loaded session another user of the same model works with.
+///
+/// `@unchecked`: the model, runner, scratch and tower are not safe to use from
+/// two places at once. The decode service's turn queue makes sure they are not.
+public struct AppSharedRuntime: @unchecked Sendable {
+    public let modelDirectory: URL
+    public let context: MetalContext
+    public let model: Model
+    public let tokenizer: GFTokenizer
+    public let runner: any ForwardRunner
+    public let scratch: RawCompletionScratch
+    public let configuration: RuntimeConfiguration
+    public let visionRuntime: (any VisionTower)?
+    public let visionRuntimeError: (any Error)?
+    public let visionResidencyPolicy: VisionResidencyPolicy
+}
+
 struct SessionLoadKey: Equatable, Sendable {
     var directory: URL
     var maxContext: Int
@@ -278,6 +312,11 @@ actor RealInferenceSession {
     /// The open conversation, when the app is in chat mode. Nil for the
     /// one-shot path, and dropped by any load, unload, or explicit reset.
     private var conversation: MultimodalConversation?
+    private var runtimeConfiguration: RuntimeConfiguration?
+    /// The KV holds, or may hold, tokens of the HTTP server. Ending a
+    /// conversation must not reset the runner then: a request may be running
+    /// on it. The next chat turn resets it.
+    private var kvIsLent = false
     /// Bytes of image tower held mapped right now, published outside the actor
     /// so a reader does not have to await it mid-decode.
     nonisolated let towerBytes = Mutex<UInt64?>(nil)
@@ -322,8 +361,25 @@ actor RealInferenceSession {
         // aborts that turn mid-stream or lets two turns drive one runner.
         if let conversation { await conversation.invalidate() }
         conversation = nil
-        runner?.reset()
+        if !kvIsLent { runner?.reset() }
         conversationTokens.withLock { $0 = 0 }
+    }
+
+    func lendKV() async {
+        kvIsLent = true
+        await conversation?.surrenderKV()
+    }
+
+    func sharedRuntime() throws -> AppSharedRuntime {
+        guard let loadedKey, let ctx, let model, let tokenizer, let runner, let scratch,
+              let runtimeConfiguration else { throw AppInferenceError.modelNotLoaded }
+        guard loadedKey.forceLogitsHead else { throw AppInferenceError.reloadRequired }
+        return AppSharedRuntime(
+            modelDirectory: loadedKey.directory, context: ctx, model: model,
+            tokenizer: tokenizer, runner: runner, scratch: scratch,
+            configuration: runtimeConfiguration,
+            visionRuntime: visionRuntime, visionRuntimeError: visionRuntimeError,
+            visionResidencyPolicy: loadedKey.options.visionResidencyPolicy)
     }
 
     /// Rebuilds a stored conversation's KV and returns how many tokens it holds.
@@ -352,6 +408,7 @@ actor RealInferenceSession {
            let coerced = prefillConfig.coercedForImagePrompt() {
             prefillConfig = coerced
         }
+        kvIsLent = false
         await resetConversation()
         let conversation = try conversationForRestore(options: options)
         do {
@@ -431,6 +488,8 @@ actor RealInferenceSession {
         runner = nil
         scratch = nil
         model = nil
+        runtimeConfiguration = nil
+        kvIsLent = false
         loadedKey = nil
         visionRuntime = nil
         visionRuntimeError = nil
@@ -518,6 +577,7 @@ actor RealInferenceSession {
 
             runner = loadedRunner
             scratch = loadedScratch
+            self.runtimeConfiguration = runtimeConfiguration
             model = loadedModel
             loadedKey = key
             visionRuntime = loadedVisionRuntime
@@ -580,6 +640,8 @@ actor RealInferenceSession {
         model = nil
         runner = nil
         scratch = nil
+        runtimeConfiguration = nil
+        kvIsLent = false
         tokenizer = nil
         tokenizerDirectoryCache.clear()
         loadedKey = nil
@@ -839,12 +901,18 @@ actor RealInferenceSession {
                 directory: request.modelDirectory.standardizedFileURL,
                 maxContext: request.maxContextTokens,
                 options: request.runtimeOptions,
-                forceLogitsHead: Self.forceLogitsHead(for: request))
+                // A session loaded with the logits head also runs greedy turns;
+                // with the local server on, every session is.
+                forceLogitsHead: Self.forceLogitsHead(for: request)
+                    || loadedKey?.forceLogitsHead == true)
             guard let loadedKey else { throw AppInferenceError.modelNotLoaded }
             guard loadedKey == requestKey else { throw AppInferenceError.reloadRequired }
             guard let runner, let tokenizer, let ctx, let scratch else {
                 throw AppInferenceError.modelLoadFailed("session lost its loaded state")
             }
+            // This turn takes the KV back. A conversation that gave it away
+            // knows that it has to replay.
+            kvIsLent = false
             let executedPrefillMode: PrefillExecutedMode =
                 prefillConfig.mode == .chunked ? .chunked : .off
             let prefillDiagnostics = PrefillExecutionDiagnostics(config: prefillConfig,

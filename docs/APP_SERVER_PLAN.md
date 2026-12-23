@@ -1,8 +1,9 @@
 # Plan: HTTP-Server in der Mac-App
 
 Stand: 2026-12-07 · Basis: Branch `inkling2-support`, Commit `7abf89b`.
-Status: Entwurf. Der Plan stützt sich auf gelesenen Code; nichts davon ist
-gebaut oder gemessen.
+Status: Stufe 1 ist umgesetzt (2026-12-23, Branch `app-server`); Abweichungen
+stehen in 3.6. Stufe 2 ist nicht begonnen, auch die Machbarkeitsprüfung (4.0)
+nicht. Die Abschnitte 1 bis 3.5 geben den Stand vor der Umsetzung wieder.
 
 ## 1. Ausgangslage
 
@@ -35,7 +36,7 @@ Die Runtime ist auf einen Strom ausgelegt:
 | Modellprozesse | Genau einer für Chat und HTTP |
 | Netz | Nur `127.0.0.1`, wie beim eigenständigen Server |
 | Echtes Batching (Stufe 3) | Nicht Teil dieses Plans |
-| Reihenfolge | Stufe 1 vollständig; für Stufe 2 zuerst nur die Machbarkeitsprüfung (2.0) |
+| Reihenfolge | Stufe 1 vollständig; für Stufe 2 zuerst nur die Machbarkeitsprüfung (4.0) |
 
 ## 3. Stufe 1: ein Modellprozess, eine Warteschlange
 
@@ -135,6 +136,38 @@ Heute halten zwei Klassen das Modell, und sie arbeiten verschieden:
 - **Integrationstest:** über `Scripts/test.sh`, mit nur einem Modellprozess. Ein
   Chat läuft, während eine curl-Anfrage wartet. Geprüft werden Reihenfolge,
   Abbrechen und `/health`.
+
+### 3.6 Umsetzung und Abweichungen
+
+Bedienung: [OPENAI_SERVER](OPENAI_SERVER.md#run-it-inside-the-mac-app). Aufbau:
+[SYSTEM_DESIGN](SYSTEM_DESIGN.md#local-server-in-the-app).
+
+- **Kern (3.1):** Der Chat wird nicht auf `ValidatedChatRequest` abgebildet.
+  Seit dem Entwurf hält die App ein laufendes Gespräch, dessen Token-IDs exakt
+  im Verlauf gespeichert werden; ein neu gerenderter Verlauf hätte andere
+  Token. Stattdessen übernimmt `ServerModelSession.sharing` das geladene Modell
+  samt Runner. Vor einer HTTP-Anfrage gibt der Chat den KV-Cache ab, sein
+  nächster Turn rechnet das Gespräch neu vor.
+- **Bilder:** Für dieses Vorrechnen behält das Gespräch die Bild-Features jetzt
+  bei allen Modellen, auch bei Gemma 4 und auch bei ausgeschaltetem Server. Das
+  sind einige MB je Bild; frei werden sie mit dem Gespräch.
+- **`forceLogitsHead` (3.1):** gilt, sobald der Server beim Laden eingeschaltet
+  ist. Wurde das Modell für Temperatur 0 ohne ihn geladen, verlangt die App
+  einen Neustart des Modells.
+- **Hauptschleife (3.3):** Sie wartet weiter auf jeden Chat-Turn; das hält die
+  Reihenfolge der Gesprächsbefehle. Start, Stopp und Abbrechen des Servers
+  laufen an ihr vorbei, HTTP-Anfragen ohnehin.
+- **Wartestatus (3.2):** Er ist kein eigenes Event. Die App leitet ihn ab: Ein
+  Turn läuft, und der Server generiert.
+- **Oberfläche (3.4):** Das HUD zeigt ein Symbol und die Zahl der wartenden
+  Anfragen, die URL steht im Tooltip und im Inspector. Port und Warteschlange
+  sind nur bei ausgeschaltetem Server änderbar.
+- **Integrationstest (3.5):** `LocalServerRealModelTests` startet den echten
+  Decode-Service mit Gemma 4 und läuft nur auf Wunsch:
+  `TURBO_FIELDFARE_LOCAL_SERVER_SMOKE=1 Scripts/test.sh --filter LocalServerRealModel`
+  (vorher `swift build -c release`). Geprüft sind Reihenfolge, 429, gezieltes
+  Abbrechen, belegter Port, Neuladen und ein Chat mit Bild. Mit Qwen 3.6,
+  Inkling 2 Mini und Qwen4 ist der Server in der App noch nicht geprüft.
 
 ## 4. Stufe 2: zwei Sitzungen, abwechselnd Token für Token
 

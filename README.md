@@ -209,6 +209,14 @@ and defaults.
 Use **Settings → Text Size** to enlarge conversation and message-editor text
 from 100% to 200%. Changes apply immediately and are remembered across launches.
 
+#### Local server in the app
+
+Turn on **Local Server** in the right pane to let other programs on this Mac
+use the loaded model through the OpenAI-compatible API. Chat and server share
+one model and take turns; a chat message goes next, after a request that is
+already running. The server is off by default. See
+[Run it inside the Mac app](docs/OPENAI_SERVER.md#run-it-inside-the-mac-app).
+
 #### Conversation history
 
 The app saves chats locally so you can browse and continue them from the
@@ -338,7 +346,9 @@ add `--quiet` to suppress that footer in scripts.
 
 ### Local OpenAI-compatible server
 
-Build the server and point it at an installed model:
+The Mac app can serve the API itself (see
+[Local server in the app](#local-server-in-the-app)). To run the server without
+the app, build it and point it at an installed model:
 
 ```bash
 swift build -c release --product TurboFieldfareServer

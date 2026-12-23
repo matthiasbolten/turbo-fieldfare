@@ -86,7 +86,10 @@ let package = Package(
         ),
         .executableTarget(
             name: "TurboFieldfareDecodeService",
-            dependencies: ["TurboFieldfareAppCore", "TurboFieldfareDecodeProtocol"],
+            dependencies: [
+                "TurboFieldfare", "TurboFieldfareAppCore", "TurboFieldfareDecodeProtocol",
+                "TurboFieldfareServerCore",
+            ],
             path: "Sources/TurboFieldfareDecodeService"
         ),
         .target(
@@ -164,7 +167,10 @@ let package = Package(
         ),
         .testTarget(
             name: "TurboFieldfareDecodeServiceTests",
-            dependencies: ["TurboFieldfare", "TurboFieldfareDecodeService", "TurboFieldfareAppCore", "TurboFieldfareDecodeProtocol"],
+            dependencies: [
+                "TurboFieldfare", "TurboFieldfareDecodeService", "TurboFieldfareAppCore",
+                "TurboFieldfareDecodeProtocol", "TurboFieldfareServerCore",
+            ],
             path: "Tests/TurboFieldfareDecodeService"
         ),
         .testTarget(

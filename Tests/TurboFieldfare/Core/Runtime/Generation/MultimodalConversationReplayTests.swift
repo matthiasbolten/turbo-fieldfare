@@ -86,4 +86,47 @@ import Testing
         // The chat goes on without another replay.
         #expect(try await send("three").cachedTokens > 0)
     }
+
+    /// The local server borrows the runner between two chat turns and leaves
+    /// its own tokens in the KV. The chat replays its record and must not
+    /// continue from the borrower's position, also when its first try fails.
+    @Test(arguments: [false, true]) func aSurrenderedKVIsReplayed(firstTryFails: Bool) async throws {
+        let toy = try Qwen4Toy.build(seed: 0x0A4E_0002)
+        defer { try? FileManager.default.removeItem(at: toy.root) }
+        let ctx = try MetalContext()
+        nonisolated(unsafe) let model = try Model.load(directoryURL: toy.model, device: ctx.device, expecting: toy.arch)
+        let tokenizer = try await GFTokenizer.load(from: ChatMLTemplateTests.fixtureFolder()).adapted(to: .qwen4)
+        let vocab = 248_320
+        func makeConversation(_ runner: StubRunner) throws -> MultimodalConversation {
+            MultimodalConversation(
+                model: model, context: ctx, tokenizer: tokenizer, runner: runner,
+                scratch: try RawCompletionScratch(context: ctx, vocab: vocab, logitSoftcap: 0),
+                maxContext: 4_096)
+        }
+        func send(_ text: String, to conversation: MultimodalConversation) async throws -> MultimodalTurnResult {
+            try await conversation.send(
+                parts: [.text(text)], config: GenerationConfig(maxNewTokens: 4, temperature: 0),
+                prefillConfig: .off)
+        }
+        // The same chat with nobody in between.
+        let undisturbed = StubRunner(answer: tokenizer.endOfTurnID, vocab: vocab)
+        let reference = try makeConversation(undisturbed)
+        for text in ["one", "two", "three"] { _ = try await send(text, to: reference) }
+
+        let runner = StubRunner(answer: tokenizer.endOfTurnID, vocab: vocab)
+        let conversation = try makeConversation(runner)
+        _ = try await send("one", to: conversation)
+        await conversation.surrenderKV()
+        // Twice, as two requests in a row do.
+        await conversation.surrenderKV()
+        runner.state.withLock { $0.tokens = [7, 8, 9]; $0.position = 3 }
+        if firstTryFails {
+            runner.state.withLock { $0.failNext = true }
+            await #expect(throws: (any Error).self) { _ = try await send("two", to: conversation) }
+            #expect(await conversation.isUsable)
+        }
+        #expect(try await send("two", to: conversation).cachedTokens == 0)
+        #expect(try await send("three", to: conversation).cachedTokens > 0)
+        #expect(runner.state.withLock { $0.tokens } == undisturbed.state.withLock { $0.tokens })
+    }
 }

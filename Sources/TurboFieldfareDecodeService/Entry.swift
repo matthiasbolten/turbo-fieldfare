@@ -54,20 +54,36 @@ enum DecodeServiceError: Error, CustomStringConvertible {
         DecodeUnixSocket.ignoreSIGPIPEProcessWide()
         let client = RealInferenceClient()
         let commands = DecodeCommandQueue()
+        let writer = DecodeEventWriter(handles.output)
+        let localServer = LocalServerHost(client: client, writer: writer)
+        let chatTurns = ChatTurnCancellation()
         let loadInFlight = ServiceLoadCancellation()
         let input = Thread {
             do {
                 while true {
                     let command = try DecodeFrameCodec.read(
                         DecodeServiceCommand.self, from: handles.input)
-                    if case .load = command { loadInFlight.enqueueLoad() }
-                    if case .cancel = command {
-                        // Cooperative: end the turn at the next token boundary
-                        // and keep what it produced, so the conversation can
-                        // continue from it. Cancelling the task instead throws
-                        // out of the decode loop and the turn is rewound.
-                        client.stop()
+                    // Stopping a running turn is cooperative: it ends at the
+                    // next token boundary and keeps what it produced, so the
+                    // conversation can continue from it. Cancelling the task
+                    // instead throws out of the decode loop and the turn is
+                    // rewound. An HTTP request is never stopped from here.
+                    switch command {
+                    case .load: loadInFlight.enqueueLoad()
+                    case .generate(let request): chatTurns.enqueue(request.generationID)
+                    case .cancel:
+                        if chatTurns.cancel() { client.stop() }
                         loadInFlight.cancel()
+                    case .cancelGeneration(let id):
+                        if chatTurns.cancel(id) { client.stop() }
+                    // Not queued: the command loop waits for a whole chat turn.
+                    case .startHTTPServer(let request):
+                        localServer.start(request)
+                        continue
+                    case .stopHTTPServer(let requestID):
+                        localServer.stop(requestID)
+                        continue
+                    default: break
                     }
                     commands.append(command)
                     if case .shutdown = command { break }
@@ -75,6 +91,10 @@ enum DecodeServiceError: Error, CustomStringConvertible {
             } catch {
                 commands.close()
             }
+            // The app is gone or going. The server lives as long as it does,
+            // and nothing may keep the loop waiting behind an HTTP request.
+            localServer.stop(nil)
+            _ = chatTurns.cancel()
         }
         input.name = "TurboFieldfare.DecodeService.Input"
         input.qualityOfService = .userInitiated
@@ -87,6 +107,10 @@ enum DecodeServiceError: Error, CustomStringConvertible {
             switch command {
             case .load(let request):
                 let directory = URL(fileURLWithPath: request.modelPath)
+                // The server goes first: it holds the model being replaced. Also
+                // when the load is refused below, since the app then counts the
+                // old model as gone.
+                await localServer.modelWillChange(loading: directory)
                 // Outside the `do`, because the queued load ends here even if
                 // it never starts: its runtime options are parsed below and can
                 // throw, and a load left counted as queued makes the next
@@ -112,9 +136,8 @@ enum DecodeServiceError: Error, CustomStringConvertible {
                         environment: ProcessInfo.processInfo.environment,
                         expertCacheSlots: options.expertCacheSlots,
                         config: try ArchConfig.forModelDirectory(directory)) {
-                        try? write(DecodeServiceEvent(
-                            kind: .failed, generationID: request.requestID, error: refusal),
-                            to: handles.output)
+                        try? writer.write(DecodeServiceEvent(
+                            kind: .failed, generationID: request.requestID, error: refusal))
                         break
                     }
                     // The session load already checks for cancellation between
@@ -132,19 +155,19 @@ enum DecodeServiceError: Error, CustomStringConvertible {
                     modelDirectory = nil
                     try await load.value
                     modelDirectory = directory
+                    await localServer.modelDidLoad()
                     loadedOptions = request.runtimeOptions
                     // A load builds a new runner and a new KV, so whatever
                     // lineage was open no longer has tokens behind it.
                     conversation.endLineage()
                     let memory = AppMemorySampler().sample()
-                    try write(DecodeServiceEvent(
+                    try writer.write(DecodeServiceEvent(
                         kind: .ready, generationID: request.requestID,
-                        currentMemoryBytes: memory, peakMemoryBytes: memory),
-                        to: handles.output)
+                        currentMemoryBytes: memory, peakMemoryBytes: memory))
                 } catch {
-                    try? write(DecodeServiceEvent(
+                    try? writer.write(DecodeServiceEvent(
                         kind: .failed, generationID: request.requestID,
-                        error: "\(error)"), to: handles.output)
+                        error: "\(error)"))
                 }
             case .resetConversation(let request):
                 conversation.reset(to: request.epoch)
@@ -153,16 +176,17 @@ enum DecodeServiceError: Error, CustomStringConvertible {
                 // hears so it waits out the whole timeout for a reply that
                 // cannot come, and then cannot tell that from a slow service.
                 // Closing the stream makes it an EOF the client rebuilds from.
-                do { try write(DecodeServiceEvent(
+                do { try writer.write(DecodeServiceEvent(
                     kind: .conversationReset, generationID: request.requestID,
                     conversationTokenCount: 0,
-                    conversationEpoch: request.epoch), to: handles.output)
+                    conversationEpoch: request.epoch))
                 } catch {
                     let message = "Decode service closing after a lost "
                         + "conversation reset: \(error)\n"
                     FileHandle.standardError.write(Data(message.utf8))
+                    await localServer.modelWillChange()
                     await client.unload()
-                    try? handles.output.close()
+                    writer.close()
                     return
                 }
             case .restoreConversation(let request):
@@ -171,15 +195,16 @@ enum DecodeServiceError: Error, CustomStringConvertible {
                     // for a terminal event that never lands. A lost write is an
                     // EOF the client rebuilds from, the same as below.
                     do {
-                        try write(DecodeServiceEvent(
+                        try writer.write(DecodeServiceEvent(
                             kind: .failed, generationID: request.requestID,
-                            error: "model is not loaded"), to: handles.output)
+                            error: "model is not loaded"))
                     } catch {
                         let message = "Decode service closing after a lost "
                             + "conversation restore refusal: \(error)\n"
                         FileHandle.standardError.write(Data(message.utf8))
+                        await localServer.modelWillChange()
                         await client.unload()
-                        try? handles.output.close()
+                        writer.close()
                         return
                     }
                     continue
@@ -192,29 +217,42 @@ enum DecodeServiceError: Error, CustomStringConvertible {
                         request, appDataDirectory: appDataDirectory)
                     let options = try appRuntimeOptions(request.runtimeOptions)
                     // Progress goes straight out: the writer thread belongs to a
-                    // generation, and a restore has none. The loop is awaiting
-                    // this call, so nothing else is writing to the handle.
+                    // generation, and a restore has none.
                     let writeFailure = Mutex<Error?>(nil)
-                    let tokens = try await client.restoreConversation(
-                        lineage, epoch: request.epoch, options: options,
-                        maxContextTokens: request.maxContextTokens
-                    ) { done, total in
-                        do {
-                            try write(DecodeServiceEvent(
-                                kind: .prefill, generationID: request.requestID,
-                                prefillDone: done, prefillTotal: total,
-                                conversationEpoch: request.epoch), to: handles.output)
-                        } catch {
-                            writeFailure.withLock { $0 = $0 ?? error }
+                    // An HTTP request ahead of it can take longer than the app
+                    // waits for a silent service.
+                    let waiting = Task {
+                        while !Task.isCancelled {
+                            try await Task.sleep(for: .seconds(15))
+                            try writer.write(DecodeServiceEvent(
+                                kind: .memory, generationID: request.requestID))
+                        }
+                    }
+                    defer { waiting.cancel() }
+                    let tokens = try await localServer.coordinator.run(priority: .interactive) {
+                        waiting.cancel()
+                        await localServer.chatWillUseKV()
+                        return try await client.restoreConversation(
+                            lineage, epoch: request.epoch, options: options,
+                            maxContextTokens: request.maxContextTokens
+                        ) { done, total in
+                            do {
+                                try writer.write(DecodeServiceEvent(
+                                    kind: .prefill, generationID: request.requestID,
+                                    prefillDone: done, prefillTotal: total,
+                                    conversationEpoch: request.epoch))
+                            } catch {
+                                writeFailure.withLock { $0 = $0 ?? error }
+                            }
                         }
                     }
                     if let error = writeFailure.withLock({ $0 }) { throw error }
                     conversation.restore(to: request.epoch,
                                          committedTurns: request.committedTurns)
-                    try write(DecodeServiceEvent(
+                    try writer.write(DecodeServiceEvent(
                         kind: .conversationRestored, generationID: request.requestID,
                         conversationTokenCount: tokens,
-                        conversationEpoch: request.epoch), to: handles.output)
+                        conversationEpoch: request.epoch))
                 } catch {
                     // The lineage that was open is gone with the KV the restore
                     // reset, and the event says so: reporting the old epoch as
@@ -226,29 +264,30 @@ enum DecodeServiceError: Error, CustomStringConvertible {
                     // never lands leaves the app waiting out its whole timeout
                     // for a reply that cannot come.
                     do {
-                        try write(DecodeServiceEvent(
+                        try writer.write(DecodeServiceEvent(
                             kind: .failed, generationID: request.requestID,
                             // The cause, not the sentence: the client phrases
                             // it, and forwarding the phrasing made the app show
                             // it twice.
                             error: (error as? AppInferenceError)?.diagnosticMessage
                                 ?? "\(error)",
-                            conversationEpoch: conversation.openEpoch),
-                            to: handles.output)
+                            conversationEpoch: conversation.openEpoch))
                     } catch {
                         let message = "Decode service closing after a lost "
                             + "conversation restore: \(error)\n"
                         FileHandle.standardError.write(Data(message.utf8))
+                        await localServer.modelWillChange()
                         await client.unload()
-                        try? handles.output.close()
+                        writer.close()
                         return
                     }
                 }
             case .generate(let request):
+                defer { chatTurns.finish(request.generationID) }
                 guard let modelDirectory else {
-                    try? write(DecodeServiceEvent(
+                    try? writer.write(DecodeServiceEvent(
                         kind: .failed, generationID: request.generationID,
-                        error: "model is not loaded"), to: handles.output)
+                        error: "model is not loaded"))
                     continue
                 }
                 // Prefill is chosen per request, not at load, so it must not be
@@ -260,10 +299,9 @@ enum DecodeServiceError: Error, CustomStringConvertible {
                 comparable.prefillChunkTokens = loadedOptions?.prefillChunkTokens
                     ?? comparable.prefillChunkTokens
                 guard comparable == loadedOptions else {
-                    try? write(DecodeServiceEvent(
+                    try? writer.write(DecodeServiceEvent(
                         kind: .failed, generationID: request.generationID,
-                        error: "generation runtime options do not match the loaded session"),
-                        to: handles.output)
+                        error: "generation runtime options do not match the loaded session"))
                     continue
                 }
                 // Fail closed before the model is touched. The decision
@@ -274,9 +312,9 @@ enum DecodeServiceError: Error, CustomStringConvertible {
                 case .success(let value):
                     admission = value
                 case .failure(let rejection):
-                    try? write(rejection.terminalEvent(
+                    try? writer.write(rejection.terminalEvent(
                         generationID: request.generationID,
-                        conversationEpoch: conversation.openEpoch), to: handles.output)
+                        conversationEpoch: conversation.openEpoch))
                     continue
                 }
                 let isConversationTurn: Bool
@@ -289,16 +327,16 @@ enum DecodeServiceError: Error, CustomStringConvertible {
                         isConversationTurn ? client.currentConversationTokens : nil
                     })
                 let writerFinished = DispatchSemaphore(value: 0)
-                let writer = Thread {
+                let writerThread = Thread {
                     defer { writerFinished.signal() }
-                    do { try outbox.runWriter(to: handles.output) }
+                    do { try outbox.runWriter(to: writer) }
                     catch {
                         FileHandle.standardError.write(Data("IPC writer failed: \(error)\n".utf8))
                     }
                 }
-                writer.name = "TurboFieldfare.DecodeService.Writer"
-                writer.qualityOfService = .userInitiated
-                writer.start()
+                writerThread.name = "TurboFieldfare.DecodeService.Writer"
+                writerThread.qualityOfService = .userInitiated
+                writerThread.start()
 
                 do {
                     // The trust boundary: these paths arrive over a socket, and
@@ -312,32 +350,66 @@ enum DecodeServiceError: Error, CustomStringConvertible {
                             path: outside.path)
                     }
                     let options = try appRuntimeOptions(request.runtimeOptions)
-                    // The conversation already in the KV is what the image
-                    // budget has to fit around; reserving zero admits an image
-                    // that only fits an empty context.
-                    let carried = await client.conversationTokenCount
                     let continues = isConversationTurn
-                    let generation = AppGenerationRequest(
-                        modelDirectory: modelDirectory, prompt: request.prompt,
-                        imageAttachments: (request.imageAttachments ?? []).map {
-                            StagedImage(
-                                id: $0.id,
-                                fileURL: URL(fileURLWithPath: $0.path),
-                                displayName: $0.displayName,
-                                encodedBytes: $0.encodedBytes,
-                                sha256: $0.sha256)
-                        },
-                        maxNewTokens: request.maxNewTokens,
-                        maxContextTokens: request.maxContextTokens,
-                        temperature: request.temperature,
-                        topK: request.topK,
-                        topP: request.topP,
-                        repetitionPenalty: request.repetitionPenalty,
-                        runtimeOptions: options,
-                        continuesConversation: continues,
-                        conversationTokens: continues ? carried : 0,
-                        reasoningEffort: request.reasoningEffort)
-                    for try await event in client.generate(generation) { outbox.publish(event) }
+                    let stream: @Sendable () async throws -> Void = {
+                        guard chatTurns.start(request.generationID) else {
+                            throw CancellationError()
+                        }
+                        await localServer.chatWillUseKV()
+                        // The conversation already in the KV is what the image
+                        // budget has to fit around; reserving zero admits an
+                        // image that only fits an empty context.
+                        let carried = await client.conversationTokenCount
+                        let generation = AppGenerationRequest(
+                            modelDirectory: modelDirectory, prompt: request.prompt,
+                            imageAttachments: (request.imageAttachments ?? []).map {
+                                StagedImage(
+                                    id: $0.id,
+                                    fileURL: URL(fileURLWithPath: $0.path),
+                                    displayName: $0.displayName,
+                                    encodedBytes: $0.encodedBytes,
+                                    sha256: $0.sha256)
+                            },
+                            maxNewTokens: request.maxNewTokens,
+                            maxContextTokens: request.maxContextTokens,
+                            temperature: request.temperature,
+                            topK: request.topK,
+                            topP: request.topP,
+                            repetitionPenalty: request.repetitionPenalty,
+                            runtimeOptions: options,
+                            continuesConversation: continues,
+                            conversationTokens: continues ? carried : 0,
+                            reasoningEffort: request.reasoningEffort)
+                        for try await event in client.generate(generation) {
+                            outbox.publish(event)
+                        }
+                    }
+                    // The turn waits for an HTTP request that is running, ahead
+                    // of those that are queued. In a task of its own, so that a
+                    // stop can end the wait.
+                    let failure = Mutex<(any Error)?>(nil)
+                    let turn = Task {
+                        do {
+                            try await localServer.coordinator.run(
+                                priority: .interactive, stream)
+                        } catch {
+                            failure.withLock { $0 = error }
+                        }
+                    }
+                    chatTurns.attach(turn, to: request.generationID)
+                    await turn.value
+                    if let error = failure.withLock({ $0 }) {
+                        if error is CancellationError {
+                            // Stopped before it had the model. Ignored if the
+                            // run already reported how it ended.
+                            outbox.publish(.cancelled(AppDiagnostics(
+                                generatedTokens: 0, stopReason: .cancelled,
+                                timeToFirstTokenSeconds: nil, decodeSeconds: 0,
+                                tokensPerSecond: 0, peakMemoryBytes: nil,
+                                runtimeOptions: options)))
+                        }
+                        throw error
+                    }
                     // Reached only when the stream completed. A turn that threw
                     // was rewound by the conversation (or broke its lineage), so
                     // its tokens are not in the KV and it must not advance the
@@ -356,20 +428,24 @@ enum DecodeServiceError: Error, CustomStringConvertible {
                         continuation.resume()
                     }
                 }
-            case .cancel:
-                break
+            case .cancel, .cancelGeneration, .startHTTPServer, .stopHTTPServer:
+                break // the input thread's
             case .unload(let requestID):
+                await localServer.modelWillChange()
                 await client.unload()
                 modelDirectory = nil
                 loadedOptions = nil
                 conversation.endLineage()
-                try? write(DecodeServiceEvent(
-                    kind: .unloaded, generationID: requestID), to: handles.output)
+                try? writer.write(DecodeServiceEvent(
+                    kind: .unloaded, generationID: requestID))
             case .shutdown:
+                await localServer.modelWillChange()
                 await client.unload()
                 return
             }
         }
+        // The app went away without a shutdown.
+        await localServer.modelWillChange()
     }
 
     private static func nextCommand(_ commands: DecodeCommandQueue)
@@ -379,11 +455,6 @@ enum DecodeServiceError: Error, CustomStringConvertible {
                 continuation.resume(returning: commands.next())
             }
         }
-    }
-
-    private static func write(_ event: DecodeServiceEvent,
-                              to handle: FileHandle) throws {
-        try handle.write(contentsOf: DecodeFrameCodec.encode(event))
     }
 
     /// The wire request as a lineage, with every path checked against the

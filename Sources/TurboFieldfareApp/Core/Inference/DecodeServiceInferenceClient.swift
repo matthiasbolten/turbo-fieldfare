@@ -5,7 +5,8 @@ import TurboFieldfare
 import TurboFieldfareDecodeProtocol
 
 public final class DecodeServiceInferenceClient: AppModelLifecycleClient,
-    AppInferenceMemoryReporting, AppInferenceTranscriptReporting, @unchecked Sendable {
+    AppInferenceMemoryReporting, AppInferenceTranscriptReporting, AppServerControlling,
+    @unchecked Sendable {
     private struct Connection {
         var input: FileHandle?
         var responses: DecodeServiceResponseRouter?
@@ -29,7 +30,14 @@ public final class DecodeServiceInferenceClient: AppModelLifecycleClient,
     /// service stops answering.
     public static let conversationRestoreTimeout: Duration = .seconds(1_800)
 
+    /// Binding a port is instant; ending the server waits for a request to
+    /// notice, which takes at most one prefill chunk.
+    public static let serverCommandTimeout: Duration = .seconds(60)
+
     private let connection = Mutex(Connection())
+    private let serverObserver = Mutex<(@Sendable (AppServerNotification) -> Void)?>(nil)
+    /// The turn `cancel()` stops, or nil when none is running.
+    private let activeGeneration = Mutex<UUID?>(nil)
     private let commandWriteLock = NSLock()
     private let appDataDirectory: URL
     private let serviceURL: URL
@@ -224,13 +232,16 @@ public final class DecodeServiceInferenceClient: AppModelLifecycleClient,
     public func generate(_ request: AppGenerationRequest)
         -> AsyncThrowingStream<AppInferenceEvent, Error> {
         AsyncThrowingStream { continuation in
+            let generationID = UUID()
             let task = Task.detached(priority: .userInitiated) { [self] in
+                defer {
+                    activeGeneration.withLock { if $0 == generationID { $0 = nil } }
+                }
                 do {
                     try request.validate()
                     guard let handles = currentHandles() else {
                         throw AppInferenceError.modelNotLoaded
                     }
-                    let generationID = UUID()
                     generationTranscriptMailbox.reset()
                     let command = DecodeGenerationRequest(
                         prompt: request.prompt,
@@ -253,6 +264,7 @@ public final class DecodeServiceInferenceClient: AppModelLifecycleClient,
                         conversationEpoch: request.conversationEpoch,
                         turnIndex: request.turnIndex,
                         reasoningEffort: request.reasoningEffort)
+                    activeGeneration.withLock { $0 = generationID }
                     try write(.generate(command), to: handles.input,
                               expecting: handles.responses)
 
@@ -275,6 +287,10 @@ public final class DecodeServiceInferenceClient: AppModelLifecycleClient,
                         }
                         guard event.generationID == generationID else { continue }
 
+                        // Over in the service, so there is nothing left to stop.
+                        if [.finished, .cancelled, .failed].contains(event.kind) {
+                            activeGeneration.withLock { if $0 == generationID { $0 = nil } }
+                        }
                         if event.kind == .memory {
                             // The stored reading is not observed by the UI, so
                             // yield an event that causes it to redraw.
@@ -352,7 +368,9 @@ public final class DecodeServiceInferenceClient: AppModelLifecycleClient,
             }
             continuation.onTermination = { [weak self] _ in
                 task.cancel()
-                self?.cancel()
+                // Only a turn that is still running, and only that turn.
+                let isActive = self?.activeGeneration.withLock { $0 == generationID } == true
+                if isActive { self?.sendCancel(.cancelGeneration(generationID)) }
             }
         }
     }
@@ -463,9 +481,50 @@ public final class DecodeServiceInferenceClient: AppModelLifecycleClient,
         }
     }
 
+    /// Stops the chat turn that is running. HTTP requests go on.
     public func cancel() {
+        let generation = activeGeneration.withLock { $0 }
+        sendCancel(generation.map { .cancelGeneration($0) } ?? .cancel)
+    }
+
+    private func sendCancel(_ command: DecodeServiceCommand) {
         guard let handles = currentHandles() else { return }
-        try? write(.cancel, to: handles.input, expecting: handles.responses)
+        try? write(command, to: handles.input, expecting: handles.responses)
+    }
+
+    // MARK: - Local server
+
+    public func observeServer(
+        _ handler: @escaping @Sendable (AppServerNotification) -> Void
+    ) {
+        serverObserver.withLock { $0 = handler }
+    }
+
+    public func startServer(port: Int, queueLimit: Int) async throws -> AppServerEndpoint {
+        guard let handles = currentHandles() else {
+            throw AppInferenceError.connectionLost("the decode service connection is gone")
+        }
+        let request = DecodeStartServerRequest(port: port, queueLimit: queueLimit)
+        try write(.startHTTPServer(request), to: handles.input, expecting: handles.responses)
+        let event = try await transport(expecting: handles.responses) {
+            try await handles.responses.next(
+                matching: request.requestID, timeout: Self.serverCommandTimeout)
+        }
+        guard event.kind == .serverStarted, let port = event.serverPort,
+              let modelID = event.serverModelID else {
+            throw AppInferenceError.unknown(
+                event.error ?? "the decode service refused to start the server")
+        }
+        return AppServerEndpoint(port: port, modelID: modelID)
+    }
+
+    public func stopServer() async {
+        guard let handles = currentHandles() else { return }
+        let requestID = UUID()
+        try? write(.stopHTTPServer(requestID), to: handles.input,
+                   expecting: handles.responses)
+        _ = try? await handles.responses.next(
+            matching: requestID, timeout: Self.serverCommandTimeout)
     }
 
     public func shutdownForTermination() {
@@ -627,9 +686,18 @@ public final class DecodeServiceInferenceClient: AppModelLifecycleClient,
     }
 
     private func makeRouter(output: FileHandle) -> DecodeServiceResponseRouter {
-        DecodeServiceResponseRouter(output: output) { [weak self] router, _ in
+        DecodeServiceResponseRouter(output: output, onServerStatus: { [weak self] event in
+            self?.notifyServerObserver(.activity(AppServerActivity(
+                isGenerating: event.serverIsGenerating ?? false,
+                queued: event.serverQueued ?? 0)))
+        }) { [weak self] router, error in
             self?.invalidateConnection(expecting: router)
+            self?.notifyServerObserver(.connectionLost("\(error)"))
         }
+    }
+
+    private func notifyServerObserver(_ notification: AppServerNotification) {
+        serverObserver.withLock { $0 }?(notification)
     }
 
     private static func diagnostics(_ event: DecodeServiceEvent,

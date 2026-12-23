@@ -18,11 +18,14 @@ private final class FakeDecodeService: @unchecked Sendable {
     /// Makes the load slow enough to be cancelled mid-flight, the way a real
     /// multi-minute model load is.
     let loadDelay: Duration
+    /// False leaves every generation without an answer.
+    let answersGenerations: Bool
     private var thread: Thread?
     private let stopped = Mutex(false)
     private let handles = Mutex<(input: FileHandle, output: FileHandle)?>(nil)
 
-    init(loadDelay: Duration = .zero) {
+    init(loadDelay: Duration = .zero, answersGenerations: Bool = true) {
+        self.answersGenerations = answersGenerations
         self.socketPath = "/private/tmp/turbofieldfare-fake-decode-\(UUID().uuidString).sock"
         self.loadDelay = loadDelay
     }
@@ -91,6 +94,7 @@ private final class FakeDecodeService: @unchecked Sendable {
                                        conversationEpoch: request.epoch)))
             case .generate(let request):
                 generations.withLock { $0 += 1 }
+                guard answersGenerations else { continue }
                 try? accepted.output.write(contentsOf: DecodeFrameCodec.encode(
                     DecodeServiceEvent(kind: .finished,
                                        generationID: request.generationID,
@@ -100,8 +104,15 @@ private final class FakeDecodeService: @unchecked Sendable {
             case .unload(let id):
                 try? accepted.output.write(contentsOf: DecodeFrameCodec.encode(
                     DecodeServiceEvent(kind: .unloaded, generationID: id)))
-            case .cancel:
+            case .cancel, .cancelGeneration:
                 cancels.withLock { $0 += 1 }
+            case .startHTTPServer(let request):
+                try? accepted.output.write(contentsOf: DecodeFrameCodec.encode(
+                    DecodeServiceEvent(kind: .serverStarted, generationID: request.requestID,
+                                       serverPort: request.port, serverModelID: "fake")))
+            case .stopHTTPServer(let id):
+                try? accepted.output.write(contentsOf: DecodeFrameCodec.encode(
+                    DecodeServiceEvent(kind: .serverStopped, generationID: id)))
             case .shutdown:
                 shutdowns.withLock { $0 += 1 }
                 return
@@ -311,7 +322,7 @@ private final class FakeDecodeService: @unchecked Sendable {
             .appendingPathComponent("fake-model-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: model, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: model) }
-        let service = FakeDecodeService()
+        let service = FakeDecodeService(answersGenerations: false)
         service.start()
         defer { service.kill() }
         let client = DecodeServiceInferenceClient(testConnection: {

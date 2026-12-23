@@ -19,6 +19,9 @@ struct InspectorView: View {
             memorySection
             generationSection
             runtimeSection
+            if model.supportsServer {
+                LocalServerSection(model: model)
+            }
             RunnerDiagnosticsSection(diagnostics: model.diagnostics)
         }
         .formStyle(.grouped)
@@ -342,6 +345,11 @@ struct InspectorView: View {
             Text("More slots can improve decode speed by keeping more experts in memory, but they also use more RAM. Changes are compared with 8K context and 16 slots and apply after reloading the model.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+            if let note = model.serverReloadNote {
+                Text(note)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
         }
         .disabled(model.isRunning || model.loadState.isLoading
             || model.isVisionFilesystemMutationInProgress)
@@ -442,6 +450,11 @@ struct InspectorView: View {
                 Text("Reload required")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                if let note = model.serverReloadNote {
+                    Text(note)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
             }
         }
         .disabled(model.isRunning || model.loadState.isLoading

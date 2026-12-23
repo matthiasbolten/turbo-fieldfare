@@ -37,6 +37,9 @@ struct MacAppSettings: Codable, Equatable, Sendable {
     var visionResidencyPolicy: VisionResidencyPolicy = .onDemand
     var rdadvisePolicy: AppRDAdvicePolicy = .off
     var loadModelOnLaunch: Bool = false
+    var serverEnabled: Bool = false
+    var serverPort: Int = AppServerSettings.defaultPort
+    var serverQueueLimit: Int = AppServerSettings.defaultQueueLimit
 
     private enum CodingKeys: String, CodingKey {
         case version
@@ -61,6 +64,9 @@ struct MacAppSettings: Codable, Equatable, Sendable {
         case visionResidencyPolicy
         case rdadvisePolicy
         case loadModelOnLaunch
+        case serverEnabled
+        case serverPort
+        case serverQueueLimit
     }
 
     init(version: Int = currentVersion,
@@ -84,7 +90,10 @@ struct MacAppSettings: Codable, Equatable, Sendable {
          inspectorVisible: Bool = true,
          visionResidencyPolicy: VisionResidencyPolicy = .onDemand,
          rdadvisePolicy: AppRDAdvicePolicy = .off,
-         loadModelOnLaunch: Bool = false) {
+         loadModelOnLaunch: Bool = false,
+         serverEnabled: Bool = false,
+         serverPort: Int = AppServerSettings.defaultPort,
+         serverQueueLimit: Int = AppServerSettings.defaultQueueLimit) {
         self.version = version
         self.selectedModelPath = selectedModelPath
         self.modelPaths = modelPaths
@@ -107,6 +116,9 @@ struct MacAppSettings: Codable, Equatable, Sendable {
         self.visionResidencyPolicy = visionResidencyPolicy
         self.rdadvisePolicy = rdadvisePolicy
         self.loadModelOnLaunch = loadModelOnLaunch
+        self.serverEnabled = serverEnabled
+        self.serverPort = serverPort
+        self.serverQueueLimit = serverQueueLimit
     }
 
     init(from decoder: Decoder) throws {
@@ -162,6 +174,15 @@ struct MacAppSettings: Codable, Equatable, Sendable {
         loadModelOnLaunch = try container.decodeIfPresent(
             Bool.self,
             forKey: .loadModelOnLaunch) ?? false
+        serverEnabled = try container.decodeIfPresent(
+            Bool.self,
+            forKey: .serverEnabled) ?? false
+        serverPort = try container.decodeIfPresent(
+            Int.self,
+            forKey: .serverPort) ?? AppServerSettings.defaultPort
+        serverQueueLimit = try container.decodeIfPresent(
+            Int.self,
+            forKey: .serverQueueLimit) ?? AppServerSettings.defaultQueueLimit
     }
 
     /// Schema routing happens before decoding; value validation never replaces a damaged file.
@@ -173,6 +194,8 @@ struct MacAppSettings: Codable, Equatable, Sendable {
             && temperature.isFinite && (0...2).contains(temperature)
             && (1...256).contains(topK)
             && topP.isFinite && (0.01...1).contains(topP)
+            && AppServerSettings.allowedPorts.contains(serverPort)
+            && AppServerSettings.allowedQueueLimits.contains(serverQueueLimit)
             && (reasoningEffort.map { effort in
                 [ChatDialect.inkling, .qwen4].contains { ReasoningEffort(parsing: effort, dialect: $0) != nil }
             } ?? true)

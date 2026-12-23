@@ -298,63 +298,126 @@ public extension ServerInferenceBackend {
     }
 }
 
+/// Who asks the coordinator for the model.
+public enum ServerTurnPriority: Equatable, Sendable {
+    /// An HTTP request: first come, first served, bounded by the queue limit.
+    case request
+    /// The Mac app's chat: always admitted, and next in line. It does not
+    /// interrupt the generation that is running.
+    case interactive
+}
+
+/// What the HTTP side of a coordinator is doing.
+public struct ServerActivity: Equatable, Sendable {
+    /// An HTTP request holds the model.
+    public var isGenerating: Bool
+    /// HTTP requests waiting for it.
+    public var queued: Int
+
+    public init(isGenerating: Bool = false, queued: Int = 0) {
+        self.isGenerating = isGenerating
+        self.queued = queued
+    }
+}
+
 public actor ServerCoordinator {
     private struct Waiter {
         let id: UUID
+        let priority: ServerTurnPriority
         let continuation: CheckedContinuation<Void, Error>
     }
 
-    private let queueLimit: Int
+    private var queueLimit: Int
+    private let onActivity: (@Sendable (ServerActivity) -> Void)?
+    private var lastActivity = ServerActivity()
     private var admittedCount = 0
-    private var active = false
+    private var activePriority: ServerTurnPriority?
+    private var active: Bool { activePriority != nil }
     private var waiters: [Waiter] = []
     private var shuttingDown = false
 
-    public init(queueLimit: Int) {
+    /// `onActivity` runs on this actor with every change of the HTTP side, so
+    /// it must not block.
+    public init(queueLimit: Int,
+                onActivity: (@Sendable (ServerActivity) -> Void)? = nil) {
         self.queueLimit = queueLimit
+        self.onActivity = onActivity
+    }
+
+    /// Applies to requests that arrive from now on.
+    public func setQueueLimit(_ limit: Int) { queueLimit = limit }
+
+    public var activity: ServerActivity {
+        ServerActivity(isGenerating: activePriority == .request,
+                       queued: waiters.count { $0.priority == .request })
+    }
+
+    private func reportActivity() {
+        let now = activity
+        guard now != lastActivity else { return }
+        lastActivity = now
+        onActivity?(now)
     }
 
     public func run<T: Sendable>(
+        priority: ServerTurnPriority = .request,
         onQueued: @escaping @Sendable () -> Void = {},
         _ operation: @escaping @Sendable () async throws -> T
     ) async throws -> T {
         try await runPreparing(
+            priority: priority,
             onQueued: onQueued,
             prepare: { () },
             operation: { _ in try await operation() })
     }
 
     func runPreparing<Prepared: Sendable, T: Sendable>(
+        priority: ServerTurnPriority = .request,
         onQueued: @escaping @Sendable () -> Void = {},
         prepare: @escaping @Sendable () async throws -> Prepared,
         operation: @escaping @Sendable (Prepared) async throws -> T
     ) async throws -> T {
         try Task.checkCancellation()
         guard !shuttingDown else { throw CancellationError() }
-        guard admittedCount <= queueLimit else { throw ServerRequestError.queueFull }
-        admittedCount += 1
-        defer { admittedCount -= 1 }
+        if priority == .request {
+            guard admittedCount <= queueLimit else { throw ServerRequestError.queueFull }
+            admittedCount += 1
+        }
+        defer { if priority == .request { admittedCount -= 1 } }
 
         let prepared = try await prepare()
         try Task.checkCancellation()
-        try await acquire(onQueued: onQueued)
+        try await acquire(priority, onQueued: onQueued)
         defer { release() }
         return try await operation(prepared)
     }
 
-    private func acquire(onQueued: @escaping @Sendable () -> Void) async throws {
+    private func acquire(_ priority: ServerTurnPriority,
+                         onQueued: @escaping @Sendable () -> Void) async throws {
         try Task.checkCancellation()
         guard !shuttingDown else { throw CancellationError() }
         if !active {
-            active = true
+            activePriority = priority
+            reportActivity()
             return
         }
-        guard waiters.count < queueLimit else { throw ServerRequestError.queueFull }
+        if priority == .request {
+            guard activity.queued < queueLimit else { throw ServerRequestError.queueFull }
+        }
         onQueued()
         let id = UUID()
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                waiters.append(Waiter(id: id, continuation: continuation))
+                let waiter = Waiter(id: id, priority: priority, continuation: continuation)
+                switch priority {
+                case .request:
+                    waiters.append(waiter)
+                case .interactive:
+                    waiters.insert(waiter, at: waiters.firstIndex {
+                        $0.priority == .request
+                    } ?? waiters.endIndex)
+                }
+                reportActivity()
             }
         } onCancel: {
             Task { await self.cancelWaiter(id) }
@@ -368,21 +431,26 @@ public actor ServerCoordinator {
     private func cancelWaiter(_ id: UUID) {
         guard let index = waiters.firstIndex(where: { $0.id == id }) else { return }
         let waiter = waiters.remove(at: index)
+        reportActivity()
         waiter.continuation.resume(throwing: CancellationError())
     }
 
     private func release() {
         if waiters.isEmpty {
-            active = false
+            activePriority = nil
         } else {
-            waiters.removeFirst().continuation.resume()
+            let next = waiters.removeFirst()
+            activePriority = next.priority
+            next.continuation.resume()
         }
+        reportActivity()
     }
 
     public func shutdown() {
         shuttingDown = true
         let queued = waiters
         waiters.removeAll()
+        reportActivity()
         for waiter in queued {
             waiter.continuation.resume(throwing: CancellationError())
         }
@@ -531,6 +599,51 @@ enum ServerRequestImages {
     }
 }
 
+/// A loaded model handed to `ServerModelSession.sharing`.
+///
+/// `@unchecked`: see there for what its owner has to guarantee.
+public struct ServerSharedRuntime: @unchecked Sendable {
+    /// The image pack's files as they were before the tower opened them.
+    public struct VisionPackBaseline: Sendable {
+        let inspection: VisionPackWatch.Inspection
+
+        public init(packURL: URL) { inspection = VisionPackWatch.inspect(packURL) }
+    }
+
+    let modelDirectory: URL
+    let context: MetalContext
+    let model: Model
+    let tokenizer: GFTokenizer
+    let runner: any ForwardRunner
+    let scratch: RawCompletionScratch
+    let configuration: RuntimeConfiguration
+    let visionRuntime: (any VisionTower)?
+    let visionRuntimeError: (any Error)?
+    let visionResidencyPolicy: VisionResidencyPolicy
+    let visionPackURL: URL?
+    let visionPackBaseline: VisionPackBaseline?
+
+    public init(modelDirectory: URL, context: MetalContext, model: Model,
+                tokenizer: GFTokenizer, runner: any ForwardRunner,
+                scratch: RawCompletionScratch, configuration: RuntimeConfiguration,
+                visionRuntime: (any VisionTower)?, visionRuntimeError: (any Error)?,
+                visionResidencyPolicy: VisionResidencyPolicy,
+                visionPackURL: URL?, visionPackBaseline: VisionPackBaseline?) {
+        self.modelDirectory = modelDirectory
+        self.context = context
+        self.model = model
+        self.tokenizer = tokenizer
+        self.runner = runner
+        self.scratch = scratch
+        self.configuration = configuration
+        self.visionRuntime = visionRuntime
+        self.visionRuntimeError = visionRuntimeError
+        self.visionResidencyPolicy = visionResidencyPolicy
+        self.visionPackURL = visionPackURL
+        self.visionPackBaseline = visionPackBaseline
+    }
+}
+
 public actor ServerModelSession: ServerInferenceBackend {
     /// Chat dialect of the loaded tokenizer; drives request-validation rules.
     public nonisolated let chatDialect: ChatDialect
@@ -593,14 +706,7 @@ public actor ServerModelSession: ServerInferenceBackend {
                             visionResidencyPolicy: VisionResidencyPolicy = .onDemand,
                             promptCacheMode: ServerPromptCacheMode = .singlePrefix,
                             runtimeConfiguration: RuntimeConfiguration) async throws -> ServerModelSession {
-        let tokenizerFolder = GFTokenizer.tokenizerFolder(forModelDirectory: modelDirectory)
-        guard let tokenizerFolder else {
-            throw GFTokenizerError.missingToolTemplate
-        }
-        let templateURL = tokenizerFolder.appendingPathComponent("chat_template.jinja")
-        guard FileManager.default.fileExists(atPath: templateURL.path) else {
-            throw GFTokenizerError.missingToolTemplate
-        }
+        let templateURL = try chatTemplateURL(forModelDirectory: modelDirectory)
         // Adapts the dialect to the model's family (Qwen4 shares ChatML's tokens).
         let tokenizer = try await GFTokenizer.load(forModelDirectory: modelDirectory)
         let context = try MetalContext()
@@ -618,21 +724,8 @@ public actor ServerModelSession: ServerInferenceBackend {
         let scratch = try RawCompletionScratch(context: context, vocab: model.config.vocabSize,
                                                samplingVocab: model.config.samplingVocabSize,
                                                logitSoftcap: Float(model.config.finalLogitSoftcap))
-        let templateDigest = SHA256.hash(data: try Data(contentsOf: templateURL))
-            .map { String(format: "%02x", $0) }
-            .joined()
-        let runtimeIdentity = Self.runtimeIdentityString(runtime: runtime)
-        let runtimeDigest = SHA256.hash(data: Data(runtimeIdentity.utf8))
-            .map { String(format: "%02x", $0) }
-            .joined()
-        let promptCacheDomain = ServerPromptCacheDomain(
-            modelID: model.modelID,
-            sourceSnapshotHash: model.sourceSnapshotHash,
-            runtimeProfileHash: runtimeDigest,
-            maximumContext: maxContext,
-            kvStorage: PrefillKVStorageMode.fp16.rawValue,
-            fp16RingEnabled: runtime.fp16RingEnabled,
-            templateSHA256: templateDigest)
+        let promptCacheDomain = try Self.promptCacheDomain(
+            model: model, runtime: runtime, maxContext: maxContext, templateURL: templateURL)
         let visionRuntime: (any VisionTower)?
         let visionCapability: String
         // An explicit pack path is an operator's statement that the pack is
@@ -703,6 +796,76 @@ public actor ServerModelSession: ServerInferenceBackend {
                                   visionCapability: visionWatch.lastKnown,
                                   visionWatch: visionWatch,
                                   visionResidencyPolicy: visionResidencyPolicy)
+    }
+
+    private static func promptCacheDomain(
+        model: Model, runtime: RuntimeConfiguration, maxContext: Int, templateURL: URL
+    ) throws -> ServerPromptCacheDomain {
+        func digest(_ data: Data) -> String {
+            SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        }
+        return ServerPromptCacheDomain(
+            modelID: model.modelID,
+            sourceSnapshotHash: model.sourceSnapshotHash,
+            runtimeProfileHash: digest(Data(runtimeIdentityString(runtime: runtime).utf8)),
+            maximumContext: maxContext,
+            kvStorage: PrefillKVStorageMode.fp16.rawValue,
+            fp16RingEnabled: runtime.fp16RingEnabled,
+            templateSHA256: digest(try Data(contentsOf: templateURL)))
+    }
+
+    private static func chatTemplateURL(forModelDirectory modelDirectory: URL) throws -> URL {
+        guard let folder = GFTokenizer.tokenizerFolder(forModelDirectory: modelDirectory) else {
+            throw GFTokenizerError.missingToolTemplate
+        }
+        let url = folder.appendingPathComponent("chat_template.jinja")
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            throw GFTokenizerError.missingToolTemplate
+        }
+        return url
+    }
+
+    /// A session on a model someone else loaded and goes on using: the Mac
+    /// app's decode service, whose chat runs on the same runner.
+    ///
+    /// The owner runs one turn at a time across both users, calls `releaseKV()`
+    /// before it writes the KV itself, and drops this session before it unloads
+    /// the model.
+    public static func sharing(_ shared: ServerSharedRuntime) throws -> ServerModelSession {
+        let capability: String
+        if !shared.model.config.family.supportsImageInput
+            || !VisionRuntime.isSupported(on: shared.context.device) {
+            capability = "unsupported"
+        } else if shared.visionRuntime != nil {
+            capability = "ready"
+        } else if let packURL = shared.visionPackURL,
+                  FileManager.default.fileExists(atPath: packURL.path) {
+            capability = shared.visionRuntimeError.map(unavailableVisionCapability) ?? "invalid"
+        } else {
+            capability = "missing"
+        }
+        let watch = VisionPackWatch(capability: capability, packURL: shared.visionPackURL,
+                                    baseline: shared.visionPackBaseline?.inspection)
+        let maxContext = shared.runner.maxContext
+        return ServerModelSession(
+            context: shared.context, model: shared.model, tokenizer: shared.tokenizer,
+            runner: shared.runner, scratch: shared.scratch,
+            prefillConfig: shared.configuration.prefillConfig,
+            maxContext: maxContext,
+            promptCacheMode: .singlePrefix,
+            promptCacheDomain: try promptCacheDomain(
+                model: shared.model, runtime: shared.configuration, maxContext: maxContext,
+                templateURL: try chatTemplateURL(forModelDirectory: shared.modelDirectory)),
+            visionRuntime: capability == "ready" ? shared.visionRuntime : nil,
+            visionCapability: watch.lastKnown,
+            visionWatch: watch,
+            visionResidencyPolicy: shared.visionResidencyPolicy)
+    }
+
+    /// Forgets the cached prefix because another user of the runner is about to
+    /// write the KV. The next request prefills its whole prompt.
+    public func releaseKV() {
+        promptCache.invalidate()
     }
 
     static func hardwareVisionCapability(
@@ -1273,7 +1436,10 @@ public actor ServerModelSession: ServerInferenceBackend {
             config: config,
             context: context,
             scratch: scratch,
-            prefillConfig: prefillConfig,
+            // Image spans only run under chunked prefill, and the app can share a
+            // model that was loaded with prefill off.
+            prefillConfig: multimodalInput == nil
+                ? prefillConfig : prefillConfig.coercedForImagePrompt() ?? prefillConfig,
             start: completionStart,
             capturePromptSnapshot: promptCacheMode == .singlePrefix,
             shouldStop: { shouldStop }) { progress in

@@ -49,14 +49,20 @@ final class DecodeServiceResponseRouter: @unchecked Sendable {
     /// out handles that can only fail.
     private let onTerminate: @Sendable (DecodeServiceResponseRouter, Error) -> Void
 
+    /// Runs on the reader thread for each `serverStatus`. Nobody waits for
+    /// those, so buffering them under their ID would grow without end.
+    private let onServerStatus: @Sendable (DecodeServiceEvent) -> Void
+
     private let output: FileHandle
 
     init(
         output: FileHandle,
+        onServerStatus: @escaping @Sendable (DecodeServiceEvent) -> Void = { _ in },
         onTerminate: @escaping @Sendable (DecodeServiceResponseRouter, Error) -> Void
             = { _, _ in }
     ) {
         self.onTerminate = onTerminate
+        self.onServerStatus = onServerStatus
         self.output = output
         let reader = Thread { [weak self] in
             self?.readFrames(from: output)
@@ -225,8 +231,10 @@ final class DecodeServiceResponseRouter: @unchecked Sendable {
     private func readFrames(from output: FileHandle) {
         do {
             while true {
-                deliver(try DecodeFrameCodec.read(
-                    DecodeServiceEvent.self, from: output))
+                let event = try DecodeFrameCodec.read(
+                    DecodeServiceEvent.self, from: output)
+                if event.kind == .serverStatus { onServerStatus(event) }
+                else { deliver(event) }
             }
         } catch {
             terminate(with: error)

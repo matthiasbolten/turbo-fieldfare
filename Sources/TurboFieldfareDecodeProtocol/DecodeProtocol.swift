@@ -222,12 +222,40 @@ public struct DecodeRestoreConversationRequest: Codable, Sendable, Equatable {
     }
 }
 
+/// Opens the local OpenAI-compatible server on the loaded model. Always binds
+/// to 127.0.0.1; the request has no say in that.
+public struct DecodeStartServerRequest: Codable, Sendable, Equatable {
+    /// Ports below 1024 need administrator rights.
+    public static let allowedPorts = 1_024...65_535
+    public static let allowedQueueLimits = 0...64
+
+    public var port: Int
+    /// HTTP requests that may wait. The app's own chat is not counted.
+    public var queueLimit: Int
+    /// The model name the API reports; nil derives it from the loaded model.
+    public var modelID: String?
+    public var requestID: UUID
+
+    public init(port: Int, queueLimit: Int, modelID: String? = nil,
+                requestID: UUID = UUID()) {
+        self.port = port
+        self.queueLimit = queueLimit
+        self.modelID = modelID
+        self.requestID = requestID
+    }
+}
+
 public enum DecodeServiceCommand: Codable, Sendable {
     case load(DecodeLoadRequest)
     case generate(DecodeGenerationRequest)
     case resetConversation(DecodeResetConversationRequest)
     case restoreConversation(DecodeRestoreConversationRequest)
+    /// Stops whatever the app has running, a load included.
     case cancel
+    /// Stops one chat turn and nothing else.
+    case cancelGeneration(UUID)
+    case startHTTPServer(DecodeStartServerRequest)
+    case stopHTTPServer(UUID)
     case unload(UUID)
     case shutdown
 }
@@ -252,6 +280,13 @@ public enum DecodeServiceEventKind: String, Codable, Sendable {
     /// open. `conversationTokenCount` says how many tokens were replayed.
     case conversationRestored
     case unloaded
+    /// Answers to `startHTTPServer` and `stopHTTPServer`, under their request ID.
+    case serverStarted
+    case serverFailed
+    case serverStopped
+    /// What the server is doing now, sent unasked with every change. Carries
+    /// the ID of the request that started the server.
+    case serverStatus
 }
 
 public struct DecodeRunnerDiagnostics: Codable, Sendable, Equatable {
@@ -352,6 +387,12 @@ public struct DecodeServiceEvent: Codable, Sendable {
     public var boundaryNeedsReplay: Bool?
     public var prefill: DecodePrefillDiagnostics?
     public var runner: DecodeRunnerDiagnostics?
+    public var serverPort: Int?
+    public var serverModelID: String?
+    /// An HTTP request holds the model.
+    public var serverIsGenerating: Bool?
+    /// HTTP requests waiting for it.
+    public var serverQueued: Int?
 
     public init(kind: DecodeServiceEventKind, generationID: UUID,
                 sequence: UInt64 = 0, textDelta: String = "",
@@ -373,7 +414,15 @@ public struct DecodeServiceEvent: Codable, Sendable {
                 boundaryTokenIDs: [Int32]? = nil,
                 boundaryNeedsReplay: Bool? = nil,
                 prefill: DecodePrefillDiagnostics? = nil,
-                runner: DecodeRunnerDiagnostics? = nil) {
+                runner: DecodeRunnerDiagnostics? = nil,
+                serverPort: Int? = nil,
+                serverModelID: String? = nil,
+                serverIsGenerating: Bool? = nil,
+                serverQueued: Int? = nil) {
+        self.serverPort = serverPort
+        self.serverModelID = serverModelID
+        self.serverIsGenerating = serverIsGenerating
+        self.serverQueued = serverQueued
         self.kind = kind
         self.generationID = generationID
         self.sequence = sequence

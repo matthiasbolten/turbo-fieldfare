@@ -1,0 +1,187 @@
+import Foundation
+import Synchronization
+import Testing
+@testable import TurboFieldfareAppCore
+
+/// A lifecycle client that can also serve.
+private final class ServingClient: AppModelLifecycleClient, AppServerControlling,
+    @unchecked Sendable {
+    let lifecycle = MockLifecycleInferenceClient()
+    let calls = Mutex<[String]>([])
+    let failure = Mutex<AppInferenceError?>(nil)
+    private let observer = Mutex<(@Sendable (AppServerNotification) -> Void)?>(nil)
+
+    func startServer(port: Int, queueLimit: Int) async throws -> AppServerEndpoint {
+        calls.withLock { $0.append("start \(port) \(queueLimit)") }
+        if let error = failure.withLock({ $0 }) { throw error }
+        return AppServerEndpoint(port: port, modelID: "mock")
+    }
+    func stopServer() async { calls.withLock { $0.append("stop") } }
+    func observeServer(_ handler: @escaping @Sendable (AppServerNotification) -> Void) {
+        observer.withLock { $0 = handler }
+    }
+    func notify(_ notification: AppServerNotification) { observer.withLock { $0 }?(notification) }
+
+    func ensureLoaded(modelDirectory: URL, maxContextTokens: Int, options: AppRuntimeOptions,
+                      forceLogitsHead: Bool,
+                      onState: @escaping @Sendable (AppModelLoadState) -> Void) async throws {
+        try await lifecycle.ensureLoaded(
+            modelDirectory: modelDirectory, maxContextTokens: maxContextTokens,
+            options: options, forceLogitsHead: forceLogitsHead, onState: onState)
+    }
+    func resetConversation(epoch: UUID) async throws {
+        try await lifecycle.resetConversation(epoch: epoch)
+    }
+    func restoreConversation(_ lineage: AppConversationLineage, epoch: UUID,
+                             options: AppRuntimeOptions, maxContextTokens: Int,
+                             onPrefillProgress: @escaping @Sendable (Int, Int) -> Void)
+        async throws -> Int {
+        try await lifecycle.restoreConversation(
+            lineage, epoch: epoch, options: options, maxContextTokens: maxContextTokens,
+            onPrefillProgress: onPrefillProgress)
+    }
+    func unload() async { await lifecycle.unload() }
+    func generate(_ request: AppGenerationRequest) -> AsyncThrowingStream<AppInferenceEvent, Error> {
+        lifecycle.generate(request)
+    }
+    func cancel() {}
+    func shutdownForTermination() {}
+}
+
+@MainActor
+@Suite struct AppModelServerTests {
+    private func makeModel(_ client: any AppInferenceClient, greedy: Bool = false) throws
+        -> (AppModel, URL) {
+        let directory = try makeCompleteModelInstall("server-state")
+        let model = AppModel(modelDirectory: directory, client: client)
+        if greedy { model.temperature = 0 }
+        return (model, directory)
+    }
+
+    private func wait(_ model: AppModel, _ condition: (AppModel) -> Bool,
+                      sourceLocation: SourceLocation = #_sourceLocation) async {
+        for _ in 0..<1_000 {
+            if condition(model) { return }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        Issue.record("still \(model.serverState)", sourceLocation: sourceLocation)
+    }
+
+    @Test func followsTheModelAndTheSwitch() async throws {
+        let client = ServingClient()
+        let (model, directory) = try makeModel(client, greedy: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        #expect(model.supportsServer)
+        #expect(model.serverState == .off)
+        model.setServerPort(9_100)
+        model.setServerQueueLimit(2)
+        model.setServerEnabled(true)
+        #expect(model.serverState == .waitingForModel)
+
+        model.loadModel()
+        await wait(model) { $0.serverState.endpoint != nil }
+        #expect(model.serverState == .running(AppServerEndpoint(port: 9_100, modelID: "mock")))
+        // HTTP requests may sample, whatever the chat does.
+        #expect(client.lifecycle.ensureLoadedCalls.last?.3 == true)
+        #expect(model.canRun || model.promptText.isEmpty)
+        #expect(model.serverReloadNote != nil)
+
+        // Fixed while the server is on.
+        #expect(!model.canEditServerSettings)
+        model.setServerPort(9_200)
+        #expect(model.serverSettings.port == 9_100)
+
+        model.setServerEnabled(false)
+        await wait(model) { $0.serverState == .off }
+        #expect(client.calls.withLock { $0 } == ["start 9100 2", "stop"])
+        #expect(model.serverReloadNote == nil)
+
+        model.setServerEnabled(true)
+        await wait(model) { $0.serverState.endpoint != nil }
+        model.unloadModel()
+        await wait(model) { $0.serverState == .waitingForModel }
+    }
+
+    /// A greedy session has no logits head, so it cannot serve before a reload.
+    @Test func aModelLoadedForGreedyAsksForAReload() async throws {
+        let client = ServingClient()
+        let (model, directory) = try makeModel(client, greedy: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        model.loadModel()
+        await wait(model) { $0.loadState.isReady }
+        #expect(client.lifecycle.ensureLoadedCalls.last?.3 == false)
+        model.setServerEnabled(true)
+        #expect(model.serverState == .reloadRequired)
+        #expect(client.calls.withLock { $0 }.isEmpty)
+        #expect(model.canReloadModel)
+        model.reloadModel()
+        await wait(model) { $0.serverState.endpoint != nil }
+        #expect(client.lifecycle.ensureLoadedCalls.last?.3 == true)
+    }
+
+    @Test func aPortInUseIsShownAndCanBeRetried() async throws {
+        let client = ServingClient()
+        let (model, directory) = try makeModel(client)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        client.failure.withLock { $0 = .unknown("Port 8080 is already in use by another program.") }
+        model.setServerEnabled(true)
+        model.loadModel()
+        await wait(model) { if case .failed = $0.serverState { true } else { false } }
+        #expect(model.serverState == .failed("Port 8080 is already in use by another program."))
+        #expect(model.loadState.isReady, "a server that did not start is not a failed model")
+        client.failure.withLock { $0 = nil }
+        model.retryServer()
+        await wait(model) { $0.serverState.endpoint != nil }
+    }
+
+    @Test func activityKeepsItsOrderAndALossIsReported() async throws {
+        let client = ServingClient()
+        let (model, directory) = try makeModel(client)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        model.setServerEnabled(true)
+        model.loadModel()
+        await wait(model) { $0.serverState.endpoint != nil }
+        for queued in 0...50 {
+            client.notify(.activity(AppServerActivity(isGenerating: true, queued: queued)))
+        }
+        await wait(model) { $0.serverActivity.queued == 50 }
+        #expect(model.serverActivity == AppServerActivity(isGenerating: true, queued: 50))
+        #expect(!model.isWaitingForServer, "no chat turn is waiting")
+
+        client.notify(.connectionLost("gone"))
+        await wait(model) { $0.serverState == .waitingForModel }
+        #expect(!model.loadState.isReady)
+        #expect(model.serverActivity == AppServerActivity())
+        #expect(model.error != nil)
+    }
+
+    @Test func aClientThatCannotServeOffersNothing() throws {
+        let (model, directory) = try makeModel(MockLifecycleInferenceClient())
+        defer { try? FileManager.default.removeItem(at: directory) }
+        #expect(!model.supportsServer)
+    }
+
+    @Test func settingsSurviveARelaunchAndOldFilesHaveItOff() throws {
+        let settings = MacAppSettings(serverEnabled: true, serverPort: 9_300, serverQueueLimit: 7)
+        let data = try JSONEncoder().encode(settings)
+        #expect(try JSONDecoder().decode(MacAppSettings.self, from: data) == settings)
+        var object = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        for key in ["serverEnabled", "serverPort", "serverQueueLimit"] {
+            #expect(object.removeValue(forKey: key) != nil)
+        }
+        let old = try JSONDecoder().decode(
+            MacAppSettings.self, from: JSONSerialization.data(withJSONObject: object))
+        #expect(!old.serverEnabled)
+        #expect(old.serverPort == AppServerSettings.defaultPort)
+        #expect(old.serverQueueLimit == AppServerSettings.defaultQueueLimit)
+    }
+
+    @Test func outOfRangeValuesAreRefused() throws {
+        let (model, directory) = try makeModel(ServingClient())
+        defer { try? FileManager.default.removeItem(at: directory) }
+        model.setServerPort(80)
+        model.setServerPort(70_000)
+        model.setServerQueueLimit(-1)
+        #expect(model.serverSettings == AppServerSettings())
+    }
+}

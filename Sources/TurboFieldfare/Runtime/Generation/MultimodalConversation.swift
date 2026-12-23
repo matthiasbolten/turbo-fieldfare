@@ -341,12 +341,16 @@ public actor MultimodalConversation {
     private var uncommittedBoundary: [Int32] = []
     private var boundaryNeedsReplay = false
     /// Set when the runner was reset under a lineage that is still good: the
-    /// next turn prefills `kvTokenIDs` again ahead of its own tokens. Only
-    /// models whose state cannot rewind (everything but Gemma 4) get here.
+    /// next turn prefills `kvTokenIDs` again ahead of its own tokens. Models
+    /// whose state cannot rewind (everything but Gemma 4) get here after a
+    /// failed turn, and every model does after `surrenderKV()`.
     private var kvNeedsReplay = false
-    /// The image spans inside `kvTokenIDs`, with their features, for models
-    /// that replay. A replay without them would prefill the image tokens as
-    /// plain embeddings and answer as though the images had never been sent.
+    /// Set by `surrenderKV()` until a turn has written the KV again. Until then
+    /// the runner's position belongs to someone else's tokens.
+    private var kvSurrendered = false
+    /// The image spans inside `kvTokenIDs`, with their features. A replay
+    /// without them would prefill the image tokens as plain embeddings and
+    /// answer as though the images had never been sent.
     /// Inkling's features are at most 9.4 MB per image.
     private var kvImageSpans: [MultimodalImageSpan] = []
     /// Inkling only: the runner's state at the end of the last turn's prompt.
@@ -428,6 +432,20 @@ public actor MultimodalConversation {
         }
     }
 
+    /// Gives the runner's KV away to another user of the same runner, keeping
+    /// the lineage: the next turn prefills it again from the record.
+    ///
+    /// The Mac app's decode service calls this before an HTTP request runs on
+    /// the model the chat uses. The runner itself is not touched; its next user
+    /// resets it. The caller makes sure that no turn is running and that none
+    /// starts before the runner is free again.
+    public func surrenderKV() {
+        guard !closed, !generating else { return }
+        promptSnapshot = nil
+        kvNeedsReplay = !kvTokenIDs.isEmpty
+        kvSurrendered = true
+    }
+
     private func finishGeneration() {
         generating = false
         let waiters = generationWaiters
@@ -497,6 +515,7 @@ public actor MultimodalConversation {
         uncommittedBoundary = []
         boundaryNeedsReplay = false
         kvNeedsReplay = false
+        kvSurrendered = false
     }
 
     /// Ends this conversation and clears the KV it was using. It deliberately
@@ -637,6 +656,15 @@ public actor MultimodalConversation {
            let coerced = effectivePrefill.coercedForImagePrompt() {
             effectivePrefill = coerced
         }
+        // Prefilling a whole surrendered lineage one token at a time would take
+        // as long as a restore did before it was coerced for the same reason.
+        // Not where chunks cannot run: slow is better than a chat that fails.
+        if kvSurrendered, replaying, runner is any ChunkedPrefillRunner,
+           (model.routedExpertCacheSlotCount(layer: 0) ?? .max)
+               >= RuntimeConfiguration.minimumExpertCacheSlotsForChunkedPrefill,
+           let coerced = effectivePrefill.coercedForReplay() {
+            effectivePrefill = coerced
+        }
         var generation = config
         generation.maxNewTokens = min(config.maxNewTokens, maxContext - promptIDs.count)
         var text = ""
@@ -710,7 +738,12 @@ public actor MultimodalConversation {
                 kvAdvanced = MultimodalConversationKVRecovery.needsReplay(
                     runner, positionBefore: positionBefore)
             }
-            if kvAdvanced, !canRewind {
+            if kvSurrendered {
+                // The position before this turn was another user's. There is
+                // nothing to rewind to, only the record to replay again.
+                runner.reset()
+                kvNeedsReplay = !kvTokenIDs.isEmpty
+            } else if kvAdvanced, !canRewind {
                 runner.reset()
                 promptSnapshot = nil
                 kvNeedsReplay = !kvTokenIDs.isEmpty
@@ -737,7 +770,8 @@ public actor MultimodalConversation {
         // behind its own reply, and corrupt the rest of the conversation.
         pending = nil
         kvNeedsReplay = false
-        if !canRewind, let turnInput {
+        kvSurrendered = false
+        if let turnInput {
             // The turn's spans, placed where the turn starts in the KV.
             let shift = promptIDs.count - turnInput.effectiveTokenIDs.count
             kvImageSpans += turnInput.imageSpans.map {
@@ -965,7 +999,8 @@ public actor MultimodalConversation {
 
         kvTokenIDs = lineage.tokenIDs
         promptSnapshot = nil
-        kvImageSpans = canRewind ? [] : spans
+        kvImageSpans = spans
+        kvSurrendered = false
         uncommittedBoundary = lineage.uncommittedBoundary
         boundaryNeedsReplay = lineage.boundaryNeedsReplay
     }

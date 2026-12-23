@@ -1,0 +1,204 @@
+import Foundation
+import TurboFieldfare
+import TurboFieldfareAppCore
+import TurboFieldfareDecodeProtocol
+import TurboFieldfareServerCore
+
+/// Runs the HTTP server on the model the chat uses.
+///
+/// Start and stop come from the input thread through `submit`, not through the
+/// command loop: the loop waits for a whole chat turn, and switching the server
+/// off must not. Both sides of the model take turns through `coordinator`.
+actor LocalServerHost {
+    private enum Command: Sendable {
+        case start(DecodeStartServerRequest)
+        case stop(UUID?)
+    }
+
+    private struct Running {
+        let id: UUID
+        let server: TurboFieldfareHTTPServer
+        let session: ServerModelSession
+    }
+
+    nonisolated let coordinator: ServerCoordinator
+    private let client: RealInferenceClient
+    private let writer: DecodeEventWriter
+    private nonisolated let commands: AsyncStream<Command>.Continuation
+    private var running: Running?
+    /// False from the moment the model is about to go until the next one is
+    /// loaded. A server started in between would keep the old model alive
+    /// beside the new one.
+    private var modelIsLoaded = false
+    private var visionPackURL: URL?
+    private var visionPackBaseline: ServerSharedRuntime.VisionPackBaseline?
+    /// One start, stop or model change at a time, in order of arrival.
+    private var isChanging = false
+    private var changeWaiters: [CheckedContinuation<Void, Never>] = []
+
+    init(client: RealInferenceClient, writer: DecodeEventWriter) {
+        self.client = client
+        self.writer = writer
+        // Only the newest state matters, and the coordinator must not wait for
+        // the app to read its socket.
+        let (activity, activityContinuation) = AsyncStream.makeStream(
+            of: ServerActivity.self, bufferingPolicy: .bufferingNewest(1))
+        let (commandStream, commandContinuation) = AsyncStream.makeStream(of: Command.self)
+        coordinator = ServerCoordinator(queueLimit: 0) { activityContinuation.yield($0) }
+        commands = commandContinuation
+        Task { [weak self] in
+            for await value in activity { await self?.report(value) }
+        }
+        Task { [weak self] in
+            for await command in commandStream { await self?.perform(command) }
+        }
+    }
+
+    nonisolated func start(_ request: DecodeStartServerRequest) { commands.yield(.start(request)) }
+
+    /// `requestID` is nil when the app is gone and nobody waits for the answer.
+    nonisolated func stop(_ requestID: UUID?) { commands.yield(.stop(requestID)) }
+
+    /// Called before a load or unload. Ends the server and its requests, and
+    /// with them every reference it held to the model.
+    func modelWillChange(loading directory: URL? = nil) async {
+        await beginChange()
+        defer { endChange() }
+        modelIsLoaded = false
+        await stopRunning()
+        // Looked at before the load opens the pack, so the server's later
+        // checks compare with the files the tower was opened from.
+        visionPackURL = directory.flatMap { try? VisionPackLocation.companionURL(forTextModel: $0) }
+        visionPackBaseline = visionPackURL.map(ServerSharedRuntime.VisionPackBaseline.init)
+    }
+
+    func modelDidLoad() { modelIsLoaded = true }
+
+    /// Called inside a chat turn, before it writes the KV.
+    func chatWillUseKV() async {
+        await running?.session.releaseKV()
+    }
+
+    private func perform(_ command: Command) async {
+        await beginChange()
+        defer { endChange() }
+        switch command {
+        case .start(let request):
+            await stopRunning()
+            do {
+                let started = try await startServer(request)
+                running = started
+                try? writer.write(DecodeServiceEvent(
+                    kind: .serverStarted, generationID: request.requestID,
+                    serverPort: request.port,
+                    serverModelID: request.modelID ?? started.session.defaultModelID))
+            } catch {
+                try? writer.write(DecodeServiceEvent(
+                    kind: .serverFailed, generationID: request.requestID,
+                    error: Self.message(for: error, port: request.port)))
+            }
+        case .stop(let requestID):
+            await stopRunning()
+            if let requestID {
+                try? writer.write(DecodeServiceEvent(
+                    kind: .serverStopped, generationID: requestID))
+            }
+        }
+    }
+
+    private func startServer(_ request: DecodeStartServerRequest) async throws -> Running {
+        guard modelIsLoaded else { throw AppInferenceError.modelNotLoaded }
+        guard DecodeStartServerRequest.allowedPorts.contains(request.port),
+              DecodeStartServerRequest.allowedQueueLimits.contains(request.queueLimit) else {
+            throw AppInferenceError.invalidRequest("The server settings are out of range.")
+        }
+        let shared = try await client.sharedRuntime()
+        let session = try ServerModelSession.sharing(ServerSharedRuntime(
+            modelDirectory: shared.modelDirectory, context: shared.context,
+            model: shared.model, tokenizer: shared.tokenizer,
+            runner: shared.runner, scratch: shared.scratch,
+            configuration: shared.configuration,
+            visionRuntime: shared.visionRuntime,
+            visionRuntimeError: shared.visionRuntimeError,
+            visionResidencyPolicy: shared.visionResidencyPolicy,
+            visionPackURL: visionPackURL, visionPackBaseline: visionPackBaseline))
+        await coordinator.setQueueLimit(request.queueLimit)
+        let server = TurboFieldfareHTTPServer(
+            modelID: request.modelID ?? session.defaultModelID,
+            queueLimit: request.queueLimit,
+            backend: SharedModelBackend(session: session, client: client),
+            coordinator: coordinator,
+            chatDialect: session.chatDialect,
+            visionCapability: session.visionCapability,
+            visionWatch: session.visionWatch)
+        do {
+            _ = try await server.start(port: request.port)
+        } catch {
+            try? await server.shutdown()
+            throw error
+        }
+        return Running(id: request.requestID, server: server, session: session)
+    }
+
+    private func stopRunning() async {
+        guard let current = running else { return }
+        running = nil
+        do { try await current.server.shutdown() } catch {
+            FileHandle.standardError.write(Data("Local server shutdown: \(error)\n".utf8))
+        }
+    }
+
+    private func report(_ activity: ServerActivity) {
+        guard let running else { return }
+        try? writer.write(DecodeServiceEvent(
+            kind: .serverStatus, generationID: running.id,
+            serverIsGenerating: activity.isGenerating, serverQueued: activity.queued))
+    }
+
+    private func beginChange() async {
+        if isChanging {
+            await withCheckedContinuation { changeWaiters.append($0) }
+        } else {
+            isChanging = true
+        }
+    }
+
+    private func endChange() {
+        if changeWaiters.isEmpty { isChanging = false }
+        else { changeWaiters.removeFirst().resume() }
+    }
+
+    static func message(for error: any Error, port: Int) -> String {
+        if TurboFieldfareHTTPServer.isAddressInUse(error) {
+            return "Port \(port) is already in use by another program."
+        }
+        if case AppInferenceError.reloadRequired = error {
+            return "Reload the model to use the local server."
+        }
+        return (error as? AppInferenceError)?.userMessage ?? "\(error)"
+    }
+}
+
+/// The server's session behind the chat's: every request takes the KV first.
+private struct SharedModelBackend: ServerInferenceBackend {
+    let session: ServerModelSession
+    let client: RealInferenceClient
+
+    func prepare(_ request: ValidatedChatRequest) async throws -> ServerPreparedRequest {
+        try await session.prepare(request)
+    }
+
+    func generate(_ request: ValidatedChatRequest,
+                  onEvent: @escaping @Sendable (ServerInferenceEvent) -> Void)
+        async throws -> ServerCompletion {
+        await client.lendKV()
+        return try await session.generate(request, onEvent: onEvent)
+    }
+
+    func generate(_ prepared: ServerPreparedRequest,
+                  onEvent: @escaping @Sendable (ServerInferenceEvent) -> Void)
+        async throws -> ServerCompletion {
+        await client.lendKV()
+        return try await session.generate(prepared, onEvent: onEvent)
+    }
+}

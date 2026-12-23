@@ -29,6 +29,8 @@ public struct AppPresentationSnapshot: Equatable, Sendable {
     public var generationPhase: AppGenerationPhase
     public var livePrefillDone: Int
     public var livePrefillTotal: Int
+    /// The turn waits for an HTTP request of the local server.
+    public var isWaitingForServer: Bool
     public var lastStopReason: AppStopReason?
     /// Model lifecycle actions refuse while a companion filesystem mutation
     /// runs, so the snapshot has to carry it: without it this resolved to
@@ -46,6 +48,7 @@ public struct AppPresentationSnapshot: Equatable, Sendable {
                 generationPhase: AppGenerationPhase,
                 livePrefillDone: Int = 0,
                 livePrefillTotal: Int = 0,
+                isWaitingForServer: Bool = false,
                 lastStopReason: AppStopReason? = nil,
                 isVisionFilesystemMutationInProgress: Bool = false) {
         self.requiresInstallation = requiresInstallation
@@ -58,6 +61,7 @@ public struct AppPresentationSnapshot: Equatable, Sendable {
         self.generationPhase = generationPhase
         self.livePrefillDone = livePrefillDone
         self.livePrefillTotal = livePrefillTotal
+        self.isWaitingForServer = isWaitingForServer
         self.lastStopReason = lastStopReason
         self.isVisionFilesystemMutationInProgress = isVisionFilesystemMutationInProgress
     }
@@ -166,6 +170,11 @@ public struct AppPresentationState: Equatable, Sendable {
         if snapshot.isRunning {
             if snapshot.isGenerationCancellationPending {
                 return Self(label: "Stopping", severity: .active, showsActivity: true)
+            }
+            // Without this the window looks frozen in a prefill at zero.
+            if snapshot.isWaitingForServer {
+                return Self(label: "Waiting for server request", severity: .active,
+                            showsActivity: true)
             }
             switch snapshot.generationPhase {
             case .prefill:

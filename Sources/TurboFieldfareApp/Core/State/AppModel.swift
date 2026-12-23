@@ -164,7 +164,16 @@ public final class AppModel {
         set { reasoningEffort = newValue }
     }
 
-    public var loadState: AppModelLoadState = .notLoaded
+    public var loadState: AppModelLoadState = .notLoaded {
+        didSet {
+            // Every way the model goes passes here; the way it comes back is
+            // in `applyLoadState`, after the runtime key is known.
+            if oldValue.isReady, !loadState.isReady { serverModelBecameUnavailable() }
+        }
+    }
+    public internal(set) var serverSettings = AppServerSettings()
+    public internal(set) var serverState: AppServerState = .off
+    public internal(set) var serverActivity = AppServerActivity()
     public private(set) var loadedRuntimeKey: AppLoadedRuntimeKey?
     public internal(set) var phase: AppGenerationPhase = .idle
     public private(set) var liveTokenCount: Int = 0
@@ -209,6 +218,8 @@ public final class AppModel {
     /// second Generate is refused for the whole journey and not only while the
     /// runtime is generating.
     private var sendTask: Task<Void, Never>?
+    var serverTask: Task<Void, Never>?
+    var serverGeneration: UInt64 = 0
     private var loadTask: Task<Void, Never>?
     private var installTask: Task<Void, Never>?
     private var visionInstallTask: Task<Void, Never>?
@@ -386,6 +397,9 @@ public final class AppModel {
         self.isSidebarVisible = settings.sidebarVisible
         self.isInspectorVisible = settings.inspectorVisible
         self.loadModelOnLaunch = settings.loadModelOnLaunch
+        self.serverSettings = AppServerSettings(
+            isEnabled: settings.serverEnabled && client is any AppServerControlling,
+            port: settings.serverPort, queueLimit: settings.serverQueueLimit)
         self.installationStatus = AppModelInstallationProbe.status(at: directory)
         self.visionInstallationStatus = AppVisionPackInstallationProbe.status(at: directory)
         self.client = client
@@ -446,6 +460,8 @@ public final class AppModel {
         refreshInstalledModels()
         refreshVisionInstallReadiness()
         activateConversationStore()
+        observeServer()
+        if serverSettings.isEnabled { serverState = .waitingForModel }
     }
 
     /// What the Context picker may offer on this Mac.
@@ -975,6 +991,7 @@ public final class AppModel {
             generationPhase: phase,
             livePrefillDone: livePrefillDone,
             livePrefillTotal: livePrefillTotal,
+            isWaitingForServer: isWaitingForServer,
             lastStopReason: diagnostics?.stopReason,
             isVisionFilesystemMutationInProgress: isVisionFilesystemMutationInProgress))
     }
@@ -1007,7 +1024,8 @@ public final class AppModel {
     }
 
     private var currentForceLogitsHead: Bool {
-        temperature != 0
+        // The server samples however its clients ask it to.
+        temperature != 0 || serverSettings.isEnabled
     }
 
     public var isModelLocationAvailable: Bool {
@@ -2465,7 +2483,10 @@ public final class AppModel {
             inspectorVisible: isInspectorVisible,
             visionResidencyPolicy: runtimeOptions.visionResidencyPolicy,
             rdadvisePolicy: runtimeOptions.rdadvisePolicy,
-            loadModelOnLaunch: loadModelOnLaunch)
+            loadModelOnLaunch: loadModelOnLaunch,
+            serverEnabled: serverSettings.isEnabled,
+            serverPort: serverSettings.port,
+            serverQueueLimit: serverSettings.queueLimit)
     }
 
     func persistSettings() {
@@ -2582,6 +2603,7 @@ public final class AppModel {
             // before the first generation rather than after it.
             sampleLiveMemory()
             _ = seconds
+            if serverSettings.isEnabled { refreshServer() }
         case .failed(let loadError):
             pendingExplicitLoadRuntimeKey = nil
             error = loadError

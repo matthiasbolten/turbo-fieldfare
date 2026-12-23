@@ -48,6 +48,7 @@ public enum AccessibilityID: String, CaseIterable, Sendable {
     case hudContext = "hud.context"
     case hudMemory = "hud.memory"
     case hudMemoryInfo = "hud.memory.info"
+    case hudServer = "hud.server"
 
     case historySearch = "history.search"
     case historySearchClear = "history.search.clear"
@@ -97,6 +98,11 @@ public enum AccessibilityID: String, CaseIterable, Sendable {
     case inspectorRDAdvise = "inspector.rdadvise"
     case inspectorCopyPath = "inspector.copyPath"
     case inspectorUnload = "inspector.unload"
+    case inspectorServer = "inspector.server"
+    case inspectorServerPort = "inspector.server.port"
+    case inspectorServerQueue = "inspector.server.queue"
+    case inspectorServerCopyURL = "inspector.server.copyURL"
+    case inspectorServerRetry = "inspector.server.retry"
 
     /// Identifiers minted per item carry one of these prefixes, so a case can
     /// name the family and the driver can match one member exactly.

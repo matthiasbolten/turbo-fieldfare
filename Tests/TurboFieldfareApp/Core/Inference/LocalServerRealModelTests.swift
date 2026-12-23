@@ -1,0 +1,278 @@
+import Darwin
+import Foundation
+import Synchronization
+import Testing
+@testable import TurboFieldfareAppCore
+
+/// Opt-in run of the real decode service on the installed Gemma model: chat and
+/// HTTP requests on one model. It starts one model process, so nothing else may
+/// use the model. Build the release service first, then run with
+/// `TURBO_FIELDFARE_LOCAL_SERVER_SMOKE=1`.
+enum LocalServerSmoke {
+    static let model = URL(fileURLWithPath: "scratch/gemma4.gturbo", isDirectory: true)
+    static let service = URL(fileURLWithPath: ".build/release/TurboFieldfareDecodeService")
+    static var enabled: Bool {
+        ProcessInfo.processInfo.environment["TURBO_FIELDFARE_LOCAL_SERVER_SMOKE"] == "1"
+            && FileManager.default.fileExists(atPath: model.path + "/manifest.json")
+            && FileManager.default.isExecutableFile(atPath: service.path)
+    }
+}
+
+@Suite(.serialized, .enabled(if: LocalServerSmoke.enabled))
+struct LocalServerRealModelTests {
+    private static let port = 18_437
+    private static let options = AppRuntimeOptions()
+
+    private struct Turn { var text = ""; var end: AppDiagnostics?; var wasCancelled = false }
+
+    private func chat(_ client: DecodeServiceInferenceClient, _ prompt: String,
+                      epoch: UUID? = nil, turn: Int? = nil, maxNew: Int = 32,
+                      images: [StagedImage] = [],
+                      onFirstToken: @Sendable () -> Void = {}) async throws -> Turn {
+        var result = Turn()
+        // Without an epoch: a new chat, as the app's New Chat opens one, also
+        // while a request holds the model.
+        let turn = epoch == nil ? 0 : turn
+        let epoch = epoch ?? UUID()
+        if turn == 0 { try await client.resetConversation(epoch: epoch) }
+        for try await event in client.generate(AppGenerationRequest(
+            modelDirectory: LocalServerSmoke.model.standardizedFileURL, prompt: prompt, imageAttachments: images,
+            maxNewTokens: maxNew, maxContextTokens: 4_096, temperature: 0,
+            runtimeOptions: Self.options, continuesConversation: true,
+            conversationEpoch: epoch, turnIndex: turn)) {
+            switch event {
+            case .token(let token):
+                if result.text.isEmpty { onFirstToken() }
+                result.text += token.textDelta
+            case .finished(let end): result.end = end
+            case .cancelled(let end): result.end = end; result.wasCancelled = true
+            case .failed(let error, _): throw error
+            case .prefillProgress, .memorySample: break
+            }
+        }
+        // Token events are thinned out; the whole answer is in the mailbox.
+        result.text = client.generationTranscriptMailbox.completeText
+        return result
+    }
+
+    private func get(_ path: String) async throws -> (Int, String) {
+        let (data, response) = try await URLSession.shared.data(
+            from: URL(string: "http://127.0.0.1:\(Self.port)\(path)")!)
+        return ((response as? HTTPURLResponse)?.statusCode ?? 0, String(decoding: data, as: UTF8.self))
+    }
+
+    private func ask(_ prompt: String, maxNew: Int, imageAt url: URL? = nil) async throws -> (Int, String) {
+        var request = URLRequest(
+            url: URL(string: "http://127.0.0.1:\(Self.port)/v1/chat/completions")!)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 300
+        request.setValue("application/json", forHTTPHeaderField: "content-type")
+        var content: Any = prompt
+        if let url {
+            let data = "data:image/png;base64," + (try Data(contentsOf: url)).base64EncodedString()
+            content = [["type": "image_url", "image_url": ["url": data]],
+                       ["type": "text", "text": prompt]]
+        }
+        request.httpBody = try JSONSerialization.data(withJSONObject: [
+            "model": "gemma-4-26b-a4b-it", "temperature": 0, "max_completion_tokens": maxNew,
+            "messages": [["role": "user", "content": content]],
+        ])
+        let (data, response) = try await URLSession.shared.data(for: request)
+        return ((response as? HTTPURLResponse)?.statusCode ?? 0, String(decoding: data, as: UTF8.self))
+    }
+
+    @Test(.timeLimit(.minutes(10))) func chatAndHTTPShareOneModel() async throws {
+        let data = FileManager.default.temporaryDirectory
+            .appendingPathComponent("local-server-smoke-\(UUID())", isDirectory: true)
+        try FileManager.default.createDirectory(at: data, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: data) }
+        let client = DecodeServiceInferenceClient(
+            serviceURL: LocalServerSmoke.service.standardizedFileURL, appDataDirectory: data)
+        defer { client.shutdownForTermination() }
+        let activity = Mutex(AppServerActivity())
+        client.observeServer { note in
+            if case .activity(let value) = note { activity.withLock { $0 = value } }
+        }
+        func waitFor(_ what: String, _ condition: (AppServerActivity) -> Bool) async throws {
+            for _ in 0..<6_000 {
+                if condition(activity.withLock { $0 }) { return }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            throw AppInferenceError.unknown("never \(what): \(activity.withLock { $0 })")
+        }
+        func load() async throws {
+            try await client.ensureLoaded(
+                modelDirectory: LocalServerSmoke.model.standardizedFileURL,
+                maxContextTokens: 4_096, options: Self.options,
+                forceLogitsHead: true, onState: { _ in })
+        }
+        try await load()
+        let endpoint = try await client.startServer(port: Self.port, queueLimit: 1)
+        #expect(endpoint.modelID == "gemma-4-26b-a4b-it")
+        #expect(try await get("/health").0 == 200)
+        #expect(try await get("/v1/models").1.contains(endpoint.modelID))
+
+        // The chat survives requests in between, by replaying its record.
+        let first = "My cat is called Zanzibar. Reply with just: OK"
+        let second = "What is my cat called? Reply with just the name."
+        var answers: [[Int32]?] = []
+        for disturbed in [false, true] {
+            let epoch = UUID()
+            _ = try await chat(client, first, epoch: epoch, turn: 0)
+            if disturbed {
+                let (status, body) = try await ask("What is 2+3? Reply with just the number.", maxNew: 8)
+                #expect(status == 200)
+                #expect(body.contains("5"))
+            }
+            let reply = try await chat(client, second, epoch: epoch, turn: 1)
+            print("disturbed \(disturbed): \(reply.text) cached \(reply.end?.cachedPromptTokens ?? -1)")
+            #expect(reply.text.contains("Zanzibar"))
+            #expect((reply.end?.cachedPromptTokens == 0) == disturbed)
+            answers.append(reply.end?.generatedTokenIDs)
+            let third = try await chat(client, "Spell it backwards.", epoch: epoch, turn: 2)
+            #expect((third.end?.cachedPromptTokens ?? 0) > 0, "one replay is enough")
+        }
+        #expect(answers[0] == answers[1])
+
+        // Order: one request runs, one waits, the next is refused, the chat
+        // gets in and runs before the one that waits.
+        let order = Mutex<[String]>([])
+        @Sendable func done(_ name: String) { order.withLock { $0.append(name) } }
+        async let running = { let r = try await ask("Count from 1 to 100.", maxNew: 150); done("http 1"); return r }()
+        try await waitFor("generating") { $0.isGenerating }
+        async let waiting = { let r = try await ask("Say hello.", maxNew: 8); done("http 2"); return r }()
+        try await waitFor("queued") { $0.queued == 1 }
+        let (refused, reason) = try await ask("No room.", maxNew: 8)
+        #expect(refused == 429)
+        #expect(reason.contains("queue_full"))
+        #expect(try await get("/health").0 == 200)
+        let between = try await chat(client, "Reply with just: chat", maxNew: 8)
+        done("chat")
+        #expect(between.text.lowercased().contains("chat"))
+        #expect(try await running.0 == 200)
+        #expect(try await waiting.0 == 200)
+        #expect(order.withLock { $0 } == ["http 1", "chat", "http 2"])
+
+        // Stopping a chat that waits ends the wait, not the request.
+        async let undisturbed = ask("Count from 1 to 100.", maxNew: 150)
+        try await waitFor("generating") { $0.isGenerating }
+        async let withdrawn = chat(client, "Never answered.", maxNew: 8)
+        try await Task.sleep(for: .milliseconds(300))
+        client.cancel()
+        #expect(try await withdrawn.wasCancelled)
+        #expect(activity.withLock { $0.isGenerating }, "the request was stopped with the chat")
+        let (status, body) = try await undisturbed
+        #expect(status == 200)
+        #expect(body.contains(#""completion_tokens":150"#))
+
+        // Stopping a chat that runs lets the waiting request go next.
+        let (started, startedContinuation) = AsyncStream.makeStream(of: Void.self)
+        async let stopped = chat(client, "Count from 1 to 500.", maxNew: 800) {
+            startedContinuation.finish()
+        }
+        for await _ in started {}
+        async let after = ask("Say hello.", maxNew: 8)
+        try await waitFor("queued behind the chat") { $0.queued == 1 && !$0.isGenerating }
+        client.cancel()
+        let stoppedTurn = try await stopped
+        #expect(stoppedTurn.wasCancelled || stoppedTurn.end?.stopReason == .cancelled)
+        #expect((stoppedTurn.end?.generatedTokens ?? 800) < 800)
+        #expect(try await after.0 == 200)
+
+        // A client that hangs up ends its own request only.
+        let abandoned = Task { try await ask("Count from 1 to 500.", maxNew: 800) }
+        try await waitFor("generating") { $0.isGenerating }
+        abandoned.cancel()
+        #expect(try await chat(client, "Reply with just: chat", maxNew: 8).end != nil)
+
+        // A port someone else has, then the old one again.
+        let blocker = socket(AF_INET, SOCK_STREAM, 0)
+        defer { close(blocker) }
+        var address = sockaddr_in()
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_addr.s_addr = inet_addr("127.0.0.1")
+        address.sin_port = 0
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let taken = withUnsafeMutablePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { pointer in
+                bind(blocker, pointer, length) == 0 && listen(blocker, 1) == 0
+                    && getsockname(blocker, pointer, &length) == 0
+            }
+        }
+        #expect(taken)
+        do {
+            _ = try await client.startServer(
+                port: Int(UInt16(bigEndian: address.sin_port)), queueLimit: 1)
+            Issue.record("started on a port in use")
+        } catch let error as AppInferenceError {
+            #expect(error.diagnosticMessage.contains("already in use"))
+        }
+        await #expect(throws: URLError.self) { _ = try await get("/health") }
+        _ = try await client.startServer(port: Self.port, queueLimit: 1)
+        #expect(try await get("/health").0 == 200)
+
+        // Off, a reload during a request, and an unload each free the port.
+        await client.stopServer()
+        await #expect(throws: URLError.self) { _ = try await get("/health") }
+        _ = try await client.startServer(port: Self.port, queueLimit: 1)
+        let interrupted = Task { try await ask("Count from 1 to 500.", maxNew: 800) }
+        try await waitFor("generating") { $0.isGenerating }
+        try await load()
+        #expect((try? await interrupted.value)?.0 != 200)
+        await #expect(throws: URLError.self) { _ = try await get("/health") }
+        _ = try await client.startServer(port: Self.port, queueLimit: 1)
+        #expect(try await ask("Say hello.", maxNew: 8).0 == 200)
+        await client.unload()
+        await #expect(throws: URLError.self) { _ = try await get("/health") }
+    }
+
+    /// A replay without the image's features would answer as though the image
+    /// had never been sent. The request in between uses the same tower.
+    @Test(.enabled(if: FileManager.default.fileExists(
+            atPath: "scratch/gemma4.vision.gturbo/manifest.json")),
+          .timeLimit(.minutes(5)))
+    func anImageInTheChatSurvivesARequestWithAnother() async throws {
+        let data = FileManager.default.temporaryDirectory
+            .appendingPathComponent("local-server-smoke-\(UUID())", isDirectory: true)
+        try FileManager.default.createDirectory(at: data, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: data) }
+        let client = DecodeServiceInferenceClient(
+            serviceURL: LocalServerSmoke.service.standardizedFileURL, appDataDirectory: data)
+        defer { client.shutdownForTermination() }
+        try await client.ensureLoaded(
+            modelDirectory: LocalServerSmoke.model.standardizedFileURL, maxContextTokens: 4_096,
+            options: Self.options, forceLogitsHead: true, onState: { _ in })
+        _ = try await client.startServer(port: Self.port, queueLimit: 1)
+
+        let fixtures = URL(fileURLWithPath: "Tests/TurboFieldfare/Core/Runtime/Vision/Fixtures/images")
+        let store = AppImageAttachmentStore()
+        let image = try store.stage(fixtures.appendingPathComponent("nasa-pia21216.jpg"))
+        defer { try? FileManager.default.removeItem(at: image.fileURL) }
+        // A picture that has nothing in common with the chat's.
+        let other = URL(fileURLWithPath: "docs/assets/turbofieldfare-logo-rounded.png")
+        enum Between: CaseIterable { case nothing, text, image }
+        var answers: [String] = []
+        for between in Between.allCases {
+            let epoch = UUID()
+            let first = try await chat(client, "Reply with just: OK", epoch: epoch, turn: 0,
+                                       images: [image])
+            #expect(first.end != nil)
+            if between != .nothing {
+                let (status, body) = try await ask(
+                    between == .image ? "Describe this image in one sentence." : "Say hello.",
+                    maxNew: 40, imageAt: between == .image ? other : nil)
+                #expect(status == 200)
+                print("http image: \(body)")
+            }
+            let reply = try await chat(client, "Describe the image in one sentence.",
+                                       epoch: epoch, turn: 1, maxNew: 60)
+            #expect((reply.end?.cachedPromptTokens == 0) == (between != .nothing))
+            print("disturbed by \(between): \(reply.text)")
+            #expect(reply.text.contains("abstract"), "the chat's image is gone")
+            answers.append(reply.text)
+        }
+        // What ran in between leaves no trace. A replay against an undisturbed
+        // chat is not compared word for word: it prefills in other chunks.
+        #expect(answers[1] == answers[2])
+    }
+}

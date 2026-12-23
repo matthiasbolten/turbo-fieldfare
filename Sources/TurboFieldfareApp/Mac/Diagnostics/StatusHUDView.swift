@@ -42,6 +42,9 @@ struct StatusHUDView: View {
             Divider().frame(height: 16)
             PhaseLabel(model: model)
             Spacer(minLength: 12)
+            if let endpoint = model.serverState.endpoint {
+                ServerHUDIndicator(endpoint: endpoint, activity: model.serverActivity)
+            }
             if showsMetrics {
                 HUDMetricView(value: rateText, label: "tok/s", animated: !model.isRunning,
                               identifier: .hudRate)
@@ -168,8 +171,37 @@ struct StatusHUDView: View {
         MemoryFootprintExplanation.text(chargedBytes: model.currentProcessMemoryBytes)
     }
 
+    /// Not while a turn waits for the local server: none of the figures move
+    /// then, and the sentence that says why nothing happens needs their room.
     private var showsMetrics: Bool {
-        model.loadState.isReady || model.isRunning || model.diagnostics != nil
+        !model.isWaitingForServer
+            && (model.loadState.isReady || model.isRunning || model.diagnostics != nil)
+    }
+}
+
+/// The local server in one glance: a mark that it is on, and how many requests
+/// it has. The address is in the tooltip, because the row has no room for it
+/// beside the model's name.
+private struct ServerHUDIndicator: View {
+    let endpoint: AppServerEndpoint
+    let activity: AppServerActivity
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Image(systemName: "network")
+                .foregroundStyle(activity.isGenerating
+                    ? TurboFieldfareMacTheme.accentColor : Color.secondary)
+            if activity.queued > 0 {
+                Text("+\(activity.queued)").monospacedDigit()
+            }
+        }
+        .font(.caption.weight(.medium))
+        .fixedSize()
+        .help(ServerPresentation.hudHelp(endpoint: endpoint, activity: activity))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Local server")
+        .accessibilityValue(ServerPresentation.hudHelp(endpoint: endpoint, activity: activity))
+        .accessibilityIdentifier(.hudServer)
     }
 }
 

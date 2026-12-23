@@ -41,6 +41,10 @@ not proxy, tunnel, or expose it. A tool call from the local model never bypasses
 the client's normal permission policy. Keep the execution session alive while
 the server is needed, and stop only a server you launched.
 
+The Mac app can serve the same API from its decode service (**Local Server** in
+the Inspector, off by default). It shares the app's one model process, so never
+start `TurboFieldfareServer` beside the app.
+
 ## SwiftUI state and previews
 
 Use `@StoredState` from `TurboFieldfareMacPresentation` for view-owned state.

@@ -53,6 +53,37 @@ requests for preparation or queueing. The limit is enforced before prompt
 rendering and tokenization. Use `--queue-limit` to change it. Press Control-C
 to stop the server.
 
+## Run it inside the Mac app
+
+The Mac app can serve the same API from the model it has loaded, so app and
+server need one model process instead of two. In the right pane, open **Local
+Server**, choose a port and a queue size, and turn on **Local server**. The
+section then shows the URL and the model name clients must send. The server is
+off by default; the choice is saved, and the server starts again after each
+model load.
+
+- **Turns.** Chat and HTTP requests run one after another. A chat message is
+  always accepted and runs next, but it does not interrupt a request that is
+  running; the status bar then shows **Waiting for server request**. The queue
+  size counts HTTP requests only. The next one gets status 429 and
+  `queue_full`, as with the separate server.
+- **Stop.** The stop button ends the chat turn, never an HTTP request. A client
+  that disconnects ends only its own request.
+- **Context is read again.** The model keeps one KV cache. An HTTP request
+  after a chat turn starts without a reusable prefix, and the next chat turn
+  prefills the whole conversation again, images included. Switching often
+  between a long chat and the API therefore costs time.
+- **Reload.** Loading, reloading or unloading a model ends the server and its
+  open requests. The server needs a model loaded with sampling available. If
+  the model was loaded for temperature 0 before you turned the server on, the
+  app asks for a reload.
+- **Port in use.** If another program holds the port, for example a separate
+  `TurboFieldfareServer`, the section says so and offers **Try Again**.
+
+Context length and runtime options are the ones set in the app. The server ends
+when the app quits. It binds to `127.0.0.1` only, like the separate server, and
+has no password: every program on this Mac can use it while it is on.
+
 ## Runtime settings
 
 The server accepts the same runtime flags as the CLI, with the same values and

@@ -547,6 +547,24 @@ chat replays that record. With Inkling 2 Mini the record holds the answers
 without their thinking, and each turn returns to the state saved at the end
 of the previous prompt (see [Images: Inkling 2 Mini](#inkling-2-mini)).
 
+### Local server in the app
+
+The decode service can also run the HTTP server, on the model the chat uses.
+[`LocalServerHost`](../Sources/TurboFieldfareDecodeService/LocalServerHost.swift)
+starts and stops it. `ServerModelSession.sharing` adopts the loaded model,
+runner and vision tower instead of loading its own.
+
+- **One turn at a time.** Every chat turn, every restore of a saved chat and
+  every HTTP request passes through one `ServerCoordinator`. Chat turns are
+  always admitted and go to the front; the queue limit counts HTTP requests.
+- **One KV cache.** Whoever runs next owns it. Before an HTTP request, the chat
+  gives up the KV but keeps its token record and image features
+  (`surrenderKV()`), and its next turn replays them. Before a chat turn, the
+  server drops its prompt cache (`releaseKV()`). Neither side continues from
+  the other's tokens.
+- **Lifetime.** The server ends before the model is replaced or unloaded, and
+  when the app goes away. All events to the app share one locked writer.
+
 ## Read next
 
 - [Local OpenAI-compatible server](OPENAI_SERVER.md)

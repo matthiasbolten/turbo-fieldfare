@@ -20,6 +20,19 @@ import Testing
         #expect(state.severity == .error)
     }
 
+    @Test func aTurnBehindAnHTTPRequestSaysWhatItWaitsFor() {
+        var snapshot = Self.installedSnapshot(loadState: .ready(
+            modelDirectory: URL(fileURLWithPath: "/tmp/model.gturbo"), loadSeconds: 1))
+        snapshot.generationPhase = .prefill
+        snapshot.isRunning = true
+        snapshot.isWaitingForServer = true
+        let state = AppPresentationState.resolve(snapshot)
+        #expect(state.label == "Waiting for server request")
+        #expect(state.showsActivity)
+        snapshot.isWaitingForServer = false
+        #expect(AppPresentationState.resolve(snapshot).label != "Waiting for server request")
+    }
+
     @Test func readinessFailureIsStoppedNotActive() {
         var snapshot = Self.installedSnapshot(loadState: .notLoaded)
         snapshot.requiresInstallation = true

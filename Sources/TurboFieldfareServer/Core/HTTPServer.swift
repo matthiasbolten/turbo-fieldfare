@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import NIOCore
 import NIOHTTP1
@@ -20,6 +21,7 @@ public actor TurboFieldfareHTTPServer {
     private let chatDialect: ChatDialect
     private let backend: any ServerInferenceBackend
     private let coordinator: ServerCoordinator
+    private let ownsCoordinator: Bool
     private let heartbeatInterval: TimeAmount
     /// The image capability without touching the disk: the startup state,
     /// or what the pack watch last found. The event loop reads only this; the
@@ -32,9 +34,13 @@ public actor TurboFieldfareHTTPServer {
     private var channel: Channel?
     private var shutdownTask: Task<Void, any Error>?
 
+    /// `coordinator` shares the model with another user of it, who then owns
+    /// the queue: `queueLimit` is ignored and a shutdown leaves the coordinator
+    /// running.
     public init(modelID: String,
                 queueLimit: Int,
                 backend: any ServerInferenceBackend,
+                coordinator: ServerCoordinator? = nil,
                 chatDialect: ChatDialect = .gemma,
                 heartbeatInterval: TimeAmount = .seconds(5),
                 visionCapability: String = "missing",
@@ -46,7 +52,8 @@ public actor TurboFieldfareHTTPServer {
         self.modelID = modelID
         self.chatDialect = chatDialect
         self.backend = backend
-        self.coordinator = ServerCoordinator(queueLimit: queueLimit)
+        self.coordinator = coordinator ?? ServerCoordinator(queueLimit: queueLimit)
+        self.ownsCoordinator = coordinator == nil
         self.heartbeatInterval = heartbeatInterval
         self.visionWatch = visionWatch
         if let visionWatch {
@@ -105,6 +112,11 @@ public actor TurboFieldfareHTTPServer {
         return channel
     }
 
+    /// Whether `start` failed because something else listens on the port.
+    public static func isAddressInUse(_ error: any Error) -> Bool {
+        (error as? IOError)?.errnoCode == EADDRINUSE
+    }
+
     public func shutdown() async throws {
         if let shutdownTask {
             try await shutdownTask.value
@@ -114,11 +126,13 @@ public actor TurboFieldfareHTTPServer {
         let listeningChannel = channel
         channel = nil
         let childChannels = self.childChannels
-        let coordinator = self.coordinator
+        // A shared coordinator still has the other user's turns. This server's
+        // requests leave it below, when their tasks are cancelled.
+        let coordinator = ownsCoordinator ? self.coordinator : nil
         let group = self.group
         let task = Task { @Sendable in
             var firstError: (any Error)?
-            await coordinator.shutdown()
+            await coordinator?.shutdown()
             if let listeningChannel {
                 do {
                     try await listeningChannel.close().get()

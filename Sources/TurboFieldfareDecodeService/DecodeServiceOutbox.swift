@@ -97,6 +97,10 @@ final class DecodeServiceOutbox: @unchecked Sendable {
     }
 
     func runWriter(to handle: FileHandle) throws {
+        try runWriter(to: DecodeEventWriter(handle))
+    }
+
+    func runWriter(to writer: DecodeEventWriter) throws {
         while true {
             condition.lock()
             if state.terminal == nil, !state.finished {
@@ -133,7 +137,7 @@ final class DecodeServiceOutbox: @unchecked Sendable {
                     currentMemoryBytes: memorySampler.sample(),
                     peakMemoryBytes: memorySampler.peakBytes,
                     visionTowerMappedBytes: towerBytes())
-                try handle.write(contentsOf: DecodeFrameCodec.encode(snapshot))
+                try writer.write(snapshot)
                 continue
             }
             if let prefill, let prefillSequence {
@@ -144,7 +148,7 @@ final class DecodeServiceOutbox: @unchecked Sendable {
                     currentMemoryBytes: memorySampler.sample(),
                     peakMemoryBytes: memorySampler.peakBytes,
                     visionTowerMappedBytes: towerBytes())
-                try handle.write(contentsOf: DecodeFrameCodec.encode(snapshot))
+                try writer.write(snapshot)
             }
             if !text.isEmpty || !reasoning.isEmpty || token != nil {
                 let elapsed = token?.elapsedDecodeSeconds ?? 0
@@ -158,10 +162,10 @@ final class DecodeServiceOutbox: @unchecked Sendable {
                     currentMemoryBytes: memorySampler.sample(),
                     peakMemoryBytes: memorySampler.peakBytes,
                     visionTowerMappedBytes: towerBytes())
-                try handle.write(contentsOf: DecodeFrameCodec.encode(snapshot))
+                try writer.write(snapshot)
             }
             if let terminal {
-                try handle.write(contentsOf: DecodeFrameCodec.encode(terminal))
+                try writer.write(terminal)
             }
             if terminal != nil { return }
             if done { return }
