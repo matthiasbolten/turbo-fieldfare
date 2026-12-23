@@ -79,7 +79,7 @@ private enum VisionFormatFixture {
         }
     }
 
-    @Test func acceptsTheInklingKindAndRejectsUnknownKinds() throws {
+    @Test func acceptsEveryFamilysKindAndRejectsUnknownKinds() throws {
         let original = VisionFormatFixture.manifest()
         func manifest(kind: String) -> GTurboVisionManifestV1 {
             GTurboVisionManifestV1(
@@ -91,11 +91,14 @@ private enum VisionFormatFixture {
                 compatibleTextManifestSha256: original.compatibleTextManifestSha256,
                 files: original.files, tensors: original.tensors)
         }
-        let inkling = manifest(kind: GTurboVisionFormatV1.inkling2ArtifactKind)
-        #expect(try GTurboVisionManifestCodec.decode(
-            try GTurboVisionManifestCodec.encode(inkling)) == inkling)
+        let kinds = [GTurboVisionFormatV1.inkling2ArtifactKind, GTurboVisionFormatV1.qwen36ArtifactKind,
+                     GTurboVisionFormatV1.qwen4ArtifactKind]
+        for kind in kinds {
+            #expect(try GTurboVisionManifestCodec.decode(
+                try GTurboVisionManifestCodec.encode(manifest(kind: kind))) == manifest(kind: kind))
+        }
         #expect(throws: GTurboFormatError.self) {
-            try GTurboVisionManifestCodec.encode(manifest(kind: "qwen4_vision_companion"))
+            try GTurboVisionManifestCodec.encode(manifest(kind: "unknown_vision_companion"))
         }
         let r = VisionFormatFixture.receipt()
         func receipt(kind: String) -> GTurboVisionReceiptV1 {
@@ -107,11 +110,12 @@ private enum VisionFormatFixture {
                 verificationTimestamp: r.verificationTimestamp, toolVersion: r.toolVersion,
                 files: r.files)
         }
-        let inklingReceipt = receipt(kind: GTurboVisionFormatV1.inkling2ArtifactKind)
-        #expect(try GTurboVisionReceiptCodec.decode(
-            try GTurboVisionReceiptCodec.encode(inklingReceipt)) == inklingReceipt)
+        for kind in kinds {
+            #expect(try GTurboVisionReceiptCodec.decode(
+                try GTurboVisionReceiptCodec.encode(receipt(kind: kind))) == receipt(kind: kind))
+        }
         #expect(throws: GTurboFormatError.self) {
-            try GTurboVisionReceiptCodec.encode(receipt(kind: "qwen4_vision_companion"))
+            try GTurboVisionReceiptCodec.encode(receipt(kind: "unknown_vision_companion"))
         }
     }
 

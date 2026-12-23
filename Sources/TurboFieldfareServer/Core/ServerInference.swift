@@ -651,8 +651,8 @@ public actor ServerModelSession: ServerInferenceBackend {
         // afterwards covers the very files that were verified.
         let packBeforeOpen = resolvedVisionPackURL.map(VisionPackWatch.inspect)
         if !model.config.family.supportsImageInput {
-            // Only Gemma 4, Inkling 2 and Qwen 3.6 have an image tower. A
-            // pack named on the command line must fail loudly here too.
+            // A family without an image tower. A pack named on the command
+            // line must fail loudly here too.
             guard visionPackURL == nil else {
                 throw VisionRuntimeError.invalidInput(
                     "image input is only available for \(ModelFamily.imageInputFamilyNames), "
@@ -773,11 +773,48 @@ public actor ServerModelSession: ServerInferenceBackend {
     }
 
     public func prepare(_ request: ValidatedChatRequest) async throws -> ServerPreparedRequest {
+        do {
+            return try prepareRequest(request)
+        } catch let error as GFTokenizerError {
+            throw Self.clientError(for: error) ?? error
+        }
+    }
+
+    /// Messages the chat template refuses are the client's to fix.
+    static func clientError(for error: GFTokenizerError) -> ServerRequestError? {
+        guard case .invalidChatTemplate = error else { return nil }
+        return .invalid(message: error.description, param: "messages", code: "invalid_message")
+    }
+
+    /// Whether `request` would go on from the cached KV by rendering only its
+    /// new turn, although a full render of it is refused. Inkling and Qwen4
+    /// render every image prompt in full before the cache is asked.
+    static func continuesCache(_ request: ValidatedChatRequest, cache: ServerPromptCache,
+                               domain: ServerPromptCacheDomain, tokenizer: GFTokenizer,
+                               maxContext: Int) -> Bool {
+        guard tokenizer.dialect == .gemma || tokenizer.dialect == .chatml else { return false }
+        switch cache.match(domain: domain, request: request, renderedPromptIDs: nil,
+                           tokenizer: tokenizer).fitting(maxContext: maxContext) {
+        case .hit, .renderThenResume: break
+        case .miss, .restore: return false
+        }
+        // The new turn must not be what the renderer refused.
+        guard let marker = MultimodalPrompt.placeholder(for: tokenizer.dialect) else { return true }
+        return request.messages.last?.content?.contains(marker) != true
+    }
+
+    private func prepareRequest(_ request: ValidatedChatRequest) throws -> ServerPreparedRequest {
         if !request.imageFiles.isEmpty {
             try requireVisionPack()
             try Self.requireNoReservedMarker(request, dialect: tokenizer.dialect)
-            let softTokens = try imageSoftTokenCounts(request)
-            try validateImageTokenBudget(request, softTokens: softTokens)
+            try ServerImageTokenBudget.requireFit(
+                request, softTokens: try imageSoftTokenCounts(request), tokenizer: tokenizer,
+                maxContext: maxContext, layout: visionRuntime?.featureLayout ?? .gemma4,
+                continuesCache: {
+                    promptCacheMode == .singlePrefix && Self.continuesCache(
+                        request, cache: promptCache, domain: promptCacheDomain,
+                        tokenizer: tokenizer, maxContext: maxContext)
+                })
         }
         return ServerPreparedRequest(
             request: request,
@@ -815,43 +852,22 @@ public actor ServerModelSession: ServerInferenceBackend {
     /// and no scan is walked.
     private func imageSoftTokenCounts(
         _ request: ValidatedChatRequest
-    ) throws -> [Int] {
+    ) throws -> [UUID: Int] {
         guard let visionRuntime else {
             throw ServerRequestError.invalid(
                 message: "image support is unavailable",
                 param: "messages", code: "vision_unavailable")
         }
-        var counts: [Int] = []
+        var counts: [UUID: Int] = [:]
         counts.reserveCapacity(request.imageFiles.count)
-        for url in request.imageFiles.values {
+        for (id, url) in request.imageFiles {
             do {
-                counts.append(try visionRuntime.admissionTokenCount(fileURL: url))
+                counts[id] = try visionRuntime.admissionTokenCount(fileURL: url)
             } catch {
                 throw ServerRequestImages.requestError(forUnreadable: error)
             }
         }
         return counts
-    }
-
-    /// Rejects an image request that cannot fit the context before any pixel is
-    /// decoded or any tower runs.
-    private func validateImageTokenBudget(
-        _ request: ValidatedChatRequest, softTokens: [Int]
-    ) throws {
-        let textTokens = try renderPrompt(request).count
-        let layout = visionRuntime?.featureLayout ?? .gemma4
-        guard ServerImageTokenBudget.fits(
-            softTokenCounts: softTokens,
-            textTokens: textTokens,
-            maxContext: maxContext,
-            layout: layout) else {
-            throw ServerImageTokenBudget.rejection(
-                imageCount: request.imageFiles.count,
-                softTokenCounts: softTokens,
-                textTokens: textTokens,
-                maxContext: maxContext,
-                layout: layout)
-        }
     }
 
     /// Whether a failed continuation means that this turn cannot be written
@@ -861,8 +877,11 @@ public actor ServerModelSession: ServerInferenceBackend {
     /// the cause, while the cached prefix is untouched and stays valid.
     static func leavesOnlyAFullRender(_ error: any Error) -> Bool {
         error is MultimodalPromptRendererError || error is MultimodalPrefillInputError
-            || error is GFTokenizerError
+            || error is GFTokenizerError || error is ContinuationExceedsContext
     }
+
+    /// The cached KV plus the new turn reach the context limit.
+    struct ContinuationExceedsContext: Error {}
 
     /// The trailing user turn rendered as a continuation, with only its own
     /// images encoded. Token counts come from geometry, so the turn's shape is
@@ -903,6 +922,10 @@ public actor ServerModelSession: ServerInferenceBackend {
         let bridge = try tokenizer.encodeMultimodalUserContinuation(
             textAndImages: parts, imageTokenCounts: images.map(\.softTokenCount),
             reasoningEffort: request.reasoningEffort)
+        // Before any image is encoded.
+        guard (promptCache.kvBackedTokenIDs?.count ?? 0) + bridge.effectiveTokenIDs.count < maxContext else {
+            throw ContinuationExceedsContext()
+        }
         var spans: [MultimodalImageSpan] = []
         for (range, image) in zip(bridge.imageTokenRanges, images) {
             try Task.checkCancellation()
@@ -920,11 +943,11 @@ public actor ServerModelSession: ServerInferenceBackend {
             imageSpans: spans)
     }
 
-    /// Every image planned and the Inkling prompt laid out with their token
-    /// counts; nothing is encoded yet.
-    private func inklingImageLayout(
+    /// Every image planned and the prompt of an Inkling or Qwen4 request laid
+    /// out with their token counts; nothing is encoded yet.
+    private func imagePromptLayout(
         _ request: ValidatedChatRequest
-    ) throws -> InklingImagePromptLayout {
+    ) throws -> ImagePromptLayout {
         guard let messages = request.multimodalMessages, let visionRuntime else {
             throw ServerRequestError.invalid(
                 message: "image support is unavailable",
@@ -941,13 +964,19 @@ public actor ServerModelSession: ServerInferenceBackend {
         }
         let images = Dictionary(uniqueKeysWithValues: planned.map { ($0.id, $0.image) })
         do {
+            let counts = images.mapValues(\.softTokenCount)
+            if tokenizer.dialect == .qwen4 {
+                let tokens = try QwenMultimodalPromptRenderer.tokens(
+                    messages: messages, imageTokenCounts: counts, tokenizer: tokenizer,
+                    tools: request.tools, reasoningEffort: request.reasoningEffort)
+                return ImagePromptLayout(tokenIDs: tokens.tokenIDs, imageRanges: tokens.imageRanges,
+                                         imageOrder: tokens.imageOrder, images: images)
+            }
             let tokens = try InklingMultimodalPromptRenderer.tokens(
-                messages: messages,
-                imageTokenCounts: images.mapValues(\.softTokenCount),
-                tokenizer: tokenizer,
-                tools: request.tools,
-                reasoningEffort: request.reasoningEffort)
-            return InklingImagePromptLayout(tokens: tokens, images: images)
+                messages: messages, imageTokenCounts: counts, tokenizer: tokenizer,
+                tools: request.tools, reasoningEffort: request.reasoningEffort)
+            return ImagePromptLayout(tokenIDs: tokens.tokenIDs, imageRanges: tokens.imageRanges,
+                                     imageOrder: tokens.imageOrder, images: images)
         } catch let error as MultimodalPromptRendererError {
             throw Self.clientError(for: error) ?? error
         }
@@ -956,17 +985,17 @@ public actor ServerModelSession: ServerInferenceBackend {
     /// The prefill input for the prompt after `cachedTokens`: the images that
     /// start there are encoded and placed; those before it are already in the
     /// KV. Nil when no image is left to place.
-    private func encodeInklingImages(
-        _ layout: InklingImagePromptLayout, after cachedTokens: Int
+    private func encodeImages(
+        _ layout: ImagePromptLayout, after cachedTokens: Int
     ) throws -> MultimodalPrefillInput? {
         guard let visionRuntime else {
             throw ServerRequestError.invalid(
                 message: "image support is unavailable",
                 param: "messages", code: "vision_unavailable")
         }
-        let ids = layout.tokens.tokenIDs
+        let ids = layout.tokenIDs
         var spans: [MultimodalImageSpan] = []
-        for (range, id) in zip(layout.tokens.imageRanges, layout.tokens.imageOrder)
+        for (range, id) in zip(layout.imageRanges, layout.imageOrder)
         where range.lowerBound >= cachedTokens {
             try Task.checkCancellation()
             guard let image = layout.images[id] else {
@@ -1011,6 +1040,13 @@ public actor ServerModelSession: ServerInferenceBackend {
                 } catch {
                     throw ServerRequestImages.requestError(forUnreadable: error)
                 }
+                // Refuses what the render below would, before any encode.
+                _ = try MultimodalPrompt.tokenCount(
+                    messages: messages,
+                    imageTokenCounts: Dictionary(uniqueKeysWithValues: planned.map {
+                        ($0.id, $0.image.softTokenCount)
+                    }),
+                    tokenizer: tokenizer, tools: request.tools, reasoningEffort: request.reasoningEffort)
                 features.reserveCapacity(planned.count)
                 for entry in planned {
                     try Task.checkCancellation()
@@ -1029,8 +1065,8 @@ public actor ServerModelSession: ServerInferenceBackend {
         }
     }
 
-    /// Refuses vision-marker text in a Qwen image conversation. The cache
-    /// continues a hit by tokenizing only the new turn's text, which would let
+    /// Refuses vision-marker text in a Qwen 3.6 image conversation (Qwen4
+    /// keeps such text as ordinary text). The cache continues a hit by tokenizing only the new turn's text, which would let
     /// marker text through that a full render refuses. Part of `prepare`, so
     /// the refusal does not depend on the cache and still has its HTTP status:
     /// a streamed answer starts only after it.
@@ -1049,7 +1085,7 @@ public actor ServerModelSession: ServerInferenceBackend {
     /// Renderer failures a client can cause with its own message content are
     /// request rejections, not server errors; the rest stay opaque and surface
     /// as 500s because they mean the server's own layout went wrong.
-    private static func clientError(
+    static func clientError(
         for error: MultimodalPromptRendererError
     ) -> ServerRequestError? {
         switch error {
@@ -1096,7 +1132,7 @@ public actor ServerModelSession: ServerInferenceBackend {
                 (runner as? any PromptStateSnapshotting)?.discardPromptSnapshot()
             }
         }
-        let needsToolTemplate = usesToolTemplate(request)
+        let needsToolTemplate = Self.usesToolTemplate(request)
         let isMultimodal = request.multimodalMessages != nil
         if isMultimodal {
             try requireVisionPack()
@@ -1107,18 +1143,19 @@ public actor ServerModelSession: ServerInferenceBackend {
         // re-encoded; only a full-prefill miss needs them.
         let renderedTextIDs: [Int32]? = isMultimodal
             ? nil : try (prepared.promptIDs ?? renderPrompt(request))
-        // Inkling lays out the whole image prompt from the images' headers, so
-        // the cache can compare it before any image is encoded.
-        let inklingLayout: InklingImagePromptLayout? = isMultimodal && tokenizer.dialect == .inkling
-            ? try inklingImageLayout(request) : nil
+        // Inkling and Qwen4 lay out the whole image prompt from the images'
+        // headers, so the cache can compare it before any image is encoded.
+        let imageLayout: ImagePromptLayout? = isMultimodal
+            && (tokenizer.dialect == .inkling || tokenizer.dialect == .qwen4)
+            ? try imagePromptLayout(request) : nil
         var cacheMatch: ServerPromptCacheMatch = .miss
         if promptCacheMode == .singlePrefix {
-            if let inklingLayout {
+            if let imageLayout {
                 cacheMatch = promptCache.matchImagePrefix(
                     domain: promptCacheDomain,
                     request: request,
-                    promptIDs: inklingLayout.tokens.tokenIDs,
-                    imageRanges: inklingLayout.tokens.imageRanges)
+                    promptIDs: imageLayout.tokenIDs,
+                    imageRanges: imageLayout.imageRanges)
             } else {
                 cacheMatch = promptCache.match(
                     domain: promptCacheDomain,
@@ -1127,6 +1164,7 @@ public actor ServerModelSession: ServerInferenceBackend {
                     tokenizer: tokenizer)
             }
         }
+        cacheMatch = cacheMatch.fitting(maxContext: maxContext)
         let effectivePromptIDs: [Int32]
         let completionStart: RawCompletionStart
         var multimodalInput: MultimodalPrefillInput?
@@ -1135,8 +1173,8 @@ public actor ServerModelSession: ServerInferenceBackend {
             effectivePromptIDs = effective
             completionStart = .resume(cachedPromptTokens: cached)
             // Only the images after the cached prefix are encoded.
-            multimodalInput = try inklingLayout.flatMap {
-                try encodeInklingImages($0, after: cached)
+            multimodalInput = try imageLayout.flatMap {
+                try encodeImages($0, after: cached)
             }
         case .restore(let effective, let snapshot):
             // Back to the end of the previous prompt; the rest, the canonical
@@ -1145,8 +1183,8 @@ public actor ServerModelSession: ServerInferenceBackend {
             ServerLog.promptCacheRestore(cachedTokens: snapshot.state.position)
             effectivePromptIDs = effective
             completionStart = .restore(snapshot)
-            multimodalInput = try inklingLayout.flatMap {
-                try encodeInklingImages($0, after: snapshot.state.position)
+            multimodalInput = try imageLayout.flatMap {
+                try encodeImages($0, after: snapshot.state.position)
             }
         case .renderThenResume(let cached):
             // Build the new turn as a continuation on the cached KV rather than
@@ -1163,8 +1201,8 @@ public actor ServerModelSession: ServerInferenceBackend {
                 completionStart = .resume(cachedPromptTokens: cached)
             } catch where Self.leavesOnlyAFullRender(error) {
                 try requireVisionPack()
-                ServerLog.promptCacheMiss(reason: .continuationBridgeUnavailable)
-                promptCache.invalidate()
+                ServerLog.promptCacheMiss(reason: error is ContinuationExceedsContext
+                    ? .continuationExceedsContext : .continuationBridgeUnavailable)
                 let rendered = try await renderMultimodal(request)
                 effectivePromptIDs = rendered.effectiveTokenIDs
                 multimodalInput = rendered
@@ -1174,13 +1212,12 @@ public actor ServerModelSession: ServerInferenceBackend {
             if promptCacheMode == .singlePrefix {
                 ServerLog.promptCacheMiss(reason: reason)
             }
-            promptCache.invalidate()
             if let renderedTextIDs {
                 effectivePromptIDs = renderedTextIDs
                 multimodalInput = nil
-            } else if let inklingLayout {
-                effectivePromptIDs = inklingLayout.tokens.tokenIDs
-                multimodalInput = try encodeInklingImages(inklingLayout, after: 0)
+            } else if let imageLayout {
+                effectivePromptIDs = imageLayout.tokenIDs
+                multimodalInput = try encodeImages(imageLayout, after: 0)
             } else {
                 let rendered = try await renderMultimodal(request)
                 effectivePromptIDs = rendered.effectiveTokenIDs
@@ -1223,6 +1260,10 @@ public actor ServerModelSession: ServerInferenceBackend {
         var decodingError: Error?
         var shouldStop = false
 
+        // Only now does the run touch the KV. Until here a miss leaves the
+        // entry alone, so a request that fails or is cancelled while its
+        // images are encoded does not cost the previous conversation its KV.
+        if case .reset = completionStart { promptCache.invalidate() }
         completionStarted = true
         let result = try await runRawCompletion(
             producer: runner,
@@ -1361,6 +1402,11 @@ public actor ServerModelSession: ServerInferenceBackend {
     }
 
     private func renderPrompt(_ request: ValidatedChatRequest) throws -> [Int32] {
+        try Self.renderPrompt(request, tokenizer: tokenizer, maxContext: maxContext)
+    }
+
+    static func renderPrompt(_ request: ValidatedChatRequest, tokenizer: GFTokenizer,
+                             maxContext: Int) throws -> [Int32] {
         let promptIDs: [Int32]
         if usesToolTemplate(request) {
             promptIDs = try tokenizer.encodeToolChat(
@@ -1380,15 +1426,18 @@ public actor ServerModelSession: ServerInferenceBackend {
         return promptIDs
     }
 
-    private func usesToolTemplate(_ request: ValidatedChatRequest) -> Bool {
+    private static func usesToolTemplate(_ request: ValidatedChatRequest) -> Bool {
         !request.tools.isEmpty || request.messages.contains {
             $0.role == .developer || $0.role == .tool || !$0.toolCalls.isEmpty
         }
     }
 }
 
-/// An Inkling image prompt laid out from the images' headers.
-struct InklingImagePromptLayout {
-    let tokens: InklingMultimodalPromptRenderer.Tokens
+/// An image prompt laid out from the images' headers.
+struct ImagePromptLayout {
+    let tokenIDs: [Int32]
+    /// One run of image tokens per image, in prompt order.
+    let imageRanges: [Range<Int>]
+    let imageOrder: [UUID]
     let images: [UUID: ServerRequestImages.Planned]
 }

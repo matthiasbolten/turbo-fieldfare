@@ -79,14 +79,13 @@ including prompt or generated content.
 
 ## Image controls
 
-Image input needs the companion pack installed beside the text model. Gemma 4,
-Qwen 3.6 and Inkling 2 Mini have one each; Qwen4 has none. Without it, these
-controls have nothing to select.
+Image input needs the companion pack installed beside the text model. Each
+model has its own. Without it, these controls have nothing to select.
 
 | Control | Values | Default | Effect |
 | --- | --- | --- | --- |
 | Vision pack | directory | `<model>.vision.gturbo` beside the model | Where the companion pack is read from. If you pass a path that does not exist, the load fails. It does not fall back to serving text with the images missing. |
-| Vision residency | `on-demand`, `keep-ready` | `on-demand` | `on-demand` releases the routed-expert streamers and their slot scratch before encoding, then recreates them for language prefill. `keep-ready` maps the tower during the load and leaves it mapped. Changing this requires a reload. |
+| Vision residency | `on-demand`, `keep-ready` | `on-demand` | `on-demand` releases the routed-expert streamers and their slot scratch before encoding, then recreates them for language prefill. `keep-ready` leaves the tower mapped between images; the app maps it during the load, the CLI and the server with the first image. Changing this requires a reload. |
 
 The CLI takes `--vision-pack` and `--vision-residency`, plus `--image <path>`,
 which is repeatable, and `--chat-prompt`. The server takes the first two.
@@ -94,8 +93,8 @@ which is repeatable, and `--chat-prompt`. The server takes the first two.
 A request whose images cannot fit the selected context is refused before any
 pixel is decoded. The rejection reports the token cost, not the number of
 images, because an image's cost scales with its dimensions: at most 280
-tokens on Gemma 4 and at most 1,024 on Qwen 3.6 and Inkling 2, where larger
-images are scaled down to fit.
+tokens on Gemma 4 and at most 1,024 on Qwen 3.6, Qwen4 and Inkling 2, where
+larger images are scaled down to fit.
 
 ## Run an experiment
 

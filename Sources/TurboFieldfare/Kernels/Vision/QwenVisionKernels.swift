@@ -53,11 +53,11 @@ package final class QwenVisionKernels {
     /// slices added in float32.
     package func encodeFoldPatchWeight(_ cb: MTLCommandBuffer, weight: (MTLBuffer, Int),
                                        folded: MTLBuffer, outputs: Int, frames: Int,
-                                       patchDim: Int) throws {
+                                       patchDim: Int, channelsFirst: Int?) throws {
         try dispatch1D(cb, fold, "fold", count: outputs * patchDim) { e in
             e.setBuffer(weight.0, offset: weight.1, index: 0)
             e.setBuffer(folded, offset: 0, index: 1)
-            setUInts(e, [outputs, frames, patchDim], from: 2)
+            setUInts(e, [outputs, frames, patchDim, channelsFirst ?? 0], from: 2)
         }
     }
 

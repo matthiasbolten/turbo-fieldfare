@@ -1657,6 +1657,11 @@ Rastertransport kommen neu hinzu.
 
 ## 7. Danach: Qwen4
 
+Umgesetzt am 2026-12-22, siehe [QWEN4_VISION_PLAN.md](QWEN4_VISION_PLAN.md).
+Der Abschnitt unten ist der Stand davor. In einem Punkt trifft er nicht zu: Die
+Patch-Einbettung liegt in der MLX-Konvertierung von Qwen4 in anderer
+Elementreihenfolge vor.
+
 Lokal geprüft: Die numerischen Tower-Parameter und die MRoPE-Konfiguration
 (Theta, Abschnitte, Rotationsanteil) von `Qwen/Qwen4-35B-A3B` stimmen mit
 Qwen 3.6 überein; nur `model_type` der `vision_config` weicht ab. Encoder,

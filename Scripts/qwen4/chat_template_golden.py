@@ -7,7 +7,8 @@ Usage (reference environment, see README):
     python -I chat_template_golden.py TEMPLATE OUTPUT
 
 `effort` is the TurboFieldfare level name; `qwen4Effort` the template value it
-maps to (Qwen4ReasoningEffort). Tool parameters use sorted keys at every level
+maps to (Qwen4ReasoningEffort). A user message with images has `parts`, each a
+string or null for an image, instead of `content`. Tool parameters use sorted keys at every level
 and tool-call arguments keep their JSON member order, matching what the Swift
 renderer can reproduce.
 """
@@ -135,11 +136,41 @@ CASES = [
             {"role": "tool", "tool_call_id": "c1", "content": "A"},
         ],
     },
+    {
+        "name": "image-before-text",
+        "effort": "high",
+        "messages": [{"role": "user", "parts": [None, "What is this?"]}],
+    },
+    {
+        "name": "images-between-text-off",
+        "effort": "none",
+        "messages": [
+            {"role": "system", "content": "You are terse."},
+            {"role": "user", "parts": ["Compare ", None, " with\n", None, None, ""]},
+            {"role": "assistant", "content": "Same."},
+            {"role": "user", "content": "Sure?"},
+        ],
+    },
+    {
+        "name": "images-in-two-turns-with-reasoning-and-tools",
+        "effort": "low",
+        "tools": [SEARCH],
+        "messages": [
+            {"role": "user", "parts": [None]},
+            {"role": "assistant", "content": "A cat.", "reasoning": "Fur, ears.",
+             "tool_calls": [call("c1", "search", '{"query": "cat"}')]},
+            {"role": "tool", "tool_call_id": "c1", "content": "Cats."},
+            {"role": "user", "parts": [" And ", None, "?\n"]},
+        ],
+    },
 ]
 
 
 def hf_message(m):
     out = {"role": m["role"], "content": m.get("content")}
+    if "parts" in m:
+        out["content"] = [{"type": "image"} if p is None else {"type": "text", "text": p}
+                          for p in m["parts"]]
     if "reasoning" in m:
         out["reasoning_content"] = m["reasoning"]
     if "tool_call_id" in m:

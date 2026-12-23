@@ -19,6 +19,12 @@ import Metal
 /// prefill chunk of up to `chunkCapacity` rows; the Qwen4 kernels take rows,
 /// the projections switch from GEMV to QMM, and GDN, attention and the
 /// experts use the prefill kernels of the Qwen 3.6 path.
+///
+/// Images (docs/QWEN4_VISION_PLAN.md) replace the embeddings of their pad
+/// tokens; every token then has a (t, h, w) position (`QwenMRoPE`). The
+/// attention's Q and K and the indexer's queries rotate at the row's
+/// position, a block key at the position of the block's first token. The
+/// n-gram hash still sees the pad tokens' ids.
 public final class Qwen4ForwardRunner: ForwardRunner, ChunkedPrefillRunner, ContextWindowReporting,
                                        @unchecked Sendable {
     public let maxContext: Int
@@ -70,6 +76,7 @@ public final class Qwen4ForwardRunner: ForwardRunner, ChunkedPrefillRunner, Cont
     private let qmm: PrefillInt4QMM
     private let embedLookup: EmbedLookupInt4
     private let prefillEmbed: PrefillEmbedLookupInt4
+    private let floatRows: PrefillFloatRowsToHalf
     private let rms: RMSNorm
     private let rope: RoPE
     private let elementwise: Elementwise
@@ -100,7 +107,17 @@ public final class Qwen4ForwardRunner: ForwardRunner, ChunkedPrefillRunner, Cont
     private let idxQK, idxQ, idxScores, idxTokens, gatherK, gatherV: MTLBuffer
     private static let pairMicrobatchRows = 32
 
+    /// (t, h, w) of each row of the running step, three `UInt32` per row.
+    private let rowPositions: MTLBuffer
+    /// (t, h, w) of the first token of each indexer block, written when that
+    /// token runs. Append-only like the raw keys, so a block that a later
+    /// step (or one after a snapshot restore) completes still finds it.
+    private let blockPositions: MTLBuffer
+
     private var position = 0
+    /// The MRoPE offset Δ of the KV lineage: a text token at KV index `k`
+    /// rotates at `k + Δ`. 0 until an image has been prefilled.
+    private(set) var ropeDelta = 0
     /// Attention rows that used the sparse selection (diagnostics, tests).
     public private(set) var sparseAttentionRows = 0
     /// Per layer, the positions the last row of the last step attended to
@@ -121,12 +138,14 @@ public final class Qwen4ForwardRunner: ForwardRunner, ChunkedPrefillRunner, Cont
     /// The state `capturePromptSnapshot()` saved. Everything that carries
     /// over from one token to the next and is overwritten in place is copied:
     /// the gated-DeltaNet states and conv tails, the PLE conv state and the
-    /// n-gram hasher. The attention KV and the indexer keys are append-only
+    /// n-gram hasher, with the MRoPE offset. The attention KV, the indexer
+    /// keys and the block positions are append-only
     /// past the snapshot (a block key is written only once its block is
     /// complete), so returning needs only the position.
     private struct SavedPrompt {
         let snapshot: PromptStateSnapshot
         let hasher: Qwen4NGramHasher
+        let ropeDelta: Int
     }
     private var saved: SavedPrompt?
     /// Snapshot storage, parallel to `snapshotSources`; kept across snapshots
@@ -176,7 +195,8 @@ public final class Qwen4ForwardRunner: ForwardRunner, ChunkedPrefillRunner, Cont
         self.rope = try RoPE(context: context)
         self.elementwise = try Elementwise(context: context)
         self.attention = try Attention(context: context)
-        self.prefillQKVEpilogue = try PrefillQKVEpilogue(context: context)
+        self.prefillQKVEpilogue = try PrefillQKVEpilogue(context: context, mrope: true)
+        self.floatRows = try PrefillFloatRowsToHalf(context: context)
         self.prefillAttention = try PrefillAttention(context: context)
         self.gdn = try GDN(context: context, config: la, specializedHiddenSize: D)
         self.gdnState = try GDNStateManager(device: context.device, config: cfg)
@@ -296,6 +316,8 @@ public final class Qwen4ForwardRunner: ForwardRunner, ChunkedPrefillRunner, Cont
         let hc = S * D
         let qDim = cfg.numHeads * cfg.fullHeadDim, kvDim = cfg.numFullKVHeads * cfg.fullHeadDim
         tokenIDs = try buffer(C * 4)
+        rowPositions = try buffer(C * 3 * 4)
+        blockPositions = try buffer((maxContext / q4cfg.indexerCompressRatio + 1) * 3 * 4)
         embHalf = try buffer(C * D * 2); h = try buffer(C * hc * 4); hn = try buffer(C * hc * 2)
         down = try buffer(C * (R + S) * 2); act = try buffer(C * R * 2); inj = try buffer(C * S * 4)
         up = try buffer(C * hc * 2); x = try buffer(C * D * 2)
@@ -339,6 +361,7 @@ public final class Qwen4ForwardRunner: ForwardRunner, ChunkedPrefillRunner, Cont
 
     public func reset() {
         position = 0
+        ropeDelta = 0
         saved = nil
         sparseAttentionRows = 0
         hasher.reset()
@@ -409,8 +432,16 @@ public final class Qwen4ForwardRunner: ForwardRunner, ChunkedPrefillRunner, Cont
         }
     }
 
+    /// The image rows of one step: a (t, h, w) position for every row of the
+    /// step, the features that replace embeddings, and Δ after the step.
+    private struct ImageRows {
+        let positions: ArraySlice<Int>
+        let features: [PrefillFeatureRows]
+        let deltaAfter: Int
+    }
+
     private func run(tokens: [Int32], startPosition: Int, logits: MTLBuffer?,
-                     everyRow: Bool = false) async throws {
+                     everyRow: Bool = false, images: ImageRows? = nil) async throws {
         try prepareForContinuation(expectedPosition: startPosition)
         precondition(!tokens.isEmpty && tokens.count <= chunkCapacity)
         guard startPosition + tokens.count <= maxContext else {
@@ -421,9 +452,30 @@ public final class Qwen4ForwardRunner: ForwardRunner, ChunkedPrefillRunner, Cont
             throw PrefillError.prefillCursorMismatch("token \(bad) is outside the vocabulary")
         }
         inconsistent = true
-        try await step(tokens: tokens, logits: logits, everyRow: everyRow)
+        writePositions(rows: tokens.count, images: images)
+        try await step(tokens: tokens, logits: logits, everyRow: everyRow, images: images)
         position += tokens.count
+        if let images { ropeDelta = images.deltaAfter }
         inconsistent = false
+    }
+
+    /// Fills `rowPositions` for the step at `position` and `blockPositions`
+    /// for the indexer blocks that start in it. No step is on the GPU here:
+    /// every step waits for its command buffers.
+    private func writePositions(rows t: Int, images: ImageRows?) {
+        let row = rowPositions.contents().bindMemory(to: UInt32.self, capacity: 3 * t)
+        if let images {
+            precondition(images.positions.count == 3 * t)
+            for (i, p) in images.positions.enumerated() { row[i] = UInt32(p) }
+        } else {
+            for i in 0..<(3 * t) { row[i] = UInt32(position + ropeDelta + i / 3) }
+        }
+        let ratio = q4cfg.indexerCompressRatio
+        let block = blockPositions.contents().assumingMemoryBound(to: UInt32.self)
+        for r in 0..<t where (position + r) % ratio == 0 {
+            let b = (position + r) / ratio
+            for axis in 0..<3 { block[3 * b + axis] = row[3 * r + axis] }
+        }
     }
 
     // MARK: - Step
@@ -439,7 +491,7 @@ public final class Qwen4ForwardRunner: ForwardRunner, ChunkedPrefillRunner, Cont
 
     /// Writes the FP16 logits of the last row when `logits` is given, or with
     /// `everyRow` those of every row, row after row.
-    private func step(tokens: [Int32], logits: MTLBuffer?, everyRow: Bool) async throws {
+    private func step(tokens: [Int32], logits: MTLBuffer?, everyRow: Bool, images: ImageRows?) async throws {
         let D = d, S = streams, t = tokens.count, K = cfg.topKExperts
         try stagePLERows(tokens: tokens)
         var routed: [[Int]] = []
@@ -460,6 +512,11 @@ public final class Qwen4ForwardRunner: ForwardRunner, ChunkedPrefillRunner, Cont
                                 biases: emb.buffer, biasesOffset: Int(emb.biasOffset),
                                 tokens: tokenIDs, out: embHalf, t: UInt32(t), d: UInt32(D), outScale: 1)
         }
+        for rows in images?.features ?? [] {
+            try floatRows.encode(commandBuffer: cb, source: rows.buffer, sourceOffset: rows.byteOffset,
+                                 target: embHalf, targetOffset: rows.chunkRow * D * MemoryLayout<Float16>.stride,
+                                 count: rows.rowCount * D)
+        }
         try encode(cb) { enc in
             kernels.encodeHCExpand(encoder: enc, embeddings: embHalf, h: h, d: D, streams: S, rows: t)
         }
@@ -472,7 +529,7 @@ public final class Qwen4ForwardRunner: ForwardRunner, ChunkedPrefillRunner, Cont
             if w.linear {
                 try encodeLinearAttention(cb, layer: L, rows: t)
             } else {
-                try encodeAttention(cb, layer: L, rows: t)
+                try encodeAttention(cb, layer: L, rows: t, gridPositions: images != nil)
             }
             try encode(cb) { enc in
                 kernels.encodeHCInject(encoder: enc, h: h, inject: inj, y: blockOut, d: D, streams: S, rows: t)
@@ -763,7 +820,9 @@ public final class Qwen4ForwardRunner: ForwardRunner, ChunkedPrefillRunner, Cont
 
     /// Gated full attention: `x` to `blockOut`. Dense over every cached
     /// position unless all rows use the indexer's selection.
-    private func encodeAttention(_ cb: MTLCommandBuffer, layer L: Int, rows t: Int) throws {
+    /// `gridPositions`: rows rotate at `rowPositions`, else at KV index + Δ.
+    private func encodeAttention(_ cb: MTLCommandBuffer, layer L: Int, rows t: Int,
+                                 gridPositions: Bool) throws {
         let headDim = cfg.fullHeadDim, heads = cfg.numHeads, kvHeads = cfg.numFullKVHeads
         let qDim = heads * headDim, kvDim = kvHeads * headDim
         let qNorm = try model.qNorm(layer: L), kNorm = try model.kNorm(layer: L)
@@ -774,7 +833,8 @@ public final class Qwen4ForwardRunner: ForwardRunner, ChunkedPrefillRunner, Cont
         try project(cb, try model.qProj(layer: L), x: x, y: qPacked, rows: t, outFeatures: 2 * qDim, inFeatures: d)
         elementwise.encodeSplitQGate(commandBuffer: cb, packed: qPacked, q: q, gate: gate,
                                      heads: heads, dim: headDim, rows: t)
-        if t == 1 {
+        let ropeStart = UInt32(position + ropeDelta)
+        if t == 1, !gridPositions {
             let kSlot = kv.kSlot(layer: L, position: position)
             let vSlot = kv.vSlot(layer: L, position: position)
             try project(cb, try model.kProj(layer: L), x: x, y: kSlot.buffer, yOffset: kSlot.offset,
@@ -787,10 +847,10 @@ public final class Qwen4ForwardRunner: ForwardRunner, ChunkedPrefillRunner, Cont
                                    weight: kNorm.buffer, weightOffset: Int(kNorm.offset),
                                    out: kSlot.buffer, outOffset: kSlot.offset,
                                    headDim: UInt32(headDim), numHeads: kvHeads, eps: eps)
-            rope.encodeNeoxSubdim(commandBuffer: cb, data: q, position: UInt32(position), headDim: UInt32(headDim),
+            rope.encodeNeoxSubdim(commandBuffer: cb, data: q, position: ropeStart, headDim: UInt32(headDim),
                                   numHeads: UInt32(heads), rotaryDim: rotaryDim, theta: theta)
             rope.encodeNeoxSubdim(commandBuffer: cb, data: kSlot.buffer, dataOffset: kSlot.offset,
-                                  position: UInt32(position), headDim: UInt32(headDim), numHeads: UInt32(kvHeads),
+                                  position: ropeStart, headDim: UInt32(headDim), numHeads: UInt32(kvHeads),
                                   rotaryDim: rotaryDim, theta: theta)
             if needsDense {
                 attention.encodeFull(commandBuffer: cb, q: q, k: kSlot.buffer, kOffset: 0,
@@ -802,14 +862,25 @@ public final class Qwen4ForwardRunner: ForwardRunner, ChunkedPrefillRunner, Cont
         } else {
             try project(cb, try model.kProj(layer: L), x: x, y: kStage, rows: t, outFeatures: kvDim, inFeatures: d)
             try project(cb, try model.vProj(layer: L), x: x, y: vStage, rows: t, outFeatures: kvDim, inFeatures: d)
-            prefillQKVEpilogue.encodeNeoxSubdimNoVNorm(
-                commandBuffer: cb, q: q, k: kStage,
-                qWeight: qNorm.buffer, qWeightOffset: Int(qNorm.offset),
-                kWeight: kNorm.buffer, kWeightOffset: Int(kNorm.offset),
-                startPosition: UInt32(position), queryCount: UInt32(t), headDim: UInt32(headDim),
-                numQHeads: UInt32(heads), numKVHeads: UInt32(kvHeads),
-                qTokenStrideElements: UInt32(qDim), kvTokenStrideElements: UInt32(kvDim),
-                theta: theta, rotaryDim: rotaryDim, eps: eps)
+            if gridPositions {
+                try prefillQKVEpilogue.encodeMRoPENeoxSubdimNoVNorm(
+                    commandBuffer: cb, q: q, k: kStage,
+                    qWeight: qNorm.buffer, qWeightOffset: Int(qNorm.offset),
+                    kWeight: kNorm.buffer, kWeightOffset: Int(kNorm.offset),
+                    positions: rowPositions, queryCount: UInt32(t), headDim: UInt32(headDim),
+                    numQHeads: UInt32(heads), numKVHeads: UInt32(kvHeads),
+                    qTokenStrideElements: UInt32(qDim), kvTokenStrideElements: UInt32(kvDim),
+                    theta: theta, rotaryDim: rotaryDim, eps: eps)
+            } else {
+                prefillQKVEpilogue.encodeNeoxSubdimNoVNorm(
+                    commandBuffer: cb, q: q, k: kStage,
+                    qWeight: qNorm.buffer, qWeightOffset: Int(qNorm.offset),
+                    kWeight: kNorm.buffer, kWeightOffset: Int(kNorm.offset),
+                    startPosition: ropeStart, queryCount: UInt32(t), headDim: UInt32(headDim),
+                    numQHeads: UInt32(heads), numKVHeads: UInt32(kvHeads),
+                    qTokenStrideElements: UInt32(qDim), kvTokenStrideElements: UInt32(kvDim),
+                    theta: theta, rotaryDim: rotaryDim, eps: eps)
+            }
             // The cache holds maxContext positions, so the chunk never wraps.
             let kDst = kv.kRange(layer: L, start: position, count: t)
             let vDst = kv.vRange(layer: L, start: position, count: t)
@@ -861,12 +932,13 @@ public final class Qwen4ForwardRunner: ForwardRunner, ChunkedPrefillRunner, Cont
             kernels.encodeIndexerQuery(encoder: enc, qk: idxQK, qNorm: indexer.qNorm.buffer,
                                        qNormOffset: Int(indexer.qNorm.offset), q: idxQ, rawKeys: indexer.rawKeys,
                                        heads: heads, headDim: ihd, rotaryDim: rotaryDim, p0: position,
-                                       theta: theta, eps: eps, rows: t)
+                                       rowPositions: rowPositions, theta: theta, eps: eps, rows: t)
             enc.memoryBarrier(scope: .buffers)
             kernels.encodeIndexerBlockKeys(encoder: enc, rawKeys: indexer.rawKeys, kNorm: indexer.kNorm.buffer,
                                            kNormOffset: Int(indexer.kNorm.offset), blockKeys: indexer.blockKeys,
                                            headDim: ihd, ratio: ratio, firstBlock: firstBlock,
-                                           count: lastBlock - firstBlock, rotaryDim: rotaryDim,
+                                           count: lastBlock - firstBlock, blockPositions: blockPositions,
+                                           rotaryDim: rotaryDim,
                                            theta: theta, eps: eps)
         }
         let kCache = kv.keyBuffer(layer: L, validTokenCount: position + t)
@@ -949,6 +1021,112 @@ public final class Qwen4ForwardRunner: ForwardRunner, ChunkedPrefillRunner, Cont
     }
 }
 
+extension Qwen4ForwardRunner: MultimodalPrefillRunner {
+    /// Image prompts. Fails closed on features of another family.
+    public func prefillMultimodal(input: MultimodalPrefillInput,
+                                  startPosition: Int,
+                                  outputMode: PrefillOutputMode,
+                                  config: PrefillRuntimeConfig,
+                                  into logits: MTLBuffer,
+                                  onProgress: (Int) -> Void) async throws -> PrefillResult {
+        let (tokens, images) = try Self.imageRows(of: input, hiddenSize: cfg.hiddenSize)
+        return try await prefillImages(
+            tokens: tokens, images: images,
+            startPosition: startPosition, config: config, into: logits, onProgress: onProgress)
+    }
+
+    /// The tokens and images `prefillImages` takes for `input`. Qwen 3.6's
+    /// features have the same width, so only their layout tells them apart.
+    static func imageRows(of input: MultimodalPrefillInput,
+                          hiddenSize: Int) throws -> (tokens: [Int32], images: [QwenPrefillImage]) {
+        guard input.featureLayout == .qwen4,
+              input.imageSpans.allSatisfy({ $0.features.hiddenSize == hiddenSize }) else {
+            throw PrefillError.chunkedUnsupported("these image features are not Qwen4's")
+        }
+        // The effective ids: a replay writes 0 into the embedding ids of the
+        // image rows, but the n-gram hash needs the pad tokens there.
+        return (input.effectiveTokenIDs, input.imageSpans.map {
+            QwenPrefillImage(range: $0.tokenRange, grid: $0.grid, features: $0.features.buffer)
+        })
+    }
+
+    /// Chunked prefill of `tokens` with each image's FP32 merger rows in
+    /// place of its pad-token embeddings. An image may cross chunk
+    /// boundaries. Chunks without image rows take the text path at KV index
+    /// + Δ. `images` ranges are relative to `tokens`.
+    func prefillImages(tokens: [Int32],
+                       images: [QwenPrefillImage],
+                       startPosition: Int,
+                       config: PrefillRuntimeConfig,
+                       into logits: MTLBuffer,
+                       onProgress: (Int) -> Void) async throws -> PrefillResult {
+        try prepareForContinuation(expectedPosition: startPosition)
+        guard startPosition + tokens.count <= maxContext else {
+            throw PrefillError.chunkedUnsupported(
+                "prefill to position \(startPosition + tokens.count) exceeds maxContext \(maxContext)")
+        }
+        // All of them before the first chunk: a chunk refused later would
+        // leave the ones before it in the KV.
+        if let bad = tokens.first(where: { $0 < 0 || Int($0) >= cfg.vocabSize }) {
+            throw PrefillError.chunkedUnsupported("token \(bad) is outside the vocabulary")
+        }
+        let rowBytes = cfg.hiddenSize * MemoryLayout<Float>.stride
+        var placed: [QwenMRoPE.Image] = []
+        var previous = 0
+        for image in images {
+            guard let grid = image.grid, grid.rows > 0, grid.columns > 0,
+                  !image.range.isEmpty, image.range.lowerBound >= previous,
+                  image.range.upperBound <= tokens.count,
+                  grid.tokenCount == image.range.count,
+                  image.features.length / rowBytes >= image.range.count else {
+                throw PrefillError.chunkedUnsupported(
+                    "image rows do not fit the prompt, their grid or their buffer")
+            }
+            placed.append(QwenMRoPE.Image(range: image.range, grid: grid))
+            previous = image.range.upperBound
+        }
+        let positions: QwenMRoPE.Positions
+        do {
+            positions = try QwenMRoPE.positions(tokenCount: tokens.count, startIndex: startPosition,
+                                                delta: ropeDelta, images: placed)
+        } catch {
+            throw PrefillError.chunkedUnsupported("image positions are out of range")
+        }
+
+        let limit = max(1, min(config.chunkTokens, chunkCapacity))
+        var done = 0
+        do {
+            while done < tokens.count {
+                try Task.checkCancellation()
+                let end = min(done + limit, tokens.count)
+                let features = images.compactMap { image -> PrefillFeatureRows? in
+                    let overlap = image.range.clamped(to: done..<end)
+                    guard !overlap.isEmpty else { return nil }
+                    return PrefillFeatureRows(
+                        chunkRow: overlap.lowerBound - done, rowCount: overlap.count, buffer: image.features,
+                        byteOffset: (overlap.lowerBound - image.range.lowerBound) * rowBytes)
+                }
+                try await run(tokens: Array(tokens[done..<end]), startPosition: startPosition + done,
+                              logits: end == tokens.count ? logits : nil,
+                              images: features.isEmpty ? nil : ImageRows(
+                                positions: positions.thw[(3 * done)..<(3 * end)], features: features,
+                                deltaAfter: positions.deltaAt[end]))
+                done = end
+                onProgress(done)
+            }
+        } catch {
+            // A stop or failure inside an image: the rest of it needs its
+            // features and grid, which no continuation carries, so the lineage
+            // is unusable until `reset()`, as after a failed step.
+            if images.contains(where: { $0.range.lowerBound < done && done < $0.range.upperBound }) {
+                inconsistent = true
+            }
+            throw error
+        }
+        return PrefillResult(newPosition: position, seed: .logitsWritten)
+    }
+}
+
 extension Qwen4ForwardRunner: PromptStateSnapshotting {
     public func capturePromptSnapshot() throws -> PromptStateSnapshot {
         guard !inconsistent else {
@@ -970,7 +1148,7 @@ extension Qwen4ForwardRunner: PromptStateSnapshotting {
         }
         try copy(sources, to: savedStates)
         let snapshot = PromptStateSnapshot(position: position)
-        saved = SavedPrompt(snapshot: snapshot, hasher: hasher)
+        saved = SavedPrompt(snapshot: snapshot, hasher: hasher, ropeDelta: ropeDelta)
         return snapshot
     }
 
@@ -990,6 +1168,7 @@ extension Qwen4ForwardRunner: PromptStateSnapshotting {
         inconsistent = true
         try copy(savedStates, to: snapshotSources)
         hasher = saved.hasher
+        ropeDelta = saved.ropeDelta
         kv.rewind(to: snapshot.position)
         position = snapshot.position
         inconsistent = false

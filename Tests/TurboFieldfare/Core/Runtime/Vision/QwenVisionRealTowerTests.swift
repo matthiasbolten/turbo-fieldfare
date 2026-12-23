@@ -5,11 +5,12 @@ import Testing
 @testable import TurboFieldfare
 import TurboFieldfareFormat
 
-/// The real Qwen 3.6 tower from the installed pack against Transformers'
-/// float32 run (phase 0, `Scripts/qwen36/vision_reference.py tower`). Needs
-/// `scratch/qwen36.gturbo`, its companion `scratch/qwen36.vision.gturbo` and
-/// the reference states in `scratch/qwen36-vision-ref`; skipped without them.
-@Suite(.serialized, .enabled(if: QwenRealTowerInputs.exist))
+/// The real Qwen towers from the installed packs against Transformers'
+/// float32 runs (`Scripts/qwen36/vision_reference.py tower`,
+/// `Scripts/qwen4/vision_reference.py`). Each needs its text model, its
+/// companion and the reference states under `scratch/`, and is left out
+/// without them.
+@Suite(.serialized, .enabled(if: !QwenRealTowerInputs.installed.isEmpty))
 struct QwenVisionRealTowerTests {
     /// Phase 2 limits at the merger (plan, phase 0): about twice the planned
     /// arithmetic's worst distance from float32 over the three crops.
@@ -17,16 +18,17 @@ struct QwenVisionRealTowerTests {
     static let minRowCosine = 0.95
     static let maxRowRel = 0.46
 
-    @Test func mergerStaysWithinThePhase2Limits() throws {
+    @Test(arguments: QwenRealTowerInputs.installed)
+    func mergerStaysWithinThePhase2Limits(tower: QwenRealTowerInputs) throws {
         let ctx = try MetalContext()
         let pack = try QwenVisionPack.open(
-            textModelURL: URL(fileURLWithPath: QwenRealTowerInputs.textModel), context: ctx)
-        #expect(pack.config == .qwen36)
+            textModelURL: URL(fileURLWithPath: tower.textModel), context: ctx)
+        #expect(pack.config == tower.config)
         let encoder = try QwenVisionEncoder(context: ctx, config: pack.config)
         let folded = try pack.foldedPatchWeight(using: encoder)
         #expect(folded.bytes == 1_152 * 768 * 4)
-        for crop in QwenRealTowerInputs.crops {
-            let file = try SafetensorsFile(path: "\(QwenRealTowerInputs.reference)/tower-\(crop).safetensors")
+        for crop in tower.crops {
+            let file = try SafetensorsFile(path: "\(tower.reference)/tower-\(crop).safetensors")
             let (pixels, height, width) = try QwenRealTowerInputs.pixels(file)
             let pixelBuffer = try #require(pixels.withUnsafeBytes {
                 ctx.device.makeBuffer(bytes: $0.baseAddress!, length: $0.count, options: .storageModeShared)
@@ -45,7 +47,7 @@ struct QwenVisionRealTowerTests {
                 let d = RowDistance(ours, fp32, width: width)
                 let p = RowDistance(planned, fp32, width: width)
                 let o = RowDistance(ours, planned, width: width)
-                print(String(format: "qwen-vision real %@ %@: ours rel_rms %.4f min_cos %.5f max_row_rel %.4f"
+                print(String(format: "qwen-vision real \(tower.name) %@ %@: ours rel_rms %.4f min_cos %.5f max_row_rel %.4f"
                              + " | planned (CPU) %.4f %.5f %.4f | ours vs planned %.4f %.5f %.4f",
                              crop, name, d.relRMS, d.minCosine, d.maxRowRel,
                              p.relRMS, p.minCosine, p.maxRowRel, o.relRMS, o.minCosine, o.maxRowRel))
@@ -55,7 +57,7 @@ struct QwenVisionRealTowerTests {
                     #expect(d.minCosine >= Self.minRowCosine, "\(crop) \(d)")
                     #expect(d.maxRowRel <= Self.maxRowRel, "\(crop) \(d)")
                     let (row, margin) = QwenRealTowerInputs.ownRowMargin(ours, fp32, width: width)
-                    print(String(format: "qwen-vision real %@ merger: smallest own-row margin %.4f at row %d",
+                    print(String(format: "qwen-vision real \(tower.name) %@ merger: smallest own-row margin %.4f at row %d",
                                  crop, margin, row))
                     #expect(margin > 0, "\(crop): row \(row) is closer to another reference row")
                 }
@@ -72,19 +74,27 @@ struct QwenVisionRealTowerTests {
                 count: first.count))
             #expect(again.map(\.bitPattern) == first.map(\.bitPattern),
                     "\(crop): a second run differs")
-            print("qwen-vision real \(crop): \(timed.tokenCount) tokens, summed GPU "
+            print("qwen-vision real \(tower.name) \(crop): \(timed.tokenCount) tokens, summed GPU "
                   + String(format: "%.1f ms, wall %.1f ms", Double(timed.gpuNanoseconds) / 1e6, wall))
         }
     }
 }
 
-enum QwenRealTowerInputs {
-    static let textModel = "scratch/qwen36.gturbo"
-    static let pack = "scratch/qwen36.vision.gturbo"
-    static let reference = "scratch/qwen36-vision-ref"
-    static let crops = ["224x224", "640x480", "1280x800"]
+struct QwenRealTowerInputs: Sendable, CustomTestStringConvertible {
+    let name: String
+    let config: QwenVisionConfig
+    let crops: [String]
+    var textModel: String { "scratch/\(name).gturbo" }
+    var pack: String { "scratch/\(name).vision.gturbo" }
+    var reference: String { "scratch/\(name)-vision-ref" }
+    var testDescription: String { name }
 
-    static var exist: Bool {
+    static let installed = [
+        QwenRealTowerInputs(name: "qwen36", config: .qwen36, crops: ["224x224", "640x480", "1280x800"]),
+        QwenRealTowerInputs(name: "qwen4", config: .qwen4, crops: ["224x224", "640x480"]),
+    ].filter(\.exist)
+
+    var exist: Bool {
         FileManager.default.fileExists(atPath: textModel + "/manifest.json")
             && FileManager.default.fileExists(atPath: pack + "/manifest.json")
             && crops.allSatisfy {

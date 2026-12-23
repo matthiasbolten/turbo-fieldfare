@@ -650,6 +650,10 @@ public struct GFTokenizer: @unchecked Sendable {
         /// Thinking text of an earlier assistant turn. Only the Qwen4
         /// template renders it (`<think>reasoning</think>`).
         public let reasoning: String?
+        /// A user message with images, part by part; set only by the Qwen
+        /// image renderer for Qwen4, whose template writes the markers as
+        /// framing. `content` then holds the text alone.
+        var imageParts: [MultimodalContinuationPart]? = nil
 
         public init(role: Role, content: String) {
             self.role = role
@@ -776,6 +780,19 @@ public struct GFTokenizer: @unchecked Sendable {
         guard tokenizer.hasChatTemplate else {
             throw GFTokenizerError.missingToolTemplate
         }
+        if dialect == .chatml {
+            // What the pinned template refuses, as an error callers can tell
+            // from a broken template.
+            if messages.dropFirst().contains(where: { $0.role == .system }) {
+                throw GFTokenizerError.invalidChatTemplate("system message must be first")
+            }
+            guard !messages.contains(where: { $0.role == .developer }) else {
+                throw GFTokenizerError.invalidChatTemplate("this model has no developer role; use system")
+            }
+            guard messages.contains(where: { $0.role == .user }) else {
+                throw GFTokenizerError.invalidChatTemplate("a user message is required")
+            }
+        }
         let upstreamMessages: [Tokenizers.Message] = try messages.map { message in
             var value: Tokenizers.Message = [
                 "role": message.role.rawValue,
@@ -897,7 +914,8 @@ public struct GFTokenizer: @unchecked Sendable {
     /// dangling end-of-turn and no BOS, which this model is sensitive to.
     /// Inkling lays the turn out with its own sections and takes
     /// `reasoningEffort` for an opening turn; Gemma ignores it. Qwen 3.6
-    /// (ChatML) is `encodeTextContinuation` with the image markers in place.
+    /// (ChatML) and Qwen4 are `encodeTextContinuation` with the image markers
+    /// in place; Qwen4 takes `reasoningEffort` for every turn.
     public func encodeMultimodalUserContinuation(
         textAndImages: [MultimodalContinuationPart],
         imageTokenCounts: [Int],
@@ -909,13 +927,10 @@ public struct GFTokenizer: @unchecked Sendable {
                 parts: textAndImages, imageTokenCounts: imageTokenCounts, tokenizer: self,
                 openingConversation: openingConversation, reasoningEffort: reasoningEffort)
         }
-        if dialect == .chatml {
+        if dialect == .chatml || dialect == .qwen4 {
             return try QwenMultimodalPromptRenderer.continuation(
                 parts: textAndImages, imageTokenCounts: imageTokenCounts, tokenizer: self,
-                openingConversation: openingConversation)
-        }
-        guard dialect == .gemma else {
-            throw GFTokenizerError.invalidChatTemplate("this model has no image input")
+                openingConversation: openingConversation, reasoningEffort: reasoningEffort)
         }
         var text = ""
         var expected = 0

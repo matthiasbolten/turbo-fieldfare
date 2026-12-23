@@ -19,7 +19,8 @@ constant constexpr uint kQwenRotaryFrequencies = kQwenRotaryPairs / 2;  // 18 pe
 constant constexpr uint kQwenAttentionTile = 32;
 constant constexpr uint kQwenGemmTile = 16;
 
-// weight (O, T, py, px, C) BF16 → folded (O, py·px·C) float32: the T temporal
+// weight BF16 → folded (O, py·px·C) float32. The weight is (O, T, py, px, C),
+// or (O, C, T, py, px) when `channelsFirst` (C, else 0) is set. The T temporal
 // slices added in float32, in order. A still image repeats its frame, so the
 // Conv3d over T equal frames is one Conv2d with the summed slices.
 kernel void qwen_vision_fold_patch_weight(
@@ -28,12 +29,17 @@ kernel void qwen_vision_fold_patch_weight(
     constant uint& outputs      [[buffer(2)]],
     constant uint& frames       [[buffer(3)]],
     constant uint& patchDim     [[buffer(4)]],
+    constant uint& channelsFirst [[buffer(5)]],
     uint index [[thread_position_in_grid]]) {
     if (index >= outputs * patchDim) return;
     const uint o = index / patchDim, k = index % patchDim;
     float sum = 0.0f;
     for (uint t = 0; t < frames; ++t) {
-        sum += float(weight[(o * frames + t) * patchDim + k]);
+        uint at = t * patchDim + k;
+        if (channelsFirst > 0) {
+            at = (k % channelsFirst * frames + t) * (patchDim / channelsFirst) + k / channelsFirst;
+        }
+        sum += float(weight[o * frames * patchDim + at]);
     }
     folded[index] = sum;
 }

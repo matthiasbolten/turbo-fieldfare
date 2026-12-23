@@ -152,7 +152,8 @@ public struct ConversationDocument: Sendable {
                 failure = .imageRecordMissing
                 continue
             }
-            let everyRunHasARecord = family == .qwen36
+            let isQwen = family == .qwen36 || family == .qwen4
+            let everyRunHasARecord = isQwen
                 ? Self.qwenRunsMatchRecords(
                     role: turn.role, tokens: ownTokens, images: turn.images)
                 : Self.imageTokensAreAccountedFor(turn, tokens: ownTokens, family: family)
@@ -173,7 +174,7 @@ public struct ConversationDocument: Sendable {
                     break
                 }
                 var grid: (rows: Int, columns: Int)?
-                if family == .qwen36 {
+                if isQwen {
                     guard let derived = Self.qwenGrid(width: image.width, height: image.height,
                                                       softTokens: image.softTokens) else {
                         failure = .imageGridMismatch
@@ -228,6 +229,7 @@ public struct ConversationDocument: Sendable {
         switch identity.templateIdentity {
         case GFTokenizer.chatTemplateIdentity(for: .inkling2): .inkling2
         case GFTokenizer.chatTemplateIdentity(for: .qwen36): .qwen36
+        case GFTokenizer.chatTemplateIdentity(for: .qwen4): .qwen4
         default: .gemma4
         }
     }
@@ -236,8 +238,8 @@ public struct ConversationDocument: Sendable {
     static func imageRuns(in tokens: [Int32], family: ModelFamily) -> [Range<Int>] {
         switch family {
         case .inkling2: InklingMultimodalPromptRenderer.imageRuns(in: tokens)
-        case .qwen36: QwenMultimodalPromptRenderer.imageRuns(in: tokens)
-        default: MultimodalPromptRenderer.imageRuns(in: tokens)
+        case .qwen36, .qwen4: QwenMultimodalPromptRenderer.imageRuns(in: tokens)
+        case .gemma4: MultimodalPromptRenderer.imageRuns(in: tokens)
         }
     }
 
@@ -245,10 +247,10 @@ public struct ConversationDocument: Sendable {
         switch family {
         case .inkling2:
             InklingMultimodalPromptRenderer.imageMarkers.contains { $0.id == token }
-        case .qwen36:
+        case .qwen36, .qwen4:
             [QwenMultimodalPromptRenderer.visionStartID, QwenMultimodalPromptRenderer.imageTokenID,
              QwenMultimodalPromptRenderer.visionEndID].contains(token)
-        default:
+        case .gemma4:
             MultimodalPromptRenderer.imageMarkers.contains { $0.id == token }
         }
     }

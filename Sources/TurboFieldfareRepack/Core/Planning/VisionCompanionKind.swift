@@ -1,6 +1,25 @@
 import Foundation
 import TurboFieldfareFormat
 
+/// The pinned checkpoint an image pack's tower comes from.
+public struct VisionPackSource: Sendable, Equatable {
+    public let repoID: String
+    public let revision: String
+    public let sourceIndexSHA256: String
+
+    init(_ source: SupportedModelSource) {
+        repoID = source.repoID
+        revision = source.revision
+        sourceIndexSHA256 = source.sourceIndexSHA256
+    }
+
+    init(_ pins: GTurboQwenVisionPinsV1) {
+        repoID = pins.repoID
+        revision = pins.revision
+        sourceIndexSHA256 = pins.sourceIndexSHA256
+    }
+}
+
 /// The model families that have an image companion pack. The text model's
 /// manifest decides which one an install builds; the pack records it as its
 /// `artifactKind`, so neither family's runtime can open the other's pack.
@@ -8,12 +27,26 @@ public enum VisionCompanionKind: String, Sendable, CaseIterable {
     case gemma4
     case inkling2
     case qwen36
+    case qwen4
 
-    public var source: SupportedModelSource {
+    /// The text model's own checkpoint, except for Qwen4: its text model is
+    /// installed from a text-only conversion, the tower comes from the
+    /// multimodal one.
+    public var source: VisionPackSource {
         switch self {
-        case .gemma4: .gemma4
-        case .inkling2: .inkling2
+        case .gemma4: VisionPackSource(.gemma4)
+        case .inkling2: VisionPackSource(.inkling2)
+        case .qwen36: VisionPackSource(SupportedModelSource.qwen36)
+        case .qwen4: VisionPackSource(GTurboQwenVisionPinsV1.qwen4)
+        }
+    }
+
+    /// The pinned identity of a Qwen pack; nil for the other families.
+    package var qwenIdentity: QwenVisionPackIdentity? {
+        switch self {
+        case .gemma4, .inkling2: nil
         case .qwen36: .qwen36
+        case .qwen4: .qwen4
         }
     }
 
@@ -22,6 +55,7 @@ public enum VisionCompanionKind: String, Sendable, CaseIterable {
         case .gemma4: GTurboVisionFormatV1.artifactKind
         case .inkling2: GTurboVisionFormatV1.inkling2ArtifactKind
         case .qwen36: GTurboVisionFormatV1.qwen36ArtifactKind
+        case .qwen4: GTurboVisionFormatV1.qwen4ArtifactKind
         }
     }
 
@@ -32,6 +66,7 @@ public enum VisionCompanionKind: String, Sendable, CaseIterable {
         case nil, "gemma4": .gemma4
         case "inkling2": .inkling2
         case "qwen36": .qwen36
+        case "qwen4": .qwen4
         default: nil
         }
     }
@@ -55,7 +90,7 @@ public enum VisionCompanionKind: String, Sendable, CaseIterable {
 
     package static func unsupported(directory: String, family: String?) -> RepackError {
         .configurationInvalid(
-            detail: "image packs exist for Gemma 4, Inkling 2 and Qwen 3.6 only; "
+            detail: "image packs exist for Gemma 4, Inkling 2, Qwen 3.6 and Qwen4 only; "
                 + "\(directory) is \(family ?? "gemma4")")
     }
 }

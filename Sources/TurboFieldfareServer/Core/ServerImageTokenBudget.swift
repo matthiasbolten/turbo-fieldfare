@@ -32,6 +32,37 @@ enum ServerImageTokenBudget {
             layout: layout)
     }
 
+    /// Rejects an image request that cannot fit the context before any pixel is
+    /// decoded or any tower runs, by the exact length of the full prompt.
+    ///
+    /// A request the image renderer refuses can still continue a cached
+    /// conversation, which renders only the new turn. `continuesCache` says
+    /// whether it does; its length is then only estimated here, from its text
+    /// and its images. Otherwise the renderer's error is thrown now, before a
+    /// streamed answer has its status.
+    static func requireFit(_ request: ValidatedChatRequest, softTokens: [UUID: Int],
+                           tokenizer: GFTokenizer, maxContext: Int,
+                           layout: VisionFeatureLayout,
+                           continuesCache: () -> Bool = { false }) throws {
+        let counts = Array(softTokens.values)
+        let textTokens: Int
+        do {
+            let total = try MultimodalPrompt.tokenCount(
+                messages: request.multimodalMessages ?? [], imageTokenCounts: softTokens,
+                tokenizer: tokenizer, tools: request.tools, reasoningEffort: request.reasoningEffort)
+            textTokens = max(0, total - imageTokens(softTokenCounts: counts, layout: layout))
+        } catch let error as MultimodalPromptRendererError {
+            guard continuesCache() else { throw ServerModelSession.clientError(for: error) ?? error }
+            textTokens = try ServerModelSession.renderPrompt(
+                request, tokenizer: tokenizer, maxContext: maxContext).count
+        }
+        guard fits(softTokenCounts: counts, textTokens: textTokens,
+                   maxContext: maxContext, layout: layout) else {
+            throw rejection(imageCount: request.imageFiles.count, softTokenCounts: counts,
+                            textTokens: textTokens, maxContext: maxContext, layout: layout)
+        }
+    }
+
     static func rejection(
         imageCount: Int,
         softTokenCounts: [Int],

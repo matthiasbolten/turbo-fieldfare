@@ -58,6 +58,9 @@ enum ServerPromptCacheMissReason: String, Sendable, Equatable, CaseIterable {
     case missingImageIdentity = "missing-image-identity"
     case imagesDiverged = "images-diverged"
     case continuationBridgeUnavailable = "continuation-bridge-unavailable"
+    /// The KV holds tokens a fresh render leaves out, and with them the new
+    /// turn no longer fits; the fresh render may.
+    case continuationExceedsContext = "continuation-exceeds-context"
 }
 
 enum ServerPromptCachePublishRejection: String, Sendable, Equatable, CaseIterable {
@@ -89,6 +92,15 @@ enum ServerPromptCacheMatch: Sendable, Equatable {
     case restore(effectivePromptIDs: [Int32], snapshot: RawPromptSnapshot)
 
     static let miss: ServerPromptCacheMatch = .miss(.noEntry)
+
+    /// A hit whose prompt does not fit the context is a miss: the KV can be
+    /// longer than a fresh render of the same history, which was admitted.
+    func fitting(maxContext: Int) -> ServerPromptCacheMatch {
+        if case .hit(let effective, _) = self, effective.count >= maxContext {
+            return .miss(.continuationExceedsContext)
+        }
+        return self
+    }
 
     var missReason: ServerPromptCacheMissReason? {
         if case .miss(let reason) = self { return reason }
@@ -179,11 +191,12 @@ struct ServerPromptCache: Sendable {
         return .published
     }
 
-    /// Inkling's image prompts. The KV is reused only when the rendered ids,
-    /// with every image expanded to its token run, start with the whole KV, and
-    /// every image inside that prefix is the image the KV was built from, by
-    /// content hash in prompt order. Equal ids alone do not suffice: images of
-    /// the same size expand to the same run. Failing that, the same test runs
+    /// The image prompts of Inkling and Qwen4, whose KV holds generated
+    /// thinking that a client may not send back. The KV is reused only when the
+    /// rendered ids, with every image expanded to its token run, start with
+    /// the whole KV, and every image inside that prefix is the image the KV
+    /// was built from, by content hash in prompt order. Equal ids alone do not
+    /// suffice: images of the same size expand to the same run. Failing that, the same test runs
     /// against the previous request's prompt and its snapshot.
     func matchImagePrefix(
         domain: ServerPromptCacheDomain,
@@ -251,7 +264,7 @@ struct ServerPromptCache: Sendable {
         }
         // The previous request's prompt and the state at its end. Text only on
         // both sides: ids cannot tell images apart, and an image request on
-        // Inkling goes through `matchImagePrefix`.
+        // Inkling or Qwen4 goes through `matchImagePrefix`.
         func snapshotRestore() -> ServerPromptCacheMatch? {
             guard let snapshot = entry.promptSnapshot,
                   let renderedPromptIDs,

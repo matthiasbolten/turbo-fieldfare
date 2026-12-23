@@ -1,16 +1,17 @@
 import Foundation
 import Metal
 
-/// The Qwen 3.6 image path: preprocessing, the tower from the installed
+/// The Qwen 3.6 and Qwen4 image path: preprocessing, the tower from the installed
 /// pack, and the expert-cache release before each encode. Its features
 /// carry each image's merged grid.
 ///
-/// `openVisionTower` opens it for a Qwen 3.6 text model. The pack is checked
+/// `openVisionTower` opens it for a text model of either family; the family
+/// decides which pack is accepted. The pack is checked
 /// when the runtime opens; under
 /// `.onDemand` its 0.9 GB of mapped weights and the folded patch weight are
 /// dropped after each image, `.keepReady` holds them.
 public final class QwenVisionRuntime: VisionTower {
-    public let featureLayout: VisionFeatureLayout = .qwen36
+    public let featureLayout: VisionFeatureLayout
 
     private let context: MetalContext
     private let textModelURL: URL
@@ -26,10 +27,13 @@ public final class QwenVisionRuntime: VisionTower {
                                            visionPackURL: visionPackURL)
         let encoder = try QwenVisionEncoder(context: context, config: pack.config)
         return QwenVisionRuntime(context: context, textModelURL: textModelURL,
-                                 packURL: visionPackURL, encoder: encoder)
+                                 packURL: visionPackURL, encoder: encoder,
+                                 featureLayout: pack.featureLayout)
     }
 
-    private init(context: MetalContext, textModelURL: URL, packURL: URL?, encoder: QwenVisionEncoder) {
+    private init(context: MetalContext, textModelURL: URL, packURL: URL?, encoder: QwenVisionEncoder,
+                 featureLayout: VisionFeatureLayout) {
+        self.featureLayout = featureLayout
         self.context = context
         self.textModelURL = textModelURL
         self.packURL = packURL
@@ -153,7 +157,7 @@ public final class QwenVisionRuntime: VisionTower {
             buffer: output.buffer, tokenCount: output.tokenCount,
             hiddenSize: output.hiddenSize, gpuNanoseconds: output.gpuNanoseconds,
             scratchBytes: 0, attentionVariant: nil, projectorPath: nil,
-            expertResidencyTransition: transition, preprocessing: nil, layout: .qwen36, grid: grid)
+            expertResidencyTransition: transition, preprocessing: nil, layout: weights.featureLayout, grid: grid)
     }
 
     private func drainGPU() throws -> UInt64 {

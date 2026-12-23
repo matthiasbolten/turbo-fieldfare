@@ -2,8 +2,9 @@ import Foundation
 import Metal
 import TurboFieldfareFormat
 
-/// An installed Qwen 3.6 image pack (`<model>.vision.gturbo`, artifact kind
-/// `qwen36_vision_companion`), opened for the text model it is bound to.
+/// An installed Qwen 3.6 or Qwen4 image pack (`<model>.vision.gturbo`,
+/// artifact kind `qwen36_vision_companion` or `qwen4_vision_companion`),
+/// opened for the text model it is bound to.
 /// Fails closed: a missing, foreign or altered pack throws, and nothing here
 /// changes how the text model runs. Before mapping, the manifest must be the
 /// pinned one (`GTurboQwenVisionPinsV1`: source, every region, weights entry,
@@ -16,14 +17,22 @@ public final class QwenVisionPack: QwenVisionWeights {
     private let region: VisionMappedWeightRegion
     private let useLease: VisionPackUseLease
     private var folded: QwenFoldedPatchWeight?
-    private static let prefix = "vision_tower."
+    /// What this pack was checked against; names its model.
+    private let pins: GTurboQwenVisionPinsV1
+    public var patchWeightOrder: QwenVisionConfig.PatchWeightOrder { config.patchWeightOrder }
+    /// The layout of the features its tower makes.
+    var featureLayout: VisionFeatureLayout { pins == .qwen4 ? .qwen4 : .qwen36 }
 
     public static func open(textModelURL: URL, context: MetalContext,
                             visionPackURL: URL? = nil) throws -> QwenVisionPack {
         let family = try ManifestReader.peekFamily(directoryURL: textModelURL)
-        guard family == .qwen36 else {
+        let pins: GTurboQwenVisionPinsV1
+        switch family {
+        case .qwen36: pins = .qwen36
+        case .qwen4: pins = .qwen4
+        case .gemma4, .inkling2:
             throw VisionRuntimeError.invalidInput(
-                "the Qwen image pack needs a Qwen 3.6 text model, not \(family.rawValue)")
+                "a Qwen image pack needs a Qwen 3.6 or Qwen4 text model, not \(family.rawValue)")
         }
         let textManifestURL = textModelURL.appendingPathComponent(GTurboVisionFormatV1.manifestFile)
         let textManifestData = try Data(contentsOf: textManifestURL)
@@ -46,34 +55,36 @@ public final class QwenVisionPack: QwenVisionWeights {
             directoryURL: companion,
             compatibleTextSourceSnapshotHash: source,
             compatibleTextManifestSha256: Sha256Verifier.hashData(textManifestData),
-            artifactKind: GTurboVisionFormatV1.qwen36ArtifactKind)
-        if let problem = GTurboQwenVisionPinsV1.metadataProblem(
+            artifactKind: pins.artifactKind)
+        if let problem = pins.metadataProblem(
             store.manifest, sha256: Sha256Verifier.hashData) {
             throw VisionPackError.invalidMetadata(problem)
         }
         let config = try processorConfig(data: readProcessorFile(
-            companion.appendingPathComponent(GTurboVisionFormatV1.processorFile)))
+            companion.appendingPathComponent(GTurboVisionFormatV1.processorFile), pins: pins), pins: pins)
         // One region for the whole tower (0.9 GB, memory-mapped).
         let region = try store.mapRegion(tensorNames: store.manifest.tensors.map(\.name),
                                          device: context.device)
         return QwenVisionPack(config: config, directoryURL: companion, store: store,
-                              region: region, useLease: useLease)
+                              region: region, useLease: useLease, pins: pins)
     }
 
     private init(config: QwenVisionConfig, directoryURL: URL, store: VisionWeightStore,
-                 region: VisionMappedWeightRegion, useLease: VisionPackUseLease) {
+                 region: VisionMappedWeightRegion, useLease: VisionPackUseLease,
+                 pins: GTurboQwenVisionPinsV1) {
         self.config = config
         self.directoryURL = directoryURL
         self.store = store
         self.region = region
         self.useLease = useLease
+        self.pins = pins
     }
 
     /// Bytes of the mapped tower region and the folded patch weight.
     var mappedBytes: Int { region.buffer.length + (folded?.bytes ?? 0) }
 
     public func tensor(_ name: String) throws -> (buffer: MTLBuffer, offset: Int, bytes: Int) {
-        let full = Self.prefix + name
+        let full = pins.tensorPrefix + name
         guard let entry = region.tensors.first(where: { $0.name == full }) else {
             throw QwenVisionError.missingTensor(name)
         }
@@ -95,8 +106,8 @@ public final class QwenVisionPack: QwenVisionWeights {
 
     /// The processor file's bytes, read once with a bound and required to be
     /// the canonical v1 file, so what is parsed is what was pinned.
-    static func readProcessorFile(_ url: URL) throws -> Data {
-        let limit = Int(GTurboQwenVisionPinsV1.processorBytes)
+    static func readProcessorFile(_ url: URL, pins: GTurboQwenVisionPinsV1) throws -> Data {
+        let limit = Int(pins.processorBytes)
         let handle: FileHandle
         do { handle = try FileHandle(forReadingFrom: url) }
         catch { throw VisionPackError.unreadable(error, "cannot read \(url.lastPathComponent)") }
@@ -105,20 +116,20 @@ public final class QwenVisionPack: QwenVisionWeights {
         do { data = try handle.read(upToCount: limit + 1) ?? Data() }
         catch { throw VisionPackError.unreadable(error, "cannot read \(url.lastPathComponent)") }
         guard data.count == limit,
-              Sha256Verifier.hashData(data) == GTurboQwenVisionPinsV1.processorSHA256 else {
+              Sha256Verifier.hashData(data) == pins.processorSHA256 else {
             throw VisionPackError.invalidMetadata(
-                "\(url.lastPathComponent) is not the canonical Qwen 3.6 processor file")
+                "\(url.lastPathComponent) is not the canonical \(pins.displayName) processor file")
         }
         return data
     }
 
     /// The tower shape the processor file declares. Only the supported
     /// checkpoint's shape is accepted; integers must be integral.
-    static func processorConfig(data: Data) throws -> QwenVisionConfig {
+    static func processorConfig(data: Data, pins: GTurboQwenVisionPinsV1) throws -> QwenVisionConfig {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              root["processor"] as? String == "qwen36",
+              root["processor"] as? String == pins.processorName,
               let vision = root["vision_config"] as? [String: Any] else {
-            throw VisionPackError.invalidMetadata("processor_config.json is not a Qwen 3.6 one")
+            throw VisionPackError.invalidMetadata("processor_config.json is not a \(pins.displayName) one")
         }
         func int(_ object: [String: Any], _ key: String) -> Int? {
             guard let number = object[key] as? NSNumber,
@@ -130,7 +141,7 @@ public final class QwenVisionPack: QwenVisionWeights {
                   CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
             return number.doubleValue
         }
-        let expected = QwenVisionConfig.qwen36
+        let expected: QwenVisionConfig = pins == .qwen4 ? .qwen4 : .qwen36
         let declared: [(String, Int?, Int)] = [
             ("vision_config.hidden_size", int(vision, "hidden_size"), expected.hiddenSize),
             ("vision_config.depth", int(vision, "depth"), expected.numLayers),
@@ -157,7 +168,7 @@ public final class QwenVisionPack: QwenVisionWeights {
                     + "expected \(wanted)")
         }
         guard vision["hidden_act"] as? String == "gelu_pytorch_tanh",
-              vision["model_type"] as? String == "qwen3_5_moe",
+              vision["model_type"] as? String == pins.visionModelType,
               (vision["deepstack_visual_indexes"] as? [Any])?.isEmpty == true,
               double(root, "layer_norm_eps") == 1e-6,
               double(root, "rope_theta") == 10_000 else {

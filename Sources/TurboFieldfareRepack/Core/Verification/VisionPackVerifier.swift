@@ -89,10 +89,10 @@ public enum VisionPackVerifier {
             throw RepackError.configurationInvalid(
                 detail: "vision manifest processor binding mismatch")
         }
-        if kind == .qwen36 {
+        if let identity = kind.qwenIdentity {
             // Only the pinned tower, laid out and described as the installer
             // writes it from that revision.
-            try QwenVisionPackIdentity.validate(manifest: manifest)
+            try identity.validate(manifest: manifest)
         }
         let textManifestSHA = hash(textManifestData)
         guard manifest.compatibleTextManifestSha256.lowercased() == textManifestSHA,

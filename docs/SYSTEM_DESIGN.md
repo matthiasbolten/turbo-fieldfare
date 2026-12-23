@@ -472,11 +472,10 @@ references lead to the supporting code and tests.
 
 The runtime supports four pinned instruction checkpoints: Gemma 4 26B-A4B,
 Qwen 3.6 35B-A3B, Inkling 2 Mini and Qwen4 35B-A3B. Image input works with
-Gemma 4, Qwen 3.6 and Inkling 2 Mini and is optional: each model's vision tower and
+all four and is optional: each model's vision tower and
 projector live in a separate companion pack, so an installation without that
 pack has the footprint it had before. The image tower requires M2 or newer;
-text-only inference remains available on M1. See [Images](#images). Qwen4
-runs text only, and a request with an image is refused. Speculative expert prefetch is available for
+text-only inference remains available on M1. See [Images](#images). Speculative expert prefetch is available for
 Gemma 4 and Qwen 3.6.
 
 Inkling 2 Mini is a looped transformer (layers 6-17 run three times, 48 layer
@@ -588,7 +587,8 @@ routed-expert streamers and their slot scratch, then recreates them for
 language prefill. This is what stops the tower and the expert cache from being
 resident at the same time on an 8 GB machine.
 
-Keep ready maps the tower during the load and leaves it mapped. It spends
+Keep ready leaves the tower mapped between images. The app maps it during the
+load, the CLI and the server with the first image. It spends
 memory to save latency on repeated image work. Page advice is not a guarantee
 of residency; the operating system can still reclaim those pages.
 
@@ -698,6 +698,33 @@ the grid (height/32 × width/32), which must equal the token count, the run
 must sit between its two markers, and the re-encoded copy must give the same
 grid and digest; otherwise the conversation is readable but cannot be
 continued.
+
+### Qwen4
+
+Qwen4 has the same tower with different weights, and shares the preprocessing,
+the marker tokens and the MRoPE positions of Qwen 3.6. The differences:
+
+- The text model comes from a text-only conversion without a tower, so the
+  pack (about 0.9 GB) is built from the multimodal conversion of the same
+  model.
+- That conversion stores the patch embedding as a linear layer over
+  (C, T, y, x), Qwen 3.6's as a convolution over (T, y, x, C). Both have the
+  same size; the pack's model decides how the encoder reads it.
+- The sparse-attention indexer rotates a query at its row's (t, h, w) position
+  and a block key at the position of the block's first token, which may lie
+  inside an image. The n-gram hash of the per-layer embeddings sees the pad
+  tokens' ids.
+- The prompt template is rendered in Swift with the markers as framing, so
+  marker text typed by a user stays text.
+- The KV holds each turn's thinking. The app continues on it. The server
+  continues on it when the request, with the thinking the client sent back,
+  renders to exactly the KV's tokens. Otherwise, if the request starts with the
+  previous prompt and the same images, it restores the state saved at the end
+  of that prompt; Δ is part of it. Anything else prefills in full.
+- A stop or failure between two chunks of one image makes the runner refuse
+  further use until it is reset. The app then replays the conversation.
+
+See the [plan and measurements](QWEN4_VISION_PLAN.md).
 
 ### Measured costs (Gemma 4)
 

@@ -25,14 +25,19 @@ public struct MultimodalMessage: Sendable, Equatable {
     public let toolCalls: [GFTokenizer.HistoricalToolCall]
     public let toolCallID: String?
     public let name: String?
+    /// Thinking text of an earlier assistant turn (`GFTokenizer.Message`);
+    /// only the Qwen4 template renders it.
+    public let reasoning: String?
 
     public init(role: GFTokenizer.Role,
                 content: [MultimodalContentPart],
                 toolCalls: [GFTokenizer.HistoricalToolCall] = [],
                 toolCallID: String? = nil,
-                name: String? = nil) {
+                name: String? = nil,
+                reasoning: String? = nil) {
         self.role = role
         self.content = content
+        self.reasoning = reasoning
         self.toolCalls = toolCalls
         self.toolCallID = toolCallID
         self.name = name
@@ -99,65 +104,15 @@ public enum MultimodalPromptRenderer {
         tokenizer: GFTokenizer,
         tools: [GFTokenizer.FunctionDefinition] = []
     ) throws -> MultimodalPrefillInput {
-        guard !messages.isEmpty else { throw MultimodalPromptRendererError.emptyMessages }
-        var orderedImages: [(UUID, VisionFeatures)] = []
-        let tokenizerMessages = try messages.map { message in
-            guard !message.content.isEmpty || !message.toolCalls.isEmpty else {
-                throw MultimodalPromptRendererError.emptyContent
-            }
-            var text = ""
-            for part in message.content {
-                switch part {
-                case .text(let value):
-                    guard !value.contains(placeholder) else {
-                        throw MultimodalPromptRendererError.reservedImageMarker
-                    }
-                    text += value
-                case .image(let id):
-                    guard let features = featuresByID[id] else {
-                        throw MultimodalPromptRendererError.missingImage(id)
-                    }
-                    text += placeholder
-                    orderedImages.append((id, features))
-                }
-            }
-            return GFTokenizer.Message(
-                role: message.role,
-                content: text,
-                toolCalls: message.toolCalls,
-                toolCallID: message.toolCallID,
-                name: message.name)
-        }
-        guard Set(orderedImages.map(\.0)) == Set(featuresByID.keys) else {
-            let used = Set(orderedImages.map(\.0))
-            throw MultimodalPromptRendererError.unexpectedImage(
-                featuresByID.keys.first { !used.contains($0) }!)
-        }
-
-        let usesToolTemplate = !tools.isEmpty || tokenizerMessages.contains {
-            $0.role == .developer || $0.role == .tool || !$0.toolCalls.isEmpty
-        }
-        let templateTokens: [Int32]
-        if usesToolTemplate {
-            templateTokens = try tokenizer.encodeToolChat(
-                messages: tokenizerMessages,
-                tools: tools)
-        } else {
-            let rendered = try tokenizer.applyChatTemplate(tokenizerMessages)
-            templateTokens = tokenizer.encode(rendered, addBOS: false)
-        }
-        let placeholders = templateTokens.indices.filter {
-            templateTokens[$0] == imageTokenID
-        }
-        guard placeholders.count == orderedImages.count else {
-            throw MultimodalPromptRendererError.placeholderMismatch
-        }
+        let (templateTokens, order) = try template(
+            messages: messages, imageIDs: Set(featuresByID.keys), tokenizer: tokenizer, tools: tools)
+        let orderedImages = order.map { featuresByID[$0]! }
 
         var effective: [Int32] = []
         var embedding: [Int32] = []
         var spans: [MultimodalImageSpan] = []
         effective.reserveCapacity(
-            templateTokens.count + orderedImages.reduce(0) { $0 + $1.1.tokenCount + 1 })
+            templateTokens.count + orderedImages.reduce(0) { $0 + $1.tokenCount + 1 })
         embedding.reserveCapacity(effective.capacity)
         var imageIndex = 0
         for token in templateTokens {
@@ -166,7 +121,7 @@ public enum MultimodalPromptRenderer {
                 embedding.append(token)
                 continue
             }
-            let features = orderedImages[imageIndex].1
+            let features = orderedImages[imageIndex]
             effective.append(beginImageTokenID)
             embedding.append(beginImageTokenID)
             let lower = effective.count
@@ -183,5 +138,64 @@ public enum MultimodalPromptRenderer {
             effectiveTokenIDs: effective,
             embeddingTokenIDs: embedding,
             imageSpans: spans)
+    }
+
+    /// The tokenized template with one placeholder token per image, and the
+    /// images in prompt order. Every image in `imageIDs` must be used.
+    static func template(
+        messages: [MultimodalMessage],
+        imageIDs: Set<UUID>,
+        tokenizer: GFTokenizer,
+        tools: [GFTokenizer.FunctionDefinition]
+    ) throws -> (tokenIDs: [Int32], order: [UUID]) {
+        guard !messages.isEmpty else { throw MultimodalPromptRendererError.emptyMessages }
+        var order: [UUID] = []
+        let tokenizerMessages = try messages.map { message in
+            guard !message.content.isEmpty || !message.toolCalls.isEmpty else {
+                throw MultimodalPromptRendererError.emptyContent
+            }
+            var text = ""
+            for part in message.content {
+                switch part {
+                case .text(let value):
+                    guard !value.contains(placeholder) else {
+                        throw MultimodalPromptRendererError.reservedImageMarker
+                    }
+                    text += value
+                case .image(let id):
+                    guard imageIDs.contains(id) else {
+                        throw MultimodalPromptRendererError.missingImage(id)
+                    }
+                    text += placeholder
+                    order.append(id)
+                }
+            }
+            return GFTokenizer.Message(
+                role: message.role,
+                content: text,
+                toolCalls: message.toolCalls,
+                toolCallID: message.toolCallID,
+                name: message.name)
+        }
+        if let unused = imageIDs.first(where: { !order.contains($0) }) {
+            throw MultimodalPromptRendererError.unexpectedImage(unused)
+        }
+
+        let usesToolTemplate = !tools.isEmpty || tokenizerMessages.contains {
+            $0.role == .developer || $0.role == .tool || !$0.toolCalls.isEmpty
+        }
+        let templateTokens: [Int32]
+        if usesToolTemplate {
+            templateTokens = try tokenizer.encodeToolChat(
+                messages: tokenizerMessages,
+                tools: tools)
+        } else {
+            let rendered = try tokenizer.applyChatTemplate(tokenizerMessages)
+            templateTokens = tokenizer.encode(rendered, addBOS: false)
+        }
+        guard templateTokens.count(where: { $0 == imageTokenID }) == order.count else {
+            throw MultimodalPromptRendererError.placeholderMismatch
+        }
+        return (templateTokens, order)
     }
 }

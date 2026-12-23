@@ -32,9 +32,10 @@ public enum Qwen4ReasoningEffort: String, Sendable, Equatable {
 }
 
 /// Swift rendering of the pinned Qwen4 `chat_template.jinja` for text, tool
-/// declarations, historical tool calls, tool results and reasoning (no
-/// media). The template needs `{% generation %}`, which the bundled Jinja
-/// does not support, and Python's `tojson` spacing.
+/// declarations, historical tool calls, tool results, reasoning and images in
+/// user messages (no video or audio). The template needs
+/// `{% generation %}`, which the bundled Jinja does not support, and Python's
+/// `tojson` spacing.
 ///
 /// Deviations, all from missing key order: tool declarations are written as
 /// `{"type", "function": {"name", "description", "parameters"}}` with sorted
@@ -131,7 +132,11 @@ enum Qwen4ChatTemplate {
             case .system, .developer, .user:
                 let role = message.role == .user ? "user" : "system"
                 out.frame(imStart + role + "\n")
-                out.data(content(message))
+                if let parts = message.imageParts {
+                    render(parts, into: &out)
+                } else {
+                    out.data(content(message))
+                }
                 out.frame(imEnd + "\n")
             case .assistant:
                 try renderAssistant(message, into: &out)
@@ -150,11 +155,29 @@ enum Qwen4ChatTemplate {
     /// What follows the `<|im_end|>` of a generated turn: the next user
     /// message and the generation prompt.
     static func continuation(userContent: String, effort: Qwen4ReasoningEffort) -> Prompt {
+        continuation(parts: [.text(userContent)], effort: effort)
+    }
+
+    static func continuation(parts: [MultimodalContinuationPart],
+                             effort: Qwen4ReasoningEffort) -> Prompt {
         var out = Prompt()
         out.frame("\n" + imStart + "user\n")
-        out.data(userContent)
+        render(parts, into: &out)
         out.frame(imEnd + "\n" + generationPrompt(effort))
         return out
+    }
+
+    /// `render_content` of an array: the text parts and, for each image, its
+    /// marker triple with one `<|image_pad|>`, in order and without
+    /// separators. The markers are framing, so marker text typed by a user
+    /// stays ordinary text.
+    private static func render(_ parts: [MultimodalContinuationPart], into out: inout Prompt) {
+        for part in parts {
+            switch part {
+            case .text(let text): out.data(text)
+            case .image: out.frame(QwenMultimodalPromptRenderer.placeholder)
+            }
+        }
     }
 
     /// `<|im_start|>assistant\n<think>`, closed at once when thinking is off.

@@ -117,8 +117,7 @@ extension VisionTower {
     }
 }
 
-/// Opens the image path for the text model's family. Families without an
-/// image tower throw `VisionRuntimeError.invalidInput`; a missing or invalid
+/// Opens the image path for the text model's family. A missing or invalid
 /// pack throws as the family's runtime does.
 public func openVisionTower(textModelURL: URL,
                             context: MetalContext,
@@ -130,13 +129,9 @@ public func openVisionTower(textModelURL: URL,
     case .inkling2:
         return try InklingVisionRuntime.open(textModelURL: textModelURL, context: context,
                                              visionPackURL: visionPackURL)
-    case .qwen36:
+    case .qwen36, .qwen4:
         return try QwenVisionRuntime.open(textModelURL: textModelURL, context: context,
                                           visionPackURL: visionPackURL)
-    case let family:
-        throw VisionRuntimeError.invalidInput(
-            "image input is only available for \(ModelFamily.imageInputFamilyNames), "
-                + "not \(family.rawValue)")
     }
 }
 
@@ -149,7 +144,7 @@ extension ModelFamily {
     public var hasVisionPack: Bool { supportsImageInput }
 
     /// The families that take images, for messages that name them.
-    public static let imageInputFamilyNames = "Gemma 4, Inkling 2 and Qwen 3.6"
+    public static let imageInputFamilyNames = "Gemma 4, Inkling 2, Qwen 3.6 and Qwen4"
 
     /// The feature layout of the family's tower, for families that take
     /// images.
@@ -158,7 +153,7 @@ extension ModelFamily {
         case .gemma4: .gemma4
         case .inkling2: .inkling2
         case .qwen36: .qwen36
-        case .qwen4: nil
+        case .qwen4: .qwen4
         }
     }
 }

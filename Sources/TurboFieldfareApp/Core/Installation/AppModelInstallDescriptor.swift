@@ -81,8 +81,7 @@ public struct AppModelInstallDescriptor: Equatable, Sendable, Identifiable {
         reserveBytes: 1_073_741_824)
 
     /// The Qwen 3.6 image pack: the 333 BF16 tower tensors of the pinned
-    /// checkpoint, kept as they are. Image input itself follows in a later
-    /// phase (docs/QWEN36_VISION_PLAN.md). The tower lies between text
+    /// checkpoint, kept as they are. The tower lies between text
     /// tensors in shard 1, so the coalesced ranges fetch 1,137,999,008 bytes
     /// (measured install, 17.12.); 4 MiB more covers the metadata.
     public static let qwenVisionCompanion = AppModelInstallDescriptor(
@@ -95,13 +94,29 @@ public struct AppModelInstallDescriptor: Equatable, Sendable, Identifiable {
         rangeStagingBytes: UInt64(RemoteChunkPolicy.defaultBytes),
         reserveBytes: 1_073_741_824)
 
+    /// The Qwen4 image pack: the 333 BF16 tower tensors of the multimodal
+    /// conversion, kept as they are. The text model comes from the `-text`
+    /// repository, which has no tower. The tower lies between text tensors in
+    /// two shards; the coalesced ranges of the pinned headers fetch
+    /// 1,058,708,448 bytes in 27 requests (computed, not a measured install),
+    /// and 4 MiB more covers the metadata.
+    public static let qwen4VisionCompanion = AppModelInstallDescriptor(
+        displayName: "Qwen4 Image Support",
+        repoID: "mlx-community/Qwen4-35B-A3B-4bit",
+        revision: "8f55c0174eea7d6ee46ccaefdc1b59b219800209",
+        sourceIndexSHA256: "4bad7e8963ea62c61c6ac3d0d09c8368fbdb61a73e12d995fb76a29ae6b5712d",
+        approximateDownloadBytes: 1_058_708_448 + 4_194_304,
+        installedBytes: 896_600_320 + 4_194_304,
+        rangeStagingBytes: UInt64(RemoteChunkPolicy.defaultBytes),
+        reserveBytes: 1_073_741_824)
+
     /// The image pack of a family, if it has one.
     public static func visionCompanion(for family: ModelFamily) -> AppModelInstallDescriptor? {
         switch family {
         case .gemma4: return .visionCompanion
         case .inkling2: return .inklingVisionCompanion
         case .qwen36: return .qwenVisionCompanion
-        case .qwen4: return nil
+        case .qwen4: return .qwen4VisionCompanion
         }
     }
 

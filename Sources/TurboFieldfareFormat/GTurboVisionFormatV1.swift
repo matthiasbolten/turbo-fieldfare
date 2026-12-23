@@ -8,8 +8,10 @@ package enum GTurboVisionFormatV1 {
     package static let inkling2ArtifactKind = "inkling2_vision_companion"
     /// The Qwen 3.6 tower, likewise.
     package static let qwen36ArtifactKind = "qwen36_vision_companion"
+    /// The Qwen4 tower, likewise: the shape of the Qwen 3.6 one, other weights.
+    package static let qwen4ArtifactKind = "qwen4_vision_companion"
     package static let supportedArtifactKinds: Set<String> = [
-        artifactKind, inkling2ArtifactKind, qwen36ArtifactKind,
+        artifactKind, inkling2ArtifactKind, qwen36ArtifactKind, qwen4ArtifactKind,
     ]
     package static let versionMajor = 1
     package static let versionMinor = 0

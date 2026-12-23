@@ -1,7 +1,7 @@
 import Foundation
 import Metal
 
-/// Shape of the Qwen 3.6 vision tower (`vision_config` of the checkpoint).
+/// Shape of the Qwen vision tower (`vision_config` of the checkpoint).
 public struct QwenVisionConfig: Sendable, Equatable {
     public var hiddenSize: Int
     public var numLayers: Int
@@ -19,12 +19,23 @@ public struct QwenVisionConfig: Sendable, Equatable {
     /// Most image tokens one image may produce (the processor's
     /// 1,048,576-pixel cap gives 1,024).
     public var maxTokens: Int
+    /// Element order of `patch_embed.proj.weight` below its output row.
+    public var patchWeightOrder: PatchWeightOrder
+
+    /// Both orders have the same size, so only this tells them apart.
+    public enum PatchWeightOrder: Sendable, Equatable {
+        /// (T, y, x, C): the MLX Conv3d of Qwen 3.6.
+        case channelsLast
+        /// (C, T, y, x): the flattened PyTorch Conv3d of Qwen4, stored as a
+        /// linear layer over 1,536 values.
+        case channelsFirst
+    }
 
     public init(hiddenSize: Int, numLayers: Int, numHeads: Int, patchSize: Int,
                 temporalPatchSize: Int = 2, mergeSize: Int, positionGridSize: Int,
                 intermediateSize: Int, outHiddenSize: Int, channels: Int = 3,
                 layerNormEpsilon: Float = 1e-6, ropeTheta: Float = 10_000,
-                maxTokens: Int = 1_024) {
+                maxTokens: Int = 1_024, patchWeightOrder: PatchWeightOrder = .channelsLast) {
         self.hiddenSize = hiddenSize
         self.numLayers = numLayers
         self.numHeads = numHeads
@@ -38,12 +49,21 @@ public struct QwenVisionConfig: Sendable, Equatable {
         self.layerNormEpsilon = layerNormEpsilon
         self.ropeTheta = ropeTheta
         self.maxTokens = maxTokens
+        self.patchWeightOrder = patchWeightOrder
     }
 
     /// Qwen 3.6 35B-A3B (`mlx-community/Qwen3.6-35B-A3B-4bit`).
     public static let qwen36 = QwenVisionConfig(
         hiddenSize: 1_152, numLayers: 27, numHeads: 16, patchSize: 16, mergeSize: 2,
         positionGridSize: 48, intermediateSize: 4_304, outHiddenSize: 2_048)
+
+    /// Qwen4 35B-A3B (`mlx-community/Qwen4-35B-A3B-4bit`): the same tower with
+    /// its patch embedding stored in the other order.
+    public static let qwen4: QwenVisionConfig = {
+        var config = qwen36
+        config.patchWeightOrder = .channelsFirst
+        return config
+    }()
 
     /// Values per patch in the folded patch embedding: py, px, channel.
     public var patchDimension: Int { patchSize * patchSize * channels }
@@ -124,6 +144,8 @@ public enum QwenVisionError: Error, Equatable, CustomStringConvertible {
 
 /// BF16 tensors by their name below `vision_tower.`, e.g. `blocks.3.attn.qkv.weight`.
 public protocol QwenVisionWeights: AnyObject {
+    /// How `patch_embed.proj.weight` is stored; its size does not tell.
+    var patchWeightOrder: QwenVisionConfig.PatchWeightOrder { get }
     /// The buffer holding the tensor, its offset and its size in bytes.
     func tensor(_ name: String) throws -> (buffer: MTLBuffer, offset: Int, bytes: Int)
 }
@@ -134,9 +156,11 @@ public protocol QwenVisionWeights: AnyObject {
 public final class QwenFoldedPatchWeight: @unchecked Sendable {
     public let buffer: MTLBuffer
     let config: QwenVisionConfig
-    let source: ObjectIdentifier
+    /// Weak, so a pack can keep its folded weight. An address would not do:
+    /// other weights may get the one of weights already released.
+    private(set) weak var source: (any QwenVisionWeights)?
 
-    init(buffer: MTLBuffer, config: QwenVisionConfig, source: ObjectIdentifier) {
+    init(buffer: MTLBuffer, config: QwenVisionConfig, source: any QwenVisionWeights) {
         self.buffer = buffer
         self.config = config
         self.source = source
@@ -250,15 +274,21 @@ public final class QwenVisionEncoder {
     /// lays them out for the patch embedding (3.4 MiB for the real tower).
     public func foldPatchWeight(weights: QwenVisionWeights) throws -> QwenFoldedPatchWeight {
         let c = config
+        guard weights.patchWeightOrder == c.patchWeightOrder else {
+            throw QwenVisionError.unsupportedConfig(
+                "the patch embedding is stored in another order than this encoder reads")
+        }
         let weight = try Self.tensor(weights, "patch_embed.proj.weight",
                                      count: c.hiddenSize * c.temporalPatchSize * c.patchDimension)
         let folded = try buffer(c.hiddenSize * c.patchDimension * 4)
         try run { cb in
             try kernels.encodeFoldPatchWeight(cb, weight: weight, folded: folded,
                                               outputs: c.hiddenSize, frames: c.temporalPatchSize,
-                                              patchDim: c.patchDimension)
+                                              patchDim: c.patchDimension,
+                                              channelsFirst: c.patchWeightOrder == .channelsFirst
+                                                  ? c.channels : nil)
         }
-        return QwenFoldedPatchWeight(buffer: folded, config: c, source: ObjectIdentifier(weights))
+        return QwenFoldedPatchWeight(buffer: folded, config: c, source: weights)
     }
 
     /// Encodes one normalised image: float32 (C, H, W), H and W multiples of
@@ -302,7 +332,7 @@ public final class QwenVisionEncoder {
         guard pixels.length >= c.channels * height * width * 4 else {
             throw QwenVisionError.invalidImage("pixel buffer too small")
         }
-        guard folded.config == c, folded.source == ObjectIdentifier(weights),
+        guard folded.config == c, folded.source === weights,
               folded.buffer.length == D * c.patchDimension * 4 else {
             throw QwenVisionError.foreignFoldedWeight
         }

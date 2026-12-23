@@ -17,6 +17,8 @@ loads the real model; run it with no other model process.
 | `chat_template_golden.py` | reference env | Prompts rendered from the pack's `chat_template.jinja` for the Swift renderer (phase 2) |
 | `compare_toy_mlx.py` | mlx-lm with `qwen4_exp` | CPU reference of `Qwen4RunnerTests` vs. mlx-lm on the test's toy snapshot (phase 4) |
 | `score_gturbo_mlx.py` | mlx-lm with `qwen4_exp`, installed model, ~20 GB free memory | Teacher-forced mlx-lm logits on the real weights, read from the `.gturbo` (phase 6) |
+| `fetch_tower.py` | stdlib, network | Fetches only the 333 vision tower tensors of the pinned multimodal conversion (893 MB) |
+| `vision_reference.py` | `scratch/qwen36-ref-venv`, the tower | States of the real tower in Transformers' `qwen4_exp`, for `QwenVisionRealTowerTests` |
 | `compare_selection.py` | stdlib | Blocks the indexer selects on the real model: runtime (opt-in test `Qwen4RealModelSelection`) vs. mlx-lm (phase 6) |
 
 Each Phase 0 script prints one `ok` or `BAD` line per check; the reference-env scripts
@@ -54,6 +56,19 @@ Metadata only, each under 15 MB:
   comparison.
 
 Fetch them from `https://huggingface.co/<repo>/resolve/<revision>/<file>`.
+
+## Vision tower
+
+The [image input plan](../../docs/QWEN4_VISION_PLAN.md) uses the environment of
+[Scripts/qwen36](../qwen36/README.md):
+
+```bash
+python3 -I Scripts/qwen4/fetch_tower.py scratch/qwen4-vision-src
+```
+
+```bash
+scratch/qwen36-ref-venv/bin/python -I Scripts/qwen4/vision_reference.py scratch/qwen4-vision-src Tests/TurboFieldfare/Core/Runtime/Vision/Fixtures/images/nasa-pia21216.jpg scratch/qwen4-vision-ref
+```
 
 ## Commands
 

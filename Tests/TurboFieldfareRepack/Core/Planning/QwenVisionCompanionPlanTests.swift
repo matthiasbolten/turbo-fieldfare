@@ -4,15 +4,15 @@ import Testing
 @testable import TurboFieldfareFormat
 @testable import TurboFieldfareRepackCore
 
-/// The Qwen 3.6 image pack plan, from shard headers shaped like the pinned
-/// checkpoint's: 333 BF16 tensors, 893,142,496 bytes, between text tensors.
+/// The Qwen image pack plan, from shard headers shaped like the pinned
+/// checkpoints': 333 BF16 tensors, 893,142,496 bytes, between text tensors.
 @Suite struct QwenVisionCompanionPlanTests {
     /// The tower's tensors with the shapes the pinned revision has (phase 0,
     /// `scratch/qwen36-vision-src/source.json`); the layout hash in the plan
     /// test below checks that they do.
-    static func towerShapes() -> [(String, [UInt64])] {
+    static func towerShapes(_ kind: VisionCompanionKind = .qwen36) -> [(String, [UInt64])] {
         var shapes: [(String, [UInt64])] = [
-            ("patch_embed.proj.weight", [1_152, 2, 16, 16, 3]),
+            ("patch_embed.proj.weight", kind == .qwen4 ? [1_152, 1_536] : [1_152, 2, 16, 16, 3]),
             ("patch_embed.proj.bias", [1_152]),
             ("pos_embed.weight", [2_304, 1_152]),
             ("merger.norm.weight", [1_152]), ("merger.norm.bias", [1_152]),
@@ -34,14 +34,15 @@ import Testing
     }
 
     static func towerTensors(
+        kind: VisionCompanionKind = .qwen36,
         dropping: String? = nil,
         dtype: (String) -> SourceTensor.Dtype = { _ in .bf16 },
         shape: (String, [UInt64]) -> [UInt64] = { $1 }
     ) -> [SourceTensor] {
         var offset: UInt64 = 1_000
         // Reverse alphabetical, so the plan has to sort them itself.
-        return towerShapes().sorted { $0.0 > $1.0 }.compactMap { local, original in
-            let name = "vision_tower." + local
+        return towerShapes(kind).sorted { $0.0 > $1.0 }.compactMap { local, original in
+            let name = kind.qwenIdentity!.pins.tensorPrefix + local
             guard name != dropping else { return nil }
             let d = dtype(name)
             let s = shape(name, original)
@@ -52,7 +53,8 @@ import Testing
         }
     }
 
-    static func plan(_ tensors: [SourceTensor]) throws -> VisionPackPlan {
+    static func plan(_ tensors: [SourceTensor],
+                     kind: VisionCompanionKind = .qwen36) throws -> VisionPackPlan {
         let text = SourceTensor(name: "language_model.model.norm.weight", shardPath: "s",
                                 dtype: .bf16, shape: [2_048], absoluteOffset: 0, sizeBytes: 4_096)
         let meta = IndexLoader.SourceMetadata(
@@ -62,17 +64,19 @@ import Testing
         let header = Safetensors.Header(path: "shard", payloadBaseOffset: 0,
                                         tensors: tensors + [text])
         return try RepackPlanner.planVisionCompanion(meta: meta, shardHeaders: [header],
-                                                     kind: .qwen36)
+                                                     kind: kind)
     }
 
-    @Test func ordersTheTowerByExecution() throws {
-        let tensors = Self.towerTensors()
-        #expect(QwenVisionPackIdentity.layoutSHA256(of: tensors) == QwenVisionPackIdentity.layoutSHA256)
-        let plan = try Self.plan(tensors)
+    @Test(arguments: [VisionCompanionKind.qwen36, .qwen4])
+    func ordersTheTowerByExecution(kind: VisionCompanionKind) throws {
+        let identity = try #require(kind.qwenIdentity)
+        let tensors = Self.towerTensors(kind: kind)
+        #expect(QwenVisionPackIdentity.layoutSHA256(of: tensors) == identity.layoutSHA256)
+        let plan = try Self.plan(tensors, kind: kind)
         #expect(plan.entries.count == 333)
         #expect(plan.sourcePayloadBytes == 893_142_496)
-        #expect(plan.weightsFileSize == QwenVisionPackIdentity.weightsBytes)
-        let names = plan.entries.map { String($0.source.name.dropFirst("vision_tower.".count)) }
+        #expect(plan.weightsFileSize == identity.pins.weightsBytes)
+        let names = plan.entries.map { String($0.source.name.dropFirst(identity.pins.tensorPrefix.count)) }
         #expect(names.prefix(3) == ["patch_embed.proj.bias", "patch_embed.proj.weight",
                                     "pos_embed.weight"])
         // Block 2 before block 10: numeric, not lexical.
@@ -90,7 +94,22 @@ import Testing
         }
         // The regions the verifier pins are the ones this plan writes.
         #expect(QwenVisionPackIdentity.regionsSHA256(of: QwenVisionPackVerifierTests.regions(plan))
-                == QwenVisionPackIdentity.regionsSHA256)
+                == identity.pins.regionsSHA256)
+    }
+
+    /// One model's tower is not planned for the other: the names differ, and
+    /// under the right names the weights and the source still do.
+    @Test func theTwoQwenTowersAreNotInterchangeable() throws {
+        #expect(throws: RepackError.self) { _ = try Self.plan(Self.towerTensors(kind: .qwen36), kind: .qwen4) }
+        #expect(throws: RepackError.self) { _ = try Self.plan(Self.towerTensors(kind: .qwen4), kind: .qwen36) }
+        let (a, b) = (GTurboQwenVisionPinsV1.qwen36, GTurboQwenVisionPinsV1.qwen4)
+        #expect(a.artifactKind != b.artifactKind)
+        #expect(a.weightsSHA256 != b.weightsSHA256)
+        #expect(a.sourceIndexSHA256 != b.sourceIndexSHA256)
+        #expect(a.processorSHA256 != b.processorSHA256)
+        #expect(throws: RepackError.self) {
+            try QwenVisionPackIdentity.qwen4.checkWeights(size: a.weightsBytes, sha256: a.weightsSHA256)
+        }
     }
 
     @Test func rejectsAMissingTensor() {
@@ -115,25 +134,38 @@ import Testing
     }
 
     @Test func rejectsWeightsThatAreNotThePinnedOnes() throws {
-        try QwenVisionPackIdentity.checkWeights(
-            size: QwenVisionPackIdentity.weightsBytes,
-            sha256: QwenVisionPackIdentity.weightsSHA256.uppercased())
+        let identity = QwenVisionPackIdentity.qwen36
+        try identity.checkWeights(size: identity.pins.weightsBytes,
+                                  sha256: identity.pins.weightsSHA256.uppercased())
         #expect(throws: RepackError.self) {
-            try QwenVisionPackIdentity.checkWeights(
-                size: QwenVisionPackIdentity.weightsBytes, sha256: String(repeating: "0", count: 64))
+            try identity.checkWeights(
+                size: identity.pins.weightsBytes, sha256: String(repeating: "0", count: 64))
         }
         #expect(throws: RepackError.self) {
-            try QwenVisionPackIdentity.checkWeights(
-                size: QwenVisionPackIdentity.weightsBytes - 1,
-                sha256: QwenVisionPackIdentity.weightsSHA256)
+            try identity.checkWeights(
+                size: identity.pins.weightsBytes - 1, sha256: identity.pins.weightsSHA256)
         }
     }
 
     @Test func familyComesFromTheTextManifest() {
         #expect(VisionCompanionKind.forTextFamily("qwen36") == .qwen36)
         #expect(VisionCompanionKind.qwen36.artifactKind == "qwen36_vision_companion")
-        #expect(VisionCompanionKind.qwen36.source == .qwen36)
+        #expect(VisionCompanionKind.qwen36.source == VisionPackSource(SupportedModelSource.qwen36))
         #expect(GTurboVisionFormatV1.supportedArtifactKinds.contains("qwen36_vision_companion"))
+        #expect(VisionCompanionKind.forTextFamily("qwen4") == .qwen4)
+        #expect(VisionCompanionKind.qwen4.artifactKind == "qwen4_vision_companion")
+        #expect(GTurboVisionFormatV1.supportedArtifactKinds.contains("qwen4_vision_companion"))
+    }
+
+    /// Qwen4's tower comes from the multimodal conversion, not from the
+    /// text-only repository its text model is installed from; that source is
+    /// not offered as a text model.
+    @Test func qwen4sTowerHasItsOwnSource() {
+        let source = VisionCompanionKind.qwen4.source
+        #expect(source.repoID == "mlx-community/Qwen4-35B-A3B-4bit")
+        #expect(SupportedModelSource.qwen4.repoID == source.repoID + "-text")
+        #expect(source.sourceIndexSHA256 != SupportedModelSource.qwen4.sourceIndexSHA256)
+        #expect(SourceFingerprint.modelID(forIndexSha256: source.sourceIndexSHA256) == nil)
     }
 }
 
@@ -175,9 +207,10 @@ import Testing
     }
 
     private func data(config: [String: Any] = config,
-                      preprocessor: [String: Any] = preprocessor) throws -> Data {
+                      preprocessor: [String: Any] = preprocessor,
+                      pins: GTurboQwenVisionPinsV1 = .qwen36) throws -> Data {
         try QwenVisionProcessorConfig.data(sourceConfigPath: try write(config),
-                                           preprocessorPath: try write(preprocessor))
+                                           preprocessorPath: try write(preprocessor), pins: pins)
     }
 
     private func rejects(config: [String: Any] = config,
@@ -205,14 +238,14 @@ import Testing
         other["max_pixels"] = 16_777_216
         #expect(try data(preprocessor: other) == first)
         // The pack file is the canonical one the verifier compares against.
-        #expect(first == (try QwenVisionProcessorConfig.canonicalData()))
+        #expect(first == QwenVisionProcessorConfig.canonicalData(for: .qwen36))
         // The frozen v1 bytes: those of the installed pack.
         #expect(first.count == 1_272)
         #expect(QwenVisionPackIdentity.sha256(first)
                 == "fe1b04ec5ad5cfcba4564f05c3326108ba8c8c79ee0dd46bdb3fc43b4301fdd1")
         // And they say what the values the installer checked say.
         let frozen = try JSONSerialization.jsonObject(with: first) as? NSDictionary
-        #expect(frozen == (QwenVisionProcessorConfig.canonicalObject as NSDictionary))
+        #expect(frozen == (QwenVisionProcessorConfig.canonicalObject(for: .qwen36) as NSDictionary))
         var bicubic = Self.preprocessor
         bicubic["resample"] = 3
         bicubic["processor_class"] = "Qwen3VLProcessor"
@@ -222,13 +255,38 @@ import Testing
     /// The runtime checks packs against `GTurboQwenVisionPinsV1`; those pins
     /// must name the source the installer pins and the bytes it writes.
     @Test func runtimePinsMatchTheInstaller() throws {
-        let source = SupportedModelSource.qwen36
-        #expect(GTurboQwenVisionPinsV1.repoID == source.repoID)
-        #expect(GTurboQwenVisionPinsV1.revision == source.revision)
-        #expect(GTurboQwenVisionPinsV1.sourceIndexSHA256 == source.sourceIndexSHA256)
-        let canonical = try QwenVisionProcessorConfig.canonicalData()
-        #expect(UInt64(canonical.count) == GTurboQwenVisionPinsV1.processorBytes)
-        #expect(QwenVisionPackIdentity.sha256(canonical) == GTurboQwenVisionPinsV1.processorSHA256)
+        for kind in [VisionCompanionKind.qwen36, .qwen4] {
+            let pins = try #require(kind.qwenIdentity).pins
+            #expect(pins.repoID == kind.source.repoID)
+            #expect(pins.revision == kind.source.revision)
+            #expect(pins.sourceIndexSHA256 == kind.source.sourceIndexSHA256)
+            #expect(pins.artifactKind == kind.artifactKind)
+            let canonical = QwenVisionProcessorConfig.canonicalData(for: pins)
+            #expect(UInt64(canonical.count) == pins.processorBytes)
+            #expect(QwenVisionPackIdentity.sha256(canonical) == pins.processorSHA256)
+        }
+    }
+
+    /// Qwen4's `config.json` names its own vision model type, and its
+    /// `preprocessor_config.json` has only these keys.
+    @Test func qwen4WritesItsOwnProcessorFile() throws {
+        defer { try? FileManager.default.removeItem(at: dir) }
+        var vision = Self.vision
+        vision["model_type"] = "qwen4_moe_vision"
+        var config = Self.config
+        config["model_type"] = "qwen4_moe"
+        config["vision_config"] = vision
+        var pre = Self.preprocessor
+        pre["do_rescale"] = nil
+        pre["rescale_factor"] = nil
+        let written = try data(config: config, preprocessor: pre, pins: .qwen4)
+        #expect(written == QwenVisionProcessorConfig.canonicalData(for: .qwen4))
+        let parsed = try JSONSerialization.jsonObject(with: written) as? NSDictionary
+        #expect(parsed == (QwenVisionProcessorConfig.canonicalObject(for: .qwen4) as NSDictionary))
+        #expect(parsed?["processor"] as? String == "qwen4")
+        // Neither model's config passes for the other's.
+        #expect(throws: RepackError.self) { _ = try data(config: config, preprocessor: pre, pins: .qwen36) }
+        #expect(throws: RepackError.self) { _ = try data(pins: .qwen4) }
     }
 
     @Test func rejectsAChangedVisionConfig() {
@@ -270,7 +328,7 @@ import Testing
     }
 }
 
-/// The verifier binds a Qwen 3.6 pack to a Qwen 3.6 text model and the
+/// The verifier binds a Qwen pack to a text model of its own family and the
 /// pinned weights. The weights file is sparse, so the test writes metadata
 /// only.
 @Suite struct QwenVisionPackVerifierTests {
@@ -296,14 +354,18 @@ import Testing
     }
 
     private func makeFixture(textFamily: String?,
-                             artifactKind: String = GTurboVisionFormatV1.qwen36ArtifactKind,
-                             weightsSHA: String = QwenVisionPackIdentity.weightsSHA256,
-                             weightsOnDisk: UInt64 = QwenVisionPackIdentity.weightsBytes,
+                             kind: VisionCompanionKind = .qwen36,
+                             artifactKind: String? = nil,
+                             weightsSHA: String? = nil,
+                             weightsOnDisk: UInt64 = GTurboQwenVisionPinsV1.qwen36.weightsBytes,
                              processor: Data? = nil,
                              processorConfigSHA: String? = nil,
-                             revision: String = VisionCompanionKind.qwen36.source.revision,
+                             revision: String? = nil,
                              regions edit: ([GTurboVisionTensorRegionV1]) -> [GTurboVisionTensorRegionV1] = { $0 }
     ) throws -> Fixture {
+        let pins = kind.qwenIdentity!.pins
+        let artifactKind = artifactKind ?? pins.artifactKind
+        let revision = revision ?? pins.revision
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("qwen-vision-verify-\(UUID().uuidString)")
         let text = root.appendingPathComponent("qwen36.gturbo", isDirectory: true)
@@ -330,24 +392,25 @@ import Testing
         try textData.write(to: text.appendingPathComponent("manifest.json"))
         let textSHA = hash(textData)
 
-        let plan = try QwenVisionCompanionPlanTests.plan(QwenVisionCompanionPlanTests.towerTensors())
+        let plan = try QwenVisionCompanionPlanTests.plan(
+            QwenVisionCompanionPlanTests.towerTensors(kind: kind), kind: kind)
         let weightsPath = pack.appendingPathComponent(GTurboVisionFormatV1.weightsFile).path
         let fd = open(weightsPath, O_RDWR | O_CREAT | O_TRUNC, 0o600)
         #expect(fd >= 0)
         #expect(ftruncate(fd, off_t(weightsOnDisk)) == 0)
         close(fd)
-        let processor = try processor ?? QwenVisionProcessorConfig.canonicalData()
+        let processor = processor ?? QwenVisionProcessorConfig.canonicalData(for: pins)
         try processor.write(to: pack.appendingPathComponent(GTurboVisionFormatV1.processorFile))
         let files = [
             GTurboVisionFormatV1.weightsFile: GTurboManifestFileV1(
-                size: QwenVisionPackIdentity.weightsBytes, sha256: weightsSHA),
+                size: pins.weightsBytes, sha256: weightsSHA ?? pins.weightsSHA256),
             GTurboVisionFormatV1.processorFile: GTurboManifestFileV1(
                 size: UInt64(processor.count), sha256: hash(processor)),
         ]
         let manifest = GTurboVisionManifestV1(
             artifactKind: artifactKind,
-            modelID: VisionCompanionKind.qwen36.source.repoID, sourceRevision: revision,
-            sourceIndexSha256: VisionCompanionKind.qwen36.source.sourceIndexSHA256,
+            modelID: pins.repoID, sourceRevision: revision,
+            sourceIndexSha256: pins.sourceIndexSHA256,
             processorConfigSha256: processorConfigSHA ?? hash(processor),
             compatibleTextSourceSnapshotHash: "text-snapshot",
             compatibleTextManifestSha256: textSHA,
@@ -360,7 +423,7 @@ import Testing
             manifestSha256: hash(manifestData),
             companionDirectoryPath: pack.standardizedFileURL.path,
             compatibleTextManifestSha256: textSHA,
-            sourceRepoID: VisionCompanionKind.qwen36.source.repoID, sourceRevision: revision,
+            sourceRepoID: pins.repoID, sourceRevision: revision,
             verificationTimestamp: "fixture", toolVersion: "fixture",
             files: files.merging([
                 GTurboVisionFormatV1.manifestFile: GTurboManifestFileV1(
@@ -411,7 +474,7 @@ import Testing
                     offset: b.offset, size: b.size, shape: b.shape, dtype: b.dtype)
                 let result = Array(regions.dropLast(2)) + [merged]
                 #expect(QwenVisionPackIdentity.regionsSHA256(of: result)
-                        == QwenVisionPackIdentity.regionsSHA256)
+                        == GTurboQwenVisionPinsV1.qwen36.regionsSHA256)
                 return result
             })
         case "missing-region":
@@ -434,10 +497,22 @@ import Testing
         #expect(throws: RepackError.self) { try verify(fixture, weights: true) }
     }
 
-    @Test func acceptsTheQwenPackBesideAQwenTextModel() throws {
-        let fixture = try makeFixture(textFamily: "qwen36")
+    @Test(arguments: [VisionCompanionKind.qwen36, .qwen4])
+    func acceptsTheQwenPackBesideItsTextModel(kind: VisionCompanionKind) throws {
+        let fixture = try makeFixture(textFamily: kind.rawValue, kind: kind)
         defer { try? FileManager.default.removeItem(at: fixture.root) }
         try verify(fixture)
+    }
+
+    /// The two Qwen packs have one shape, and still neither fits the other's
+    /// text model, under its own kind or relabelled.
+    @Test(arguments: [(VisionCompanionKind.qwen36, VisionCompanionKind.qwen4), (.qwen4, .qwen36)])
+    func rejectsTheOtherQwensPack(text: VisionCompanionKind, pack: VisionCompanionKind) throws {
+        for artifactKind in [pack.artifactKind, text.artifactKind] {
+            let fixture = try makeFixture(textFamily: text.rawValue, kind: pack, artifactKind: artifactKind)
+            defer { try? FileManager.default.removeItem(at: fixture.root) }
+            #expect(throws: RepackError.self) { try verify(fixture) }
+        }
     }
 
     @Test(arguments: [nil, "inkling2"] as [String?])
@@ -463,7 +538,7 @@ import Testing
 
     @Test func rejectsATruncatedWeightsFile() throws {
         let fixture = try makeFixture(textFamily: "qwen36",
-                                      weightsOnDisk: QwenVisionPackIdentity.weightsBytes - 16_384)
+                                      weightsOnDisk: GTurboQwenVisionPinsV1.qwen36.weightsBytes - 16_384)
         defer { try? FileManager.default.removeItem(at: fixture.root) }
         #expect(throws: RepackError.self) { try verify(fixture) }
     }

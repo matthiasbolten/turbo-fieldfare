@@ -16,6 +16,8 @@ final class Qwen4Reference {
 
     // State.
     private var position = 0
+    /// (t, h, w) of every row so far; what the ropes use.
+    private var thw: [[Int]] = []
     private var kCache: [Int: [[Float]]] = [:]
     private var vCache: [Int: [[Float]]] = [:]
     private var convTail: [Int: [[Float]]] = [:]
@@ -54,10 +56,14 @@ final class Qwen4Reference {
 
     private func W(_ name: String) -> [Float] { w["language_model.model." + name] ?? w[name]! }
 
-    /// FP16 logits of `token` at the next position.
-    func step(token: Int32) -> [Float] {
+    /// FP16 logits of `token` at the next KV index. An image row brings its
+    /// feature in place of the token's embedding; `at` is the row's MRoPE
+    /// position, the KV index in all three axes when nil. The n-gram hash
+    /// sees `token` either way.
+    func step(token: Int32, at row: [Int]? = nil, feature: [Float]? = nil) -> [Float] {
+        thw.append(row ?? [position, position, position])
         let D = cfg.hiddenSize, S = q.hcCount
-        let e = half(Array(W("embed_tokens.weight")[(Int(token) * D)..<((Int(token) + 1) * D)]))
+        let e = half(feature ?? Array(W("embed_tokens.weight")[(Int(token) * D)..<((Int(token) + 1) * D)]))
         var H = (0..<S).flatMap { _ in e }
         let rows = hasher.rows(for: token)
         var routed: [[Int]] = []
@@ -79,6 +85,18 @@ final class Qwen4Reference {
         let (x, _) = hyper(H, prefix: "hyper_connection_mixer", inject: false)
         position += 1
         return half(matvec(w["language_model.lm_head.weight"]!, x, out: cfg.vocabSize))
+    }
+
+    /// Interleaved MRoPE of `v`'s first `rot` dims at the position of row
+    /// `row`: pair i turns by t, h, w for i mod 3 = 0, 1, 2.
+    private func rope(_ v: [Float], row: Int, rot: Int) -> [Float] {
+        var out = v
+        for i in 0..<(rot / 2) {
+            let angle = Float(thw[row][i % 3]) * powf(Float(cfg.fullRopeTheta), -Float(2 * i) / Float(rot))
+            out[i] = v[i] * cosf(angle) - v[i + rot / 2] * sinf(angle)
+            out[i + rot / 2] = v[i] * sinf(angle) + v[i + rot / 2] * cosf(angle)
+        }
+        return out
     }
 
     // MARK: - Blocks
@@ -196,15 +214,7 @@ final class Qwen4Reference {
         let k = half(matvec(W(p + "k_proj.weight"), x, out: kvHeads * hd))
         let v = half(matvec(W(p + "v_proj.weight"), x, out: kvHeads * hd))
         let qn = W(p + "q_norm.weight"), kn = W(p + "k_norm.weight")
-        func rope(_ head: [Float]) -> [Float] {
-            var out = head
-            for i in 0..<(rot / 2) {
-                let angle = Float(position) * powf(Float(cfg.fullRopeTheta), -Float(2 * i) / Float(rot))
-                out[i] = head[i] * cosf(angle) - head[i + rot / 2] * sinf(angle)
-                out[i + rot / 2] = head[i] * sinf(angle) + head[i + rot / 2] * cosf(angle)
-            }
-            return out
-        }
+        func rope(_ head: [Float]) -> [Float] { self.rope(head, row: position, rot: rot) }
         // Per head: [query (hd) ; gate (hd)].
         var qs: [[Float]] = [], gates: [Float] = []
         for h in 0..<heads {
@@ -254,15 +264,8 @@ final class Qwen4Reference {
         guard blocks > topK else { return Array(0..<visible) }
         sparseRows += 1
 
-        func rope(_ v: [Float], at pos: Int) -> [Float] {
-            var out = v
-            for i in 0..<(rot / 2) {
-                let angle = Float(pos) * powf(Float(cfg.fullRopeTheta), -Float(2 * i) / Float(rot))
-                out[i] = v[i] * cosf(angle) - v[i + rot / 2] * sinf(angle)
-                out[i + rot / 2] = v[i] * sinf(angle) + v[i + rot / 2] * cosf(angle)
-            }
-            return out
-        }
+        // Queries at their row's position, a block key at its first token's.
+        func rope(_ v: [Float], at row: Int) -> [Float] { self.rope(v, row: row, rot: rot) }
         let raw = rawIndexKeys[L]!
         let kn = W(p + "k_layernorm.weight"), qn = W(p + "q_layernorm.weight")
         let blockKeys = (0..<blocks).map { n -> [Float] in
@@ -270,19 +273,19 @@ final class Qwen4Reference {
             return half(rope(rmsNorm(pooled, kn), at: n * r))
         }
         let queries = (0..<heads).map { h in rope(rmsNorm(Array(qk[(h * ihd)..<((h + 1) * ihd)]), qn), at: position) }
-        let scores = blockKeys.map { key in
-            queries.reduce(Float(0)) { acc, qh in
-                acc + max(0, (0..<ihd).reduce(Float(0)) { $0 + qh[$1] * key[$1] })
-            } / Float(ihd).squareRoot()
+        let products = blockKeys.map { key in
+            queries.map { qh in (0..<ihd).reduce(Float(0)) { $0 + qh[$1] * key[$1] } / Float(ihd).squareRoot() }
         }
+        let scores = products.map { $0.reduce(Float(0)) { $0 + max(0, $1) } }
         let order = (0..<blocks).sorted { scores[$0] != scores[$1] ? scores[$0] > scores[$1] : $0 < $1 }
         // Exact zeros (every head clipped by the ReLU) tie identically on
-        // both sides (the lower block wins); only real gaps count.
+        // both sides (the lower block wins), as long as no product of a
+        // clipped block lies so close below zero that rounding lifts it.
         let (inside, outside) = (scores[order[topK - 1]], scores[order[topK]])
-        if inside > 0 {
-            smallestIndexerMargin = min(smallestIndexerMargin, inside - outside)
-            lastStepIndexerMargin = min(lastStepIndexerMargin, inside - outside)
-        }
+        let margin = inside > 0 ? inside - outside
+            : products.filter { $0.allSatisfy { $0 <= 0 } }.map { -$0.max()! }.min()!
+        smallestIndexerMargin = min(smallestIndexerMargin, margin)
+        lastStepIndexerMargin = min(lastStepIndexerMargin, margin)
         let picked = order.prefix(topK).sorted()
         let selection = picked.flatMap { ($0 * r)..<(($0 + 1) * r) } + Array((blocks * r)..<visible)
         lastSelections[L] = selection

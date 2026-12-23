@@ -20,19 +20,28 @@ import Testing
 
     // MARK: Kernels
 
-    @Test func foldAddsTheTemporalSlicesInFloat32() throws {
-        let outputs = 7, frames = 2, patchDim = 48
+    /// From both stored orders to (py, px, channel): (T, y, x, C) and
+    /// Qwen4's (C, T, y, x).
+    @Test(arguments: [false, true])
+    func foldAddsTheTemporalSlicesInFloat32(channelsFirst: Bool) throws {
+        let outputs = 7, frames = 2, side = 4, channels = 3, patchDim = side * side * channels
         var rng = SeededRandom(seed: 3)
         let w = (0..<(outputs * frames * patchDim)).map { _ in
             qwenBF16Round(Float.random(in: -1...1, using: &rng) * Float.random(in: 0.001...4, using: &rng))
         }
         let out = buffer(outputs * patchDim * 4 + 64)
         try run { try kernels.encodeFoldPatchWeight($0, weight: (bf16Buffer(w), 0), folded: out,
-                                                    outputs: outputs, frames: frames, patchDim: patchDim) }
+                                                    outputs: outputs, frames: frames, patchDim: patchDim,
+                                                    channelsFirst: channelsFirst ? channels : nil) }
         let got = readFloat(out, outputs * patchDim + 16)
         var changedByBF16 = 0
         for o in 0..<outputs { for k in 0..<patchDim {
-            let sum = w[(o * frames) * patchDim + k] + w[(o * frames + 1) * patchDim + k]
+            let cell = k / channels, channel = k % channels
+            func element(_ t: Int) -> Float {
+                w[o * frames * patchDim + (channelsFirst
+                    ? (channel * frames + t) * side * side + cell : t * patchDim + k)]
+            }
+            let sum = element(0) + element(1)
             #expect(got[o * patchDim + k] == sum, "\(o),\(k)")
             if qwenBF16Round(sum) != sum { changedByBF16 += 1 }
         } }
@@ -367,8 +376,12 @@ import Testing
     // MARK: Validation
 
     @Test func processorConfigParsesOnlyTheRealTowerShape() throws {
-        let canonical = try QwenVisionProcessorConfig.canonicalData()
-        #expect(try QwenVisionPack.processorConfig(data: canonical) == .qwen36)
+        let canonical = QwenVisionProcessorConfig.canonicalData(for: .qwen36)
+        #expect(try QwenVisionPack.processorConfig(data: canonical, pins: .qwen36) == .qwen36)
+        let qwen4 = QwenVisionProcessorConfig.canonicalData(for: .qwen4)
+        #expect(try QwenVisionPack.processorConfig(data: qwen4, pins: .qwen4) == .qwen4)
+        #expect(throws: VisionPackError.self) { try QwenVisionPack.processorConfig(data: qwen4, pins: .qwen36) }
+        #expect(throws: VisionPackError.self) { try QwenVisionPack.processorConfig(data: canonical, pins: .qwen4) }
         let text = try #require(String(data: canonical, encoding: .utf8))
         for (from, to) in [("\"depth\" : 27", "\"depth\" : 26"),
                            ("\"depth\" : 27", "\"depth\" : 27.5"),
@@ -384,7 +397,7 @@ import Testing
                            ("\"processor\" : \"qwen36\"", "\"processor\" : \"inkling2\"")] {
             #expect(text.contains(from), "\(from)")
             let changed = Data(text.replacingOccurrences(of: from, with: to).utf8)
-            #expect(throws: VisionPackError.self, "\(to)") { try QwenVisionPack.processorConfig(data: changed) }
+            #expect(throws: VisionPackError.self, "\(to)") { try QwenVisionPack.processorConfig(data: changed, pins: .qwen36) }
         }
     }
 
@@ -394,15 +407,15 @@ import Testing
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
         let url = dir.appendingPathComponent("processor_config.json")
-        let canonical = try QwenVisionProcessorConfig.canonicalData()
+        let canonical = QwenVisionProcessorConfig.canonicalData(for: .qwen36)
         try canonical.write(to: url)
-        #expect(try QwenVisionPack.readProcessorFile(url) == canonical)
+        #expect(try QwenVisionPack.readProcessorFile(url, pins: .qwen36) == canonical)
         // Same meaning, other bytes; one byte longer; truncated.
         for changed in [Data(String(decoding: canonical, as: UTF8.self)
                                 .replacingOccurrences(of: "  ", with: "\t").utf8),
                         canonical + Data(" ".utf8), canonical.prefix(canonical.count - 1)] {
             try changed.write(to: url)
-            #expect(throws: VisionPackError.self) { try QwenVisionPack.readProcessorFile(url) }
+            #expect(throws: VisionPackError.self) { try QwenVisionPack.readProcessorFile(url, pins: .qwen36) }
         }
     }
 
@@ -483,6 +496,25 @@ import Testing
         let short = QwenShortWeights(weights)
         fails(.invalidTensorRange("patch_embed.proj.weight"), "short tensor") {
             _ = try encoder.foldPatchWeight(weights: short)
+        }
+        // Folded from weights that are gone: nothing else can take their place.
+        var gone: QwenShortWeights? = QwenShortWeights(weights)
+        let orphan = QwenFoldedPatchWeight(buffer: folded.buffer, config: small, source: gone!)
+        #expect(orphan.source === gone)
+        gone = nil
+        #expect(orphan.source == nil)
+        fails(.foreignFoldedWeight, "orphaned folded weight") {
+            _ = try encoder.encode(pixels: pixels, height: 2 * block, width: block,
+                                   weights: weights, folded: orphan)
+        }
+        // Weights in the other patch order: the same size, so only the
+        // declared order tells.
+        var reordered = small
+        reordered.patchWeightOrder = .channelsFirst
+        let foreign = try QwenVisionEncoder(context: ctx, config: reordered)
+        fails(.unsupportedConfig("the patch embedding is stored in another order than this encoder reads"),
+              "patch order") {
+            _ = try foreign.foldPatchWeight(weights: weights)
         }
     }
 
@@ -663,6 +695,7 @@ struct QwenToyGolden {
 /// `Scripts/qwen36/vision_hash.py`, which is Inkling's hash: BF16-exact
 /// weights rebuilt from name, offset and scale, in the MLX layout.
 final class QwenHashedWeights: QwenVisionWeights {
+    let patchWeightOrder = QwenVisionConfig.PatchWeightOrder.channelsLast
     private var buffers: [String: MTLBuffer] = [:]
 
     init(device: MTLDevice, tensors: [String: QwenToyGolden.Tensor]) throws {
@@ -689,6 +722,7 @@ final class QwenHashedWeights: QwenVisionWeights {
 /// Declares each tensor's real size but hands out a 16-byte buffer.
 final class QwenShortWeights: QwenVisionWeights {
     private let base: QwenVisionWeights
+    var patchWeightOrder: QwenVisionConfig.PatchWeightOrder { base.patchWeightOrder }
     init(_ base: QwenVisionWeights) { self.base = base }
 
     func tensor(_ name: String) throws -> (buffer: MTLBuffer, offset: Int, bytes: Int) {

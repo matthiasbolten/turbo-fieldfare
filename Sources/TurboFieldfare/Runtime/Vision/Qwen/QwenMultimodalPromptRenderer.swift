@@ -15,6 +15,11 @@ import Foundation
 /// pad, so a template that drops, repeats or reorders image-bearing
 /// messages fails instead of pairing images with the wrong text; the index
 /// is removed before the pad is expanded.
+///
+/// Qwen4 uses the same markers and the same expansion, but its template is
+/// rendered in Swift with the markers as framing and all message text as data
+/// (`Qwen4ChatTemplate`). Marker text there stays ordinary text, as in the
+/// reference encoder, so none is refused and no index is needed.
 public enum QwenMultimodalPromptRenderer {
     public static let visionStartID = Int32(248_053)
     public static let visionEndID = Int32(248_054)
@@ -91,10 +96,15 @@ public enum QwenMultimodalPromptRenderer {
     public static func tokens(messages: [MultimodalMessage],
                               imageTokenCounts: [UUID: Int],
                               tokenizer: GFTokenizer,
-                              tools: [GFTokenizer.FunctionDefinition] = []) throws -> Tokens {
+                              tools: [GFTokenizer.FunctionDefinition] = [],
+                              reasoningEffort: ReasoningEffort = .default) throws -> Tokens {
         try requireQwen(tokenizer)
         guard !messages.isEmpty else { throw MultimodalPromptRendererError.emptyMessages }
         try requireAdmissible(Array(imageTokenCounts.values))
+        if tokenizer.dialect == .qwen4 {
+            return try qwen4Tokens(messages: messages, imageTokenCounts: imageTokenCounts,
+                                   tokenizer: tokenizer, tools: tools, reasoningEffort: reasoningEffort)
+        }
         try requireNoMarker(in: tools)
         var order: [UUID] = []
         let converted = try messages.map { message -> GFTokenizer.Message in
@@ -149,19 +159,67 @@ public enum QwenMultimodalPromptRenderer {
         return Tokens(tokenIDs: ids, imageRanges: ranges, imageOrder: order)
     }
 
+    private static func qwen4Tokens(messages: [MultimodalMessage],
+                                    imageTokenCounts: [UUID: Int],
+                                    tokenizer: GFTokenizer,
+                                    tools: [GFTokenizer.FunctionDefinition],
+                                    reasoningEffort: ReasoningEffort) throws -> Tokens {
+        var order: [UUID] = []
+        let converted = try messages.map { message -> GFTokenizer.Message in
+            var text = ""
+            var parts: [MultimodalContinuationPart] = []
+            var hasImage = false
+            for part in message.content {
+                switch part {
+                case .text(let value):
+                    text += value
+                    parts.append(.text(value))
+                case .image(let id):
+                    guard message.role == .user else {
+                        throw MultimodalPromptRendererError.imageOutsideUserMessage
+                    }
+                    guard imageTokenCounts[id] != nil else {
+                        throw MultimodalPromptRendererError.missingImage(id)
+                    }
+                    order.append(id)
+                    parts.append(.image)
+                    hasImage = true
+                }
+            }
+            var converted = GFTokenizer.Message(
+                role: message.role, content: text, toolCalls: message.toolCalls,
+                toolCallID: message.toolCallID, name: message.name, reasoning: message.reasoning)
+            if hasImage { converted.imageParts = parts }
+            return converted
+        }
+        guard Set(order).count == order.count else {
+            throw MultimodalPromptRendererError.placeholderMismatch
+        }
+        if let unused = imageTokenCounts.keys.first(where: { !order.contains($0) }) {
+            throw MultimodalPromptRendererError.unexpectedImage(unused)
+        }
+        // The renderer writes user messages in their order, each once.
+        let template = tokenizer.encode(try Qwen4ChatTemplate.render(
+            messages: converted, tools: tools, reasoningEffort: reasoningEffort))
+        let (ids, ranges) = try expand(template, counts: order.map { imageTokenCounts[$0]! })
+        return Tokens(tokenIDs: ids, imageRanges: ranges, imageOrder: order)
+    }
+
     /// The prefill input: the image tokens keep their id in both streams (it
     /// is a valid embedding row), and each span carries its tower output and
     /// grid.
     public static func render(messages: [MultimodalMessage],
                               featuresByID: [UUID: VisionFeatures],
                               tokenizer: GFTokenizer,
-                              tools: [GFTokenizer.FunctionDefinition] = []) throws -> MultimodalPrefillInput {
-        guard featuresByID.values.allSatisfy({ $0.layout == .qwen36 && $0.grid != nil }) else {
+                              tools: [GFTokenizer.FunctionDefinition] = [],
+                              reasoningEffort: ReasoningEffort = .default) throws -> MultimodalPrefillInput {
+        let layout: VisionFeatureLayout = tokenizer.dialect == .qwen4 ? .qwen4 : .qwen36
+        guard featuresByID.values.allSatisfy({ $0.layout == layout && $0.grid != nil }) else {
             throw MultimodalPrefillInputError.featureShapeMismatch
         }
         let tokens = try tokens(messages: messages,
                                 imageTokenCounts: featuresByID.mapValues(\.tokenCount),
-                                tokenizer: tokenizer, tools: tools)
+                                tokenizer: tokenizer, tools: tools, reasoningEffort: reasoningEffort)
         return try MultimodalPrefillInput(
             effectiveTokenIDs: tokens.tokenIDs,
             embeddingTokenIDs: tokens.tokenIDs,
@@ -178,13 +236,29 @@ public enum QwenMultimodalPromptRenderer {
     public static func continuation(parts: [MultimodalContinuationPart],
                                     imageTokenCounts: [Int],
                                     tokenizer: GFTokenizer,
-                                    openingConversation: Bool) throws -> MultimodalContinuationTokens {
+                                    openingConversation: Bool,
+                                    reasoningEffort: ReasoningEffort = .default) throws -> MultimodalContinuationTokens {
         try requireQwen(tokenizer)
         let imageCount = parts.filter { $0 == .image }.count
         guard imageCount == imageTokenCounts.count, imageCount > 0 else {
             throw MultimodalPromptRendererError.placeholderMismatch
         }
         try requireAdmissible(imageTokenCounts)
+        if tokenizer.dialect == .qwen4 {
+            let effort = Qwen4ReasoningEffort(reasoningEffort)
+            let template: [Int32]
+            if openingConversation {
+                var message = GFTokenizer.Message(role: .user, content: "")
+                message.imageParts = parts
+                template = try tokenizer.encodeChat([message], reasoningEffort: reasoningEffort)
+            } else {
+                template = [tokenizer.endOfTurnID]
+                    + tokenizer.encode(Qwen4ChatTemplate.continuation(parts: parts, effort: effort))
+            }
+            let (ids, ranges) = try expand(template, counts: imageTokenCounts)
+            return MultimodalContinuationTokens(effectiveTokenIDs: ids, embeddingTokenIDs: ids,
+                                                imageTokenRanges: ranges)
+        }
         var content = ""
         var run = ""
         var images = 0
@@ -323,8 +397,8 @@ public enum QwenMultimodalPromptRenderer {
     }
 
     private static func requireQwen(_ tokenizer: GFTokenizer) throws {
-        guard tokenizer.dialect == .chatml else {
-            throw GFTokenizerError.invalidChatTemplate("the Qwen 3.6 image prompt needs the ChatML tokenizer")
+        guard tokenizer.dialect == .chatml || tokenizer.dialect == .qwen4 else {
+            throw GFTokenizerError.invalidChatTemplate("the Qwen image prompt needs a Qwen tokenizer")
         }
     }
 }

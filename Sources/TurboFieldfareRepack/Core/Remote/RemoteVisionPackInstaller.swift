@@ -374,20 +374,14 @@ public final class RemoteVisionPackInstaller {
         progress(.downloadingMetadata)
         let snapshot = try await RemoteSnapshotLoader.load(
             remote: remote,
-            requireKnownSource: true,
+            requiredIndexSHA256: kind.source.sourceIndexSHA256,
             metadataDirectory: paths.metadataDirectory,
             audit: audit)
-        guard SourceFingerprint.modelID(forIndexSha256: snapshot.metadata.indexSha256Hex)
-                == kind.source.modelID else {
-            throw RepackError.sourceFingerprintRejected(
-                path: snapshot.metadata.indexPath,
-                sha256: snapshot.metadata.indexSha256Hex)
-        }
-        // The Qwen pack is pinned to one commit; any other would download the
+        // A Qwen pack is pinned to one commit; any other would download the
         // whole tower only for verification to refuse it.
-        guard kind != .qwen36 || snapshot.resolvedCommit == kind.source.revision else {
+        if let identity = kind.qwenIdentity, snapshot.resolvedCommit != identity.pins.revision {
             throw RepackError.configurationInvalid(
-                detail: "Qwen 3.6 image pack needs commit \(kind.source.revision), "
+                detail: "\(identity.pins.displayName) image pack needs commit \(identity.pins.revision), "
                     + "\(options.revision) resolved to \(snapshot.resolvedCommit)")
         }
         let visionPlan = try RepackPlanner.planVisionCompanion(
@@ -483,7 +477,7 @@ public final class RemoteVisionPackInstaller {
                 try InklingVisionProcessorConfig.data(
                     sourceConfigPath: snapshot.metadata.configPath),
                 to: processorPath, durableIn: paths.partialDirectory)
-        case .qwen36:
+        case .qwen36, .qwen4:
             // Derived from the checkpoint's preprocessor_config.json, fetched
             // at the model commit, and its config.json; both are checked
             // against the pinned values.
@@ -502,7 +496,8 @@ public final class RemoteVisionPackInstaller {
             try Posix.atomicWrite(
                 try QwenVisionProcessorConfig.data(
                     sourceConfigPath: snapshot.metadata.configPath,
-                    preprocessorPath: sourcePath),
+                    preprocessorPath: sourcePath,
+                    pins: kind == .qwen36 ? .qwen36 : .qwen4),
                 to: processorPath, durableIn: paths.partialDirectory)
         }
 
@@ -544,11 +539,11 @@ public final class RemoteVisionPackInstaller {
         progress(.hashingOutput(GTurboVisionFormatV1.weightsFile))
         let weightsSHA = try Sha256Stream.hashFile(
             path: weightsPath, noCache: true, noFollow: true)
-        if kind == .qwen36 {
+        if let identity = kind.qwenIdentity {
             // Fail before the pack exists, so a damaged download is repaired
             // rather than activated.
             do {
-                try QwenVisionPackIdentity.checkWeights(
+                try identity.checkWeights(
                     size: visionPlan.weightsFileSize, sha256: weightsSHA)
             } catch {
                 try Self.restartAfterWeightsMismatch(

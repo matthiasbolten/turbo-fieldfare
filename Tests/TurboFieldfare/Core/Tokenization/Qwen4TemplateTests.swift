@@ -18,6 +18,8 @@ struct Qwen4TemplateTests {
         struct Message: Decodable {
             let role: String
             let content: String?
+            /// Text, or null for an image.
+            let parts: [String?]?
             let reasoning: String?
             let tool_call_id: String?
             let tool_calls: [Call]?
@@ -46,7 +48,7 @@ struct Qwen4TemplateTests {
 
     static func messages(_ input: [Golden.Message]) throws -> [GFTokenizer.Message] {
         try input.map { m in
-            GFTokenizer.Message(
+            var message = GFTokenizer.Message(
                 role: try #require(GFTokenizer.Role(rawValue: m.role)),
                 content: m.content,
                 toolCalls: try (m.tool_calls ?? []).map { call in
@@ -58,6 +60,8 @@ struct Qwen4TemplateTests {
                 },
                 toolCallID: m.tool_call_id,
                 reasoning: m.reasoning)
+            message.imageParts = m.parts?.map { $0.map(MultimodalContinuationPart.text) ?? .image }
+            return message
         }
     }
 

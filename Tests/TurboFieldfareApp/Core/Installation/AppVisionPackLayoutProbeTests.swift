@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+import TurboFieldfare
 @testable import TurboFieldfareAppCore
 
 /// "This model cannot host a companion pack" and "the pack on disk is damaged"
@@ -81,24 +82,25 @@ import Testing
                 "unsupported hardware started companion activation")
     }
 
-    /// Qwen 3.6 offers its pack, and image input opens once the pack is
+    /// Both Qwen models offer their pack, and image input opens once the pack is
     /// installed, as for Gemma: neither before nor without it.
     @MainActor
-    @Test func qwenTakesImagesOnceItsPackIsInstalled() throws {
+    @Test(arguments: [ModelFamily.qwen36, .qwen4])
+    func qwenTakesImagesOnceItsPackIsInstalled(family: ModelFamily) throws {
         let model = try makeCompleteModelInstall("qwen-pack-gating")
         defer { try? FileManager.default.removeItem(at: model) }
         let manifestURL = model.appendingPathComponent("manifest.json")
         var json = try #require(JSONSerialization.jsonObject(
             with: Data(contentsOf: manifestURL)) as? [String: Any])
         var arch = try #require(json["arch"] as? [String: Any])
-        arch["family"] = "qwen36"
+        arch["family"] = family.rawValue
         json["arch"] = arch
         try JSONSerialization.data(withJSONObject: json).write(to: manifestURL)
         let installer = MockVisionPackInstallerClient(events: [.checking])
         let app = AppModel(modelDirectory: model, visionInstaller: installer,
                            visionRuntimeSupported: true)
 
-        #expect(app.activeFamily == .qwen36)
+        #expect(app.activeFamily == family)
         #expect(app.visionPackSupported)
         #expect(app.visionRuntimeEnabled)
         #expect(!app.isImageInputAvailable, "Qwen image input opened without its pack")

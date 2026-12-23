@@ -3,28 +3,31 @@ import Testing
 import TurboFieldfare
 @testable import TurboFieldfareAppCore
 
-/// Reopening a Qwen 3.6 conversation with pictures: the image token and the
+/// Reopening a Qwen conversation with pictures: the image token and the
 /// two markers around each run are Qwen's own, and each image's merged grid
 /// comes from the stored copy's recorded size. Missing or contradictory
 /// facts refuse the replay; the transcript stays readable.
 @Suite struct QwenConversationDocumentTests {
-    private static let identity = ConversationIdentity(
-        modelID: "Qwen/Qwen3.6-35B-A3B",
-        sourceSnapshotHash: "qwen",
-        templateIdentity: GFTokenizer.chatTemplateIdentity(for: .qwen36),
-        imageProcessingVersion: VisionImageProcessing.version)
+    private static func identity(_ family: ModelFamily) -> ConversationIdentity {
+        ConversationIdentity(
+            modelID: "Qwen/\(family.rawValue)",
+            sourceSnapshotHash: "qwen",
+            templateIdentity: GFTokenizer.chatTemplateIdentity(for: family),
+            imageProcessingVersion: VisionImageProcessing.version)
+    }
 
     private static let start = QwenMultimodalPromptRenderer.visionStartID
     private static let end = QwenMultimodalPromptRenderer.visionEndID
     private static let pad = QwenMultimodalPromptRenderer.imageTokenID
 
     private static func opened(_ records: [TranscriptRecord],
-                               boundary: ConversationBoundary = ConversationBoundary())
+                               boundary: ConversationBoundary = ConversationBoundary(),
+                               family: ModelFamily = .qwen36)
         -> ConversationOpenResult {
         ConversationOpenResult(
             meta: ConversationMeta(
                 id: UUID(), title: "stored", createdAt: Date(), updatedAt: Date(),
-                identity: identity,
+                identity: identity(family),
                 session: ConversationSessionSettings(
                     contextTokens: 8_192, expertCacheSlots: 16,
                     visionResidencyPolicy: "on-demand"),
@@ -50,10 +53,11 @@ import TurboFieldfare
     }
 
     private static func load(_ records: [TranscriptRecord],
-                             boundary: ConversationBoundary = ConversationBoundary())
+                             boundary: ConversationBoundary = ConversationBoundary(),
+                             family: ModelFamily = .qwen36)
         -> ConversationDocument {
         ConversationDocument.load(
-            opened(records, boundary: boundary), directory: URL(fileURLWithPath: "/tmp/conversations/q"))
+            opened(records, boundary: boundary, family: family), directory: URL(fileURLWithPath: "/tmp/conversations/q"))
     }
 
     private static func userTurn(_ tokens: [Int32],
@@ -68,7 +72,8 @@ import TurboFieldfare
     /// Two image turns, one of them with two images: every run is found
     /// between its markers and carries the grid of its recorded size
     /// (rows = height / 32, columns = width / 32).
-    @Test func imageTurnsReplayWithTheirGrids() throws {
+    @Test(arguments: [ModelFamily.qwen36, .qwen4])
+    func imageTurnsReplayWithTheirGrids(family: ModelFamily) throws {
         let first = [Int32(1)] + Self.run(6) + [2] + Self.run(4)
         let second = [Int32(3)] + Self.run(2)
         let document = Self.load([
@@ -77,7 +82,7 @@ import TurboFieldfare
             Self.reply,
             Self.userTurn(second, [Self.image("c", width: 32, height: 64, softTokens: 2)]),
             Self.reply,
-        ])
+        ], family: family)
         let lineage = try document.lineage.get()
         #expect(lineage.images.map(\.tokenLowerBound) == [2, 11, first.count + 1 + 2])
         #expect(lineage.images.map(\.tokenCount) == [6, 4, 2])
@@ -102,12 +107,12 @@ import TurboFieldfare
         return [markersFirst, markersAfter, split]
     }()
 
-    @Test(arguments: unframedRuns)
-    func aRunWithoutItsMarkersRefusesTheLineage(tokens: [Int32]) {
+    @Test(arguments: unframedRuns, [ModelFamily.qwen36, .qwen4])
+    func aRunWithoutItsMarkersRefusesTheLineage(tokens: [Int32], family: ModelFamily) {
         let document = Self.load([
             Self.userTurn(tokens, [Self.image("a", width: 64, height: 64, softTokens: 4)]),
             Self.reply,
-        ])
+        ], family: family)
         #expect(throws: ConversationRecordError.imageSpanNotInItsTurn) {
             try document.lineage.get()
         }
@@ -338,6 +343,7 @@ import TurboFieldfare
                 imageProcessingVersion: VisionImageProcessing.version))
         }
         #expect(family(GFTokenizer.chatTemplateIdentity(for: .qwen36)) == .qwen36)
+        #expect(family(GFTokenizer.chatTemplateIdentity(for: .qwen4)) == .qwen4)
         #expect(family(GFTokenizer.chatTemplateIdentity(for: .inkling2)) == .inkling2)
         #expect(family(GFTokenizer.chatTemplateIdentity) == .gemma4)
         #expect(family("something else") == .gemma4)

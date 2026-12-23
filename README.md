@@ -64,10 +64,10 @@ your prompt, and press **Generate**.
 
 | Metric          | Value                                                                                                                    |
 | --------------- | ------------------------------------------------------------------------------------------------------------------------ |
-| Models          | Gemma 4 26B-A4B IT (26B total, ~3.88B active per token), Qwen 3.6 35B-A3B (35B total, ~3B active per token), Inkling 2 Mini, and Qwen4 35B-A3B; Gemma 4, Qwen 3.6 and Inkling 2 Mini also read images |
+| Models          | Gemma 4 26B-A4B IT (26B total, ~3.88B active per token), Qwen 3.6 35B-A3B (35B total, ~3B active per token), Inkling 2 Mini, and Qwen4 35B-A3B; all four also read images |
 | Weights         | MLX affine 4-bit, group 64; 8-bit router; 4-bit shared and routed experts                                                |
 | Memory          | ~2 GB of weights and 4K KV cache for Gemma 4; ~1.45 GB for Qwen 3.6                                                      |
-| Storage         | About 14.3 GB for Gemma 4, plus about 1.1 GB for its optional image pack; about 19.6 GB for Qwen 3.6, plus about 0.9 GB for its optional image pack; about 16.7 GB for Inkling 2 Mini, plus about 0.65 GB for its optional image pack; about 31.3 GB for Qwen4 |
+| Storage         | About 14.3 GB for Gemma 4, plus about 1.1 GB for its optional image pack; about 19.6 GB for Qwen 3.6, plus about 0.9 GB for its optional image pack; about 16.7 GB for Inkling 2 Mini, plus about 0.65 GB for its optional image pack; about 31.3 GB for Qwen4, plus about 0.9 GB for its optional image pack |
 | Hardware        | Apple Silicon Mac; 8 GB of RAM                                                                                            |
 | Platform        | macOS 26, Metal 4, Swift 6.2                                                                                             |
 | M2 measured decode | [5.5–6.8 tok/s](docs/BENCHMARKS.md#full-generation-measurements) on an 8 GB M2 MacBook Air, expert prefetch on |
@@ -129,16 +129,14 @@ and execute. Audio and video are not supported.
 
 ### Images
 
-Images are supported for Gemma 4, Qwen 3.6 and Inkling 2 Mini through a vision
-tower, which installs as a companion pack beside the text model. Each model has
-its own pack. Install it once and the app, CLI, and server all accept images.
+Images are supported for all four models through a vision tower, which installs
+as a companion pack beside the text model. Each model has its own pack. Install it once and the app, CLI, and server all accept images.
 Without it they tell you image support is unavailable, and the text runtime is
 untouched. The image tower requires an M2 or newer Apple Silicon Mac;
-text-only inference remains available on M1. Qwen4 runs text only and refuses
-images.
+text-only inference remains available on M1.
 
-An image costs at most 280 tokens on Gemma 4 and at most 1,024 on Qwen 3.6 and
-Inkling 2, plus a few marker tokens.
+An image costs at most 280 tokens on Gemma 4 and at most 1,024 on Qwen 3.6,
+Qwen4 and Inkling 2, plus a few marker tokens.
 
 [System design](docs/SYSTEM_DESIGN.md#images) covers how the tower runs and
 what it costs on an 8 GB machine.
@@ -176,8 +174,9 @@ Choose **Download Model** to install, or **Change…** to pick a destination.
 To reuse a model, choose **Use Existing Model…** and select its `.gturbo`
 folder or parent folder. If several models are found, pick one.
 Keep the optional image pack beside its text model: `gemma4.gturbo` and
-`gemma4.vision.gturbo`, `qwen36.gturbo` and `qwen36.vision.gturbo`, or
-`inkling2.gturbo` and `inkling2.vision.gturbo`.
+`gemma4.vision.gturbo`, `qwen36.gturbo` and `qwen36.vision.gturbo`,
+`inkling2.gturbo` and `inkling2.vision.gturbo`, or `qwen4.gturbo` and
+`qwen4.vision.gturbo`.
 
 The installer never materializes the full source checkpoint. It streams the
 required byte ranges from the pinned Hugging Face revision and repacks them
@@ -537,7 +536,8 @@ a Mac that cannot cache the model may behave differently. See
 ### Qwen4 35B-A3B
 
 TurboFieldfare also runs Qwen4-35B-A3B from the pinned
-`mlx-community/Qwen4-35B-A3B-4bit-text` checkpoint, text only. Its layer
+`mlx-community/Qwen4-35B-A3B-4bit-text` checkpoint; images need
+the [companion pack](#images). Its layer
 layout matches Qwen 3.6 (30 gated-DeltaNet and 10 gated full-attention
 layers, 256 routed experts top-8 plus a shared expert). On top of that it has
 four residual streams mixed by hyper-connections, hashed n-gram embeddings on

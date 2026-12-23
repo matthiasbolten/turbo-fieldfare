@@ -199,40 +199,35 @@ public func run(args: Args,
                 ? Gemma4ImagePreprocessor(device: device, config: VisionConfig()) : nil
             let inklingPreprocessor = layout == .inkling2
                 ? InklingImagePreprocessor(device: device) : nil
-            let qwenPreprocessor = layout == .qwen36
+            let qwenPreprocessor = layout == .qwen36 || layout == .qwen4
                 ? QwenImagePreprocessor(device: device) : nil
-            var projected = 0
+            var imageTokens: [UUID: Int] = [:]
             for id in ordered {
                 guard let url = imageURLs[id] else { continue }
                 if let gemmaPreprocessor {
                     let plan = try gemmaPreprocessor.plan(fileURL: url)
                     imagePlans[id] = plan
-                    projected += plan.geometry.softTokenCount
+                    imageTokens[id] = plan.geometry.softTokenCount
                 } else if let inklingPreprocessor {
                     // Headers only; images above the limit are scaled down.
-                    projected += try inklingPreprocessor.geometry(fileURL: url).tokenCount
+                    imageTokens[id] = try inklingPreprocessor.geometry(fileURL: url).tokenCount
                 } else if let qwenPreprocessor {
                     // Headers only, as the tower plans it.
-                    projected += try qwenPreprocessor.geometry(fileURL: url).tokenCount
+                    imageTokens[id] = try qwenPreprocessor.geometry(fileURL: url).tokenCount
                 }
-                projected += VisionImageTokenBudget.markerTokensPerImage(for: layout)
             }
             // The text counts too. The tokenizer is already loaded, so this is
             // free and it closes the common case: a prompt whose text overflows
             // used to be refused only after the pack opened and every image had
-            // been encoded. A lower bound - the template's framing tokens are
-            // not counted - so it can only refuse what could never fit.
-            for message in multimodalMessages {
-                for part in message.content {
-                    if case .text(let text) = part {
-                        projected += tokenizer.encode(text, addBOS: false).count
-                    }
-                }
-            }
+            // been encoded. The exact length of the prompt rendered below, so it
+            // refuses only what does not fit.
+            let projected = try MultimodalPrompt.tokenCount(
+                messages: multimodalMessages, imageTokenCounts: imageTokens,
+                tokenizer: tokenizer, reasoningEffort: effort)
             guard projected < args.maxContext else {
                 return errored(
                     stderr,
-                    "context overflow: prompt needs at least \(projected) tokens, "
+                    "context overflow: prompt needs \(projected) tokens, "
                         + "which reaches maxContext \(args.maxContext)",
                     2)
             }
@@ -538,7 +533,7 @@ func estimatedPromptTokens(
             // failing here says why, before the load.
             if layout == .inkling2 {
                 total += try InklingImagePreprocessor(device: device).geometry(fileURL: url).tokenCount
-            } else if layout == .qwen36 {
+            } else if layout == .qwen36 || layout == .qwen4 {
                 total += try QwenImagePreprocessor(device: device).geometry(fileURL: url).tokenCount
             } else {
                 total += try Gemma4ImagePreprocessor(device: device, config: VisionConfig())

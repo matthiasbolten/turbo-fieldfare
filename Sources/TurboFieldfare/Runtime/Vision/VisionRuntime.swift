@@ -29,21 +29,23 @@ public enum VisionFeatureLayout: Sendable, Equatable {
     case inkling2
     /// Qwen 3.6: FP32 rows of width 2048, at most 1,024 per image, each
     /// with its merged grid (`VisionImageGrid`) for the text model's MRoPE.
-    /// No runner takes them before phase 4 of docs/QWEN36_VISION_PLAN.md.
     case qwen36
+    /// Qwen4: as Qwen 3.6, from another tower. Its own case, so neither
+    /// model takes the other's features.
+    case qwen4
 
     public var hiddenSize: Int {
         switch self {
         case .gemma4: VisionConfig().textHiddenSize
         case .inkling2: InklingVisionConfig.inkling2Mini.textHiddenSize
-        case .qwen36: QwenVisionConfig.qwen36.outHiddenSize
+        case .qwen36, .qwen4: QwenVisionConfig.qwen36.outHiddenSize
         }
     }
 
     public var bytesPerElement: Int {
         switch self {
         case .gemma4: MemoryLayout<Float16>.stride
-        case .inkling2, .qwen36: MemoryLayout<Float>.stride
+        case .inkling2, .qwen36, .qwen4: MemoryLayout<Float>.stride
         }
     }
 
@@ -51,12 +53,12 @@ public enum VisionFeatureLayout: Sendable, Equatable {
         switch self {
         case .gemma4: VisionConfig().maximumPooledTokens
         case .inkling2: InklingImageGeometry.defaultMaximumTokens
-        case .qwen36: QwenImageGeometry.maximumTokens
+        case .qwen36, .qwen4: QwenImageGeometry.maximumTokens
         }
     }
 
     /// Whether each image's features carry the grid they were made from.
-    public var needsImageGrid: Bool { self == .qwen36 }
+    public var needsImageGrid: Bool { self == .qwen36 || self == .qwen4 }
 }
 
 /// The merged grid of one image: one token per cell, row-major.

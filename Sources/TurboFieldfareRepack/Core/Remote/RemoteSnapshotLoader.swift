@@ -10,8 +10,11 @@ struct RemoteSnapshot {
 }
 
 enum RemoteSnapshotLoader {
+    /// `requiredIndexSHA256`: the one index accepted, for a source that is not
+    /// an installable text model (`requireKnownSource`).
     static func load(remote: HuggingFaceRemoteSource,
-                     requireKnownSource: Bool,
+                     requireKnownSource: Bool = false,
+                     requiredIndexSHA256: String? = nil,
                      metadataDirectory: String,
                      audit: RepackAudit? = nil) async throws -> RemoteSnapshot {
         try Posix.mkdirP(metadataDirectory)
@@ -39,6 +42,10 @@ enum RemoteSnapshotLoader {
                                         audit: audit)
 
         let metadata = try IndexLoader.load(snapshotDir: metadataDirectory)
+        if let requiredIndexSHA256, metadata.indexSha256Hex != requiredIndexSHA256 {
+            throw RepackError.sourceFingerprintRejected(path: metadata.indexPath,
+                                                        sha256: metadata.indexSha256Hex)
+        }
         if requireKnownSource && SourceFingerprint.modelID(forIndexSha256: metadata.indexSha256Hex) == nil {
             throw RepackError.sourceFingerprintRejected(path: metadata.indexPath,
                                                         sha256: metadata.indexSha256Hex)

@@ -1,27 +1,31 @@
 import Foundation
 import TurboFieldfareFormat
 
-/// What the Qwen 3.6 image pack must hold: the 333 BF16 `vision_tower.*`
-/// tensors of the pinned revision, copied unchanged. The values come from the
-/// tower fetched and checked in phase 0 (`Scripts/qwen36`,
-/// docs/QWEN36_VISION_PLAN.md).
-package enum QwenVisionPackIdentity {
-    package static let tensorPrefix = GTurboQwenVisionPinsV1.tensorPrefix
-    package static let tensorCount = GTurboQwenVisionPinsV1.tensorCount
-    package static let sourceBytes: UInt64 = 893_142_496
+/// What a Qwen image pack must hold: the 333 BF16 tower tensors of the
+/// pinned revision, copied unchanged. The values come from the towers fetched
+/// and checked with `Scripts/qwen36` and `Scripts/qwen4`
+/// (docs/QWEN36_VISION_PLAN.md, docs/QWEN4_VISION_PLAN.md).
+package struct QwenVisionPackIdentity: Sendable {
+    /// The pins the runtime checks too.
+    package let pins: GTurboQwenVisionPinsV1
     /// SHA-256 of one line `name|dtype|d0,d1,...\n` per tensor, sorted by
     /// name: binds names, data types and shapes, and with them every size.
-    package static let layoutSHA256 =
-        "a8aa97ce400e4472e644c89f366ec993b51799a88c3229b02acd42ec4c980f76"
-    /// The pins the runtime checks too (`GTurboQwenVisionPinsV1`).
-    package static let weightsBytes = GTurboQwenVisionPinsV1.weightsBytes
-    package static let weightsSHA256 = GTurboQwenVisionPinsV1.weightsSHA256
-    package static let regionsSHA256 = GTurboQwenVisionPinsV1.regionsSHA256
+    package let layoutSHA256: String
+
+    package static let tensorCount = GTurboQwenVisionPinsV1.tensorCount
+    package static let sourceBytes: UInt64 = 893_142_496
+
+    package static let qwen36 = QwenVisionPackIdentity(
+        pins: .qwen36,
+        layoutSHA256: "a8aa97ce400e4472e644c89f366ec993b51799a88c3229b02acd42ec4c980f76")
+    package static let qwen4 = QwenVisionPackIdentity(
+        pins: .qwen4,
+        layoutSHA256: "98986d758ff002b096bb5fc564f251ffb303dde3a6a8e48c8ace654b0d49e435")
 
     /// Order of the tower: patch embedding, position table, blocks by number,
     /// merger.
-    package static func executionKey(_ name: String) -> String {
-        let local = String(name.dropFirst(tensorPrefix.count))
+    package func executionKey(_ name: String) -> String {
+        let local = String(name.dropFirst(pins.tensorPrefix.count))
         if local.hasPrefix("patch_embed.") { return "0000/\(local)" }
         if local.hasPrefix("pos_embed.") { return "0100/\(local)" }
         if local.hasPrefix("blocks."), let block = Int(local.split(separator: ".")[1]) {
@@ -43,19 +47,14 @@ package enum QwenVisionPackIdentity {
         sha256(GTurboQwenVisionPinsV1.regionsFingerprint(tensors))
     }
 
-    /// The metadata of a Qwen 3.6 pack, without reading the weights: source
+    /// The metadata of a pack, without reading the weights: source
     /// identity, every region, the pinned weights entry and the canonical
     /// processor file. Cheap, so it runs whether or not weights are hashed;
     /// the runtime runs the same check before it maps a pack.
-    package static func validate(manifest: GTurboVisionManifestV1) throws {
-        if let problem = GTurboQwenVisionPinsV1.metadataProblem(manifest, sha256: sha256) {
+    package func validate(manifest: GTurboVisionManifestV1) throws {
+        if let problem = pins.metadataProblem(manifest, sha256: Self.sha256) {
             throw RepackError.configurationInvalid(detail: problem)
         }
-    }
-
-    /// `vision_tower.` followed by lowercase ASCII letters, digits, `_` and `.`.
-    static func isPlainTensorName(_ name: String) -> Bool {
-        GTurboQwenVisionPinsV1.isPlainTensorName(name)
     }
 
     static func sha256(_ data: Data) -> String {
@@ -65,19 +64,20 @@ package enum QwenVisionPackIdentity {
     }
 
     /// Refuses a weights file that is not the pinned one.
-    package static func checkWeights(size: UInt64, sha256: String) throws {
-        guard size == weightsBytes, sha256.lowercased() == weightsSHA256 else {
+    package func checkWeights(size: UInt64, sha256: String) throws {
+        guard size == pins.weightsBytes, sha256.lowercased() == pins.weightsSHA256 else {
             throw RepackError.configurationInvalid(
-                detail: "Qwen 3.6 image weights differ from the pinned revision "
+                detail: "\(pins.displayName) image weights differ from the pinned revision "
                     + "(\(size) bytes, sha256 \(sha256))")
         }
     }
 }
 
-/// `processor_config.json` of a Qwen 3.6 image pack. The checkpoint ships
+/// `processor_config.json` of a Qwen image pack. Qwen 3.6 and Qwen4 differ in
+/// `processor` and `vision_config.model_type` only. The checkpoint ships
 /// `preprocessor_config.json` for Transformers' `Qwen2VLImageProcessor`; the
 /// installer checks it and the checkpoint's `vision_config` against the values
-/// phase 0 measured with, and writes what the runtime needs in canonical JSON
+/// the reference was measured with, and writes what the runtime needs in canonical JSON
 /// (sorted keys), so the same source always yields the same bytes and hash.
 package enum QwenVisionProcessorConfig {
     package static let sourceFile = "preprocessor_config.json"
@@ -91,8 +91,8 @@ package enum QwenVisionProcessorConfig {
     package static let maxPixels = 1_048_576
 
     /// `vision_config` of the pinned revision, every key.
-    static var expectedVisionConfig: [String: Any] { [
-        "model_type": "qwen3_5_moe",
+    static func expectedVisionConfig(_ pins: GTurboQwenVisionPinsV1) -> [String: Any] { [
+        "model_type": pins.visionModelType,
         "depth": 27,
         "hidden_size": 1_152,
         "num_heads": 16,
@@ -122,7 +122,9 @@ package enum QwenVisionProcessorConfig {
         "image_std": [0.5, 0.5, 0.5],
     ] }
 
-    package static func data(sourceConfigPath: String, preprocessorPath: String) throws -> Data {
+    package static func data(sourceConfigPath: String, preprocessorPath: String,
+                             pins: GTurboQwenVisionPinsV1) throws -> Data {
+        let expectedVisionConfig = expectedVisionConfig(pins)
         let root = try object(at: sourceConfigPath, name: "config.json")
         guard let vision = root["vision_config"] as? [String: Any] else {
             throw RepackError.configurationInvalid(detail: "config.json has no vision_config")
@@ -186,7 +188,7 @@ package enum QwenVisionProcessorConfig {
         if pre["resample"] != nil {
             try require(pre, ["resample": 3], in: sourceFile)   // PIL bicubic
         }
-        return try canonicalData()
+        return canonicalData(for: pins)
     }
 
     static let supportedImageProcessors: Set<String> = [
@@ -195,9 +197,16 @@ package enum QwenVisionProcessorConfig {
 
     /// The pack's processor file. It depends on nothing but the checked
     /// source values, so the verifier can compare a pack against it.
-    package static func canonicalData() throws -> Data { Data(canonicalText.utf8) }
+    package static func canonicalData(for pins: GTurboQwenVisionPinsV1) -> Data {
+        Data(canonicalText
+            .replacingOccurrences(of: "\"processor\" : \"qwen36\"",
+                                  with: "\"processor\" : \"\(pins.processorName)\"")
+            .replacingOccurrences(of: "\"model_type\" : \"qwen3_5_moe\"",
+                                  with: "\"model_type\" : \"\(pins.visionModelType)\"")
+            .utf8)
+    }
 
-    /// The v1 bytes, frozen: written once by Foundation's `JSONSerialization`
+    /// The v1 bytes of Qwen 3.6, frozen: written once by Foundation's `JSONSerialization`
     /// (pretty-printed, sorted keys) and pinned here, so a Foundation that
     /// prints numbers differently (`1e-06` for `layer_norm_eps`) cannot
     /// change the bytes the verifier requires. 1,272 bytes, SHA-256
@@ -260,11 +269,11 @@ package enum QwenVisionProcessorConfig {
 }
 """#
 
-    /// What `canonicalText` says, as an object: the source of the frozen
+    /// What `canonicalData` says, as an object: the source of the frozen
     /// bytes, kept so a test can show the two agree.
-    static var canonicalObject: [String: Any] {
+    static func canonicalObject(for pins: GTurboQwenVisionPinsV1) -> [String: Any] {
         [
-            "processor": "qwen36",
+            "processor": pins.processorName,
             "reference": "Transformers 5.24.1 Qwen2VLImageProcessor (torchvision) with smart_resize",
             "num_channels": 3,
             "patch_size": 16,
@@ -289,7 +298,7 @@ package enum QwenVisionProcessorConfig {
             "vision_end_token_id": visionEndTokenID,
             "rope_theta": 10_000,
             "layer_norm_eps": 1e-6,
-            "vision_config": expectedVisionConfig,
+            "vision_config": expectedVisionConfig(pins),
         ]
     }
 

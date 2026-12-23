@@ -293,6 +293,107 @@
    ],
    "qwen4Effort": "low",
    "rendered": "<|im_start|>system\nReasoning effort is set to low.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"search\", \"description\": \"Web search.\", \"parameters\": {\"properties\": {\"query\": {\"type\": \"string\"}}, \"type\": \"object\"}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nSearch twice.<|im_end|>\n<|im_start|>assistant\n<think></think>Searching.<tool_call>\n<function=search>\n<parameter=query>\na\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=search>\n<parameter=query>\nb\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nB\n<|im_end|>\n<|im_start|>tool\n?\n<|im_end|>\n<|im_start|>tool\nA\n<|im_end|>\n<|im_start|>assistant\n<think>"
+  },
+  {
+   "name": "image-before-text",
+   "effort": "high",
+   "messages": [
+    {
+     "role": "user",
+     "parts": [
+      null,
+      "What is this?"
+     ]
+    }
+   ],
+   "tools": [],
+   "qwen4Effort": "high",
+   "rendered": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>What is this?<|im_end|>\n<|im_start|>assistant\n<think>"
+  },
+  {
+   "name": "images-between-text-off",
+   "effort": "none",
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are terse."
+    },
+    {
+     "role": "user",
+     "parts": [
+      "Compare ",
+      null,
+      " with\n",
+      null,
+      null,
+      ""
+     ]
+    },
+    {
+     "role": "assistant",
+     "content": "Same."
+    },
+    {
+     "role": "user",
+     "content": "Sure?"
+    }
+   ],
+   "tools": [],
+   "qwen4Effort": "off",
+   "rendered": "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>system\nYou are terse.<|im_end|>\n<|im_start|>user\nCompare <|vision_start|><|image_pad|><|vision_end|> with\n<|vision_start|><|image_pad|><|vision_end|><|vision_start|><|image_pad|><|vision_end|><|im_end|>\n<|im_start|>assistant\n<think></think>Same.<|im_end|>\n<|im_start|>user\nSure?<|im_end|>\n<|im_start|>assistant\n<think></think>"
+  },
+  {
+   "name": "images-in-two-turns-with-reasoning-and-tools",
+   "effort": "low",
+   "tools": [
+    {
+     "description": "Web search.",
+     "name": "search",
+     "parameters": {
+      "properties": {
+       "query": {
+        "type": "string"
+       }
+      },
+      "type": "object"
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "user",
+     "parts": [
+      null
+     ]
+    },
+    {
+     "role": "assistant",
+     "content": "A cat.",
+     "reasoning": "Fur, ears.",
+     "tool_calls": [
+      {
+       "id": "c1",
+       "name": "search",
+       "arguments_json": "{\"query\": \"cat\"}"
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c1",
+     "content": "Cats."
+    },
+    {
+     "role": "user",
+     "parts": [
+      " And ",
+      null,
+      "?\n"
+     ]
+    }
+   ],
+   "qwen4Effort": "low",
+   "rendered": "<|im_start|>system\nReasoning effort is set to low.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"search\", \"description\": \"Web search.\", \"parameters\": {\"properties\": {\"query\": {\"type\": \"string\"}}, \"type\": \"object\"}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|><|im_end|>\n<|im_start|>assistant\n<think>Fur, ears.</think>A cat.<tool_call>\n<function=search>\n<parameter=query>\ncat\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nCats.\n<|im_end|>\n<|im_start|>user\n And <|vision_start|><|image_pad|><|vision_end|>?\n<|im_end|>\n<|im_start|>assistant\n<think>"
   }
  ]
 }

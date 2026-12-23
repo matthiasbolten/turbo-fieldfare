@@ -15,6 +15,30 @@ import TurboFieldfareFormat
         return try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
     }
 
+    /// The Qwen4 manifest: the same regions under Qwen4's names, source and
+    /// hashes. That it is the one the installer writes follows from the pins.
+    static func qwen4Fixture() throws -> [String: Any] {
+        let pins = GTurboQwenVisionPinsV1.qwen4
+        var object = try fixture()
+        object["artifactKind"] = pins.artifactKind
+        object["modelID"] = pins.repoID
+        object["sourceRevision"] = pins.revision
+        object["sourceIndexSha256"] = pins.sourceIndexSHA256
+        object["processorConfigSha256"] = pins.processorSHA256
+        object["files"] = [
+            GTurboVisionFormatV1.weightsFile: ["size": pins.weightsBytes, "sha256": pins.weightsSHA256],
+            GTurboVisionFormatV1.processorFile: ["size": pins.processorBytes, "sha256": pins.processorSHA256],
+        ] as [String: [String: Any]]
+        object["tensors"] = (object["tensors"] as! [[String: Any]]).map { tensor in
+            var tensor = tensor
+            tensor["name"] = "model." + (tensor["name"] as! String)
+            // A linear layer over the flattened patch, not a Conv3d.
+            if (tensor["name"] as! String).hasSuffix("patch_embed.proj.weight") { tensor["shape"] = [1_152, 1_536] }
+            return tensor
+        }
+        return object
+    }
+
     static func manifest(_ edit: (inout [String: Any]) -> Void = { _ in }) throws -> GTurboVisionManifestV1 {
         var object = try fixture()
         edit(&object)
@@ -32,14 +56,24 @@ import TurboFieldfareFormat
         object["tensors"] = tensors
     }
 
-    private func problem(_ manifest: GTurboVisionManifestV1) -> String? {
-        GTurboQwenVisionPinsV1.metadataProblem(manifest, sha256: Sha256Verifier.hashData)
+    private func problem(_ manifest: GTurboVisionManifestV1,
+                         pins: GTurboQwenVisionPinsV1 = .qwen36) -> String? {
+        pins.metadataProblem(manifest, sha256: Sha256Verifier.hashData)
     }
 
     @Test func acceptsThePinnedManifest() throws {
         let manifest = try Self.manifest()
         #expect(manifest.tensors.count == 333)
         #expect(problem(manifest) == nil)
+        #expect(problem(manifest, pins: .qwen4) == "not a Qwen4 image pack (qwen36_vision_companion)")
+    }
+
+    @Test func acceptsThePinnedQwen4Manifest() throws {
+        let manifest = try GTurboVisionManifestCodec.decode(
+            try JSONSerialization.data(withJSONObject: try Self.qwen4Fixture(), options: [.sortedKeys]))
+        #expect(problem(manifest, pins: .qwen4) == nil)
+        #expect(problem(manifest)?.contains("not a Qwen 3.6 image pack") == true)
+        try QwenVisionPackIdentity.qwen4.validate(manifest: manifest)
     }
 
     @Test func refusesEachChangedField() throws {
@@ -81,16 +115,20 @@ import TurboFieldfareFormat
 
     @Test func installerAndRuntimeShareThePins() throws {
         let manifest = try Self.manifest()
-        try QwenVisionPackIdentity.validate(manifest: manifest)
+        try QwenVisionPackIdentity.qwen36.validate(manifest: manifest)
         let swapped = try Self.manifest {
             Self.swapNames("vision_tower.blocks.0.norm1.weight", "vision_tower.blocks.0.norm1.bias", in: &$0)
         }
-        #expect(throws: RepackError.self) { try QwenVisionPackIdentity.validate(manifest: swapped) }
+        #expect(throws: RepackError.self) { try QwenVisionPackIdentity.qwen36.validate(manifest: swapped) }
     }
 }
 
 enum QwenPackOpenInputs {
     static let textModel = URL(fileURLWithPath: "scratch/qwen36.gturbo")
+    static let qwen4TextModel = URL(fileURLWithPath: "scratch/qwen4.gturbo")
+    static var qwen4TextModelExists: Bool {
+        FileManager.default.fileExists(atPath: qwen4TextModel.path + "/manifest.json")
+    }
     static var textModelExists: Bool {
         FileManager.default.fileExists(atPath: textModel.path + "/manifest.json")
     }
@@ -106,20 +144,22 @@ struct QwenVisionPackOpenTests {
 
     /// A companion in a fresh directory; `edit` changes the manifest before
     /// the receipt is written, so the store's own checks still pass.
-    private func companion(processor: Data? = nil,
+    func companion(processor: Data? = nil, textModel: URL = textModel,
+                           pins: GTurboQwenVisionPinsV1 = .qwen36,
                            _ edit: (inout [String: Any]) -> Void = { _ in }) throws -> (parent: URL, pack: URL) {
         let parent = FileManager.default.temporaryDirectory
             .appendingPathComponent("qwen-pack-open-\(UUID().uuidString)")
         let root = parent.appendingPathComponent("qwen36.vision.gturbo")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
 
-        let textData = try Data(contentsOf: Self.textModel.appendingPathComponent("manifest.json"))
+        let textData = try Data(contentsOf: textModel.appendingPathComponent("manifest.json"))
         let text = try GTurboManifestCodec.decode(textData)
         let textSHA = Sha256Verifier.hashData(textData)
-        let processorData = try processor ?? QwenVisionProcessorConfig.canonicalData()
+        let processorData = processor ?? QwenVisionProcessorConfig.canonicalData(for: pins)
         let processorSHA = Sha256Verifier.hashData(processorData)
 
-        var object = try QwenVisionPackPinsTests.fixture()
+        var object = try pins == .qwen4
+            ? QwenVisionPackPinsTests.qwen4Fixture() : QwenVisionPackPinsTests.fixture()
         object["compatibleTextSourceSnapshotHash"] = try #require(text.sourceSnapshotHash)
         object["compatibleTextManifestSha256"] = textSHA
         if processor != nil {
@@ -159,7 +199,7 @@ struct QwenVisionPackOpenTests {
         return (parent, root)
     }
 
-    private func openError(_ pack: URL, text: URL = textModel) -> Error? {
+    func openError(_ pack: URL, text: URL = textModel) -> Error? {
         do {
             let ctx = try MetalContext()
             _ = try QwenVisionPack.open(textModelURL: text, context: ctx, visionPackURL: pack)
@@ -176,6 +216,7 @@ struct QwenVisionPackOpenTests {
                                              visionPackURL: pack)
         #expect(opened.config == .qwen36)
         #expect(try opened.tensor("pos_embed.weight").bytes == 2_304 * 1_152 * 2)
+        #expect(opened.featureLayout == .qwen36)
     }
 
     /// Each companion passes the store's structural checks and fails only at
@@ -220,7 +261,7 @@ struct QwenVisionPackOpenTests {
                 Issue.record("\(other): \(String(describing: error))")
                 continue
             }
-            #expect(reason.contains("needs a Qwen 3.6 text model"), "\(other): \(reason)")
+            #expect(reason.contains("needs a Qwen 3.6 or Qwen4 text model"), "\(other): \(reason)")
         }
     }
 
@@ -237,5 +278,31 @@ struct QwenVisionPackOpenTests {
         #expect(throws: QwenVisionError.foreignFoldedWeight) {
             _ = try opened.foldedPatchWeight(using: encoder)
         }
+    }
+}
+
+/// The same for Qwen4. Needs only `scratch/qwen4.gturbo/manifest.json`, so
+/// it runs without Qwen 3.6 installed.
+@Suite(.enabled(if: QwenPackOpenInputs.qwen4TextModelExists))
+struct Qwen4VisionPackOpenTests {
+    /// The Qwen4 companion opens beside the Qwen4 text model, under its own
+    /// tensor names, and hands out Qwen4 features; bound to the same text
+    /// model, the Qwen 3.6 one is refused by kind.
+    @Test func opensThePinnedQwen4Companion() throws {
+        let open = QwenVisionPackOpenTests()
+        let text = QwenPackOpenInputs.qwen4TextModel
+        let (parent, pack) = try open.companion(textModel: text, pins: .qwen4)
+        defer { try? FileManager.default.removeItem(at: parent) }
+        let opened = try QwenVisionPack.open(textModelURL: text, context: try MetalContext(), visionPackURL: pack)
+        #expect(opened.config == .qwen4)
+        #expect(opened.config != .qwen36)
+        #expect(opened.featureLayout == .qwen4)
+        #expect(try opened.tensor("pos_embed.weight").bytes == 2_304 * 1_152 * 2)
+
+        let (otherParent, other) = try open.companion(textModel: text)
+        defer { try? FileManager.default.removeItem(at: otherParent) }
+        #expect(open.openError(other, text: text) as? VisionPackError == .wrongModelFamily(
+            expected: GTurboVisionFormatV1.qwen4ArtifactKind,
+            actual: GTurboVisionFormatV1.qwen36ArtifactKind))
     }
 }

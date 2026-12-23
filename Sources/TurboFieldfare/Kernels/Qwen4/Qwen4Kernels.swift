@@ -238,7 +238,9 @@ final class Qwen4Kernels {
                             qNorm: MTLBuffer, qNormOffset: Int,
                             q: MTLBuffer, rawKeys: MTLBuffer,
                             heads: Int, headDim: Int, rotaryDim: Int, p0: Int,
+                            rowPositions: MTLBuffer,
                             theta: Float, eps: Float, rows: Int = 1) {
+        precondition(rowPositions.length >= 3 * rows * MemoryLayout<UInt32>.stride)
         precondition(heads <= Self.maxIndexerHeads && headDim <= Self.maxIndexerDim)
         precondition(rotaryDim % 2 == 0 && rotaryDim <= headDim)
         encoder.setComputePipelineState(indexerQuery)
@@ -252,17 +254,22 @@ final class Qwen4Kernels {
         Self.u32(encoder, p0, 7)
         Self.f32(encoder, theta, 8)
         Self.f32(encoder, eps, 9)
+        encoder.setBuffer(rowPositions, offset: 0, index: 10)
         encoder.dispatchThreadgroups(MTLSize(width: heads + 1, height: rows, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
     }
 
     /// Block keys `[block, headDim]` (FP16) for blocks `[firstBlock,
-    /// firstBlock + count)`, each pooled from `ratio` raw keys.
+    /// firstBlock + count)`, each pooled from `ratio` raw keys and rotated at
+    /// the (t, h, w) position of its first token (three `UInt32` per block
+    /// in `blockPositions`, from block 0).
     func encodeIndexerBlockKeys(encoder: MTLComputeCommandEncoder, rawKeys: MTLBuffer,
                                 kNorm: MTLBuffer, kNormOffset: Int, blockKeys: MTLBuffer,
                                 headDim: Int, ratio: Int, firstBlock: Int, count: Int,
+                                blockPositions: MTLBuffer,
                                 rotaryDim: Int, theta: Float, eps: Float) {
         guard count > 0 else { return }
+        precondition(blockPositions.length >= 3 * (firstBlock + count) * MemoryLayout<UInt32>.stride)
         precondition(headDim <= Self.maxIndexerDim)
         encoder.setComputePipelineState(indexerBlockKeys)
         encoder.setBuffer(rawKeys, offset: 0, index: 0)
@@ -274,6 +281,7 @@ final class Qwen4Kernels {
         Self.u32(encoder, rotaryDim, 6)
         Self.f32(encoder, theta, 7)
         Self.f32(encoder, eps, 8)
+        encoder.setBuffer(blockPositions, offset: 0, index: 9)
         encoder.dispatchThreadgroups(MTLSize(width: count, height: 1, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
     }

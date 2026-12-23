@@ -188,6 +188,21 @@ enum MultimodalTurnRecord {
 }
 
 enum MultimodalConversationKVRecovery {
+    /// Whether a failed run left a runner that cannot rewind unable to go on
+    /// from `positionBefore`, so that it needs a reset and a replay. The
+    /// cursor alone does not tell: a step that fails partway has already
+    /// written state without moving it, and the runner then refuses every
+    /// continuation until it is reset.
+    static func needsReplay(_ runner: any ContinuableLogitProducer, positionBefore: Int) -> Bool {
+        guard runner.continuationPosition == positionBefore else { return true }
+        do {
+            try runner.prepareForContinuation(expectedPosition: positionBefore)
+            return false
+        } catch {
+            return true
+        }
+    }
+
     static func restoreAfterFailure(
         positionBefore: Int,
         generationError: Error,
@@ -691,6 +706,10 @@ public actor MultimodalConversation {
             // intact under a rewindable tail. The staged turn stays pending, so
             // a successful rewind makes the turn retryable. Only a rewind past
             // the SWA ring slack fails, and only then is the lineage unusable.
+            if !canRewind, !kvAdvanced {
+                kvAdvanced = MultimodalConversationKVRecovery.needsReplay(
+                    runner, positionBefore: positionBefore)
+            }
             if kvAdvanced, !canRewind {
                 runner.reset()
                 promptSnapshot = nil
@@ -848,7 +867,7 @@ public actor MultimodalConversation {
                 reserve: ConversationGenerationReserve.tokens,
                 maxContext: maxContext)
         }
-        if model.config.family == .qwen36 {
+        if model.config.family == .qwen36 || model.config.family == .qwen4 {
             // Before the pack is asked for: a Qwen lineage whose image runs
             // outnumber its records would otherwise replay the unrecorded
             // ones as plain embeddings, or as text with no pack at all.
@@ -952,7 +971,7 @@ public actor MultimodalConversation {
     }
 
     /// What a stored image's record must say before its copy is encoded:
-    /// Qwen 3.6 positions the rows by the grid, so the record needs one that
+    /// the Qwen models position the rows by the grid, so the record needs one that
     /// fits its span, and the span must be one whole marker run as the
     /// template writes it. Other families carry no grid.
     static func checkReplaySpan(_ image: MultimodalReplayImage, tokenIDs: [Int32],
@@ -969,7 +988,7 @@ public actor MultimodalConversation {
             throw MultimodalConversationError.invalidReplayImage(
                 reason: "the stored image names a grid this model does not use")
         }
-        if layout == .qwen36 {
+        if layout == .qwen36 || layout == .qwen4 {
             guard range.lowerBound > 0, range.upperBound < tokenIDs.count,
                   tokenIDs[range.lowerBound - 1] == QwenMultimodalPromptRenderer.visionStartID,
                   tokenIDs[range.upperBound] == QwenMultimodalPromptRenderer.visionEndID,
@@ -999,7 +1018,7 @@ public actor MultimodalConversation {
     }
 
     /// What the encoded copy must give: the recorded token count and, for
-    /// Qwen 3.6, the recorded grid. The digest binds only the pixels, so a
+    /// the Qwen models, the recorded grid. The digest binds only the pixels, so a
     /// copy of the same bytes in another shape is caught here.
     static func checkReplayFeatures(_ features: VisionFeatures,
                                     of image: MultimodalReplayImage) throws {

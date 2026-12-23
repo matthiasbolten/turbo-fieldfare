@@ -258,10 +258,11 @@ import Testing
     private static let hd = 128, rot = 64, heads = 4, ratio = 4
     private static let theta: Float = 10_000_000, eps: Float = 1e-6
 
-    private static func rope(_ v: [Float], position: Int) -> [Float] {
+    /// Interleaved MRoPE: pair i turns by t, h, w for i mod 3 = 0, 1, 2.
+    private static func rope(_ v: [Float], position: [Int]) -> [Float] {
         var out = v
         for pair in 0..<(rot / 2) {
-            let angle = Float(position) * powf(theta, -Float(2 * pair) / Float(rot))
+            let angle = Float(position[pair % 3]) * powf(theta, -Float(2 * pair) / Float(rot))
             let (c, s) = (cosf(angle), sinf(angle))
             out[pair] = v[pair] * c - v[pair + rot / 2] * s
             out[pair + rot / 2] = v[pair] * s + v[pair + rot / 2] * c
@@ -274,9 +275,24 @@ import Testing
         return v.enumerated().map { $0.element * inv * w[$0.offset] }
     }
 
-    @Test func indexerQueryAndBlockKeys() throws {
+    /// Text positions (one value in all three axes, at the KV index and
+    /// behind an image at an offset), and image rows with a grid position of
+    /// their own; the raw keys go to their KV index in every case.
+    @Test(arguments: ["text", "text after an image", "image"])
+    func indexerQueryAndBlockKeys(layout: String) throws {
         let (hd, heads, ratio) = (Self.hd, Self.heads, Self.ratio)
         let rows = 3, p0 = 9, positions = 16
+        let thw: [[Int]] = (0..<positions).map { i in
+            switch layout {
+            case "text": [i, i, i]
+            case "text after an image": [i + 40, i + 40, i + 40]
+            default: [5, 5 + i / 4, 5 + i % 4 * 3]
+            }
+        }
+        func positionBuffer(_ rows: [[Int]]) -> MTLBuffer {
+            let values = rows.flatMap { $0 }.map { UInt32($0) }
+            return ctx.device.makeBuffer(bytes: values, length: values.count * 4, options: .storageModeShared)!
+        }
         var rng = SeededRandom(seed: 161)
         let qk = (0..<(rows * (heads + 1) * hd)).map { _ in Float.random(in: -2...2, using: &rng) }.map(halfRound)
         let wq = (0..<hd).map { _ in Float.random(in: 0.5...1.5, using: &rng) }.map(bf16Round)
@@ -288,18 +304,20 @@ import Testing
         run { enc in
             kernels.encodeIndexerQuery(encoder: enc, qk: halfBuffer(qk), qNorm: bf16Buffer(wq), qNormOffset: 0,
                                        q: q, rawKeys: rawBuf, heads: heads, headDim: hd, rotaryDim: Self.rot,
-                                       p0: p0, theta: Self.theta, eps: Self.eps, rows: rows)
+                                       p0: p0, rowPositions: positionBuffer(Array(thw[p0..<(p0 + rows)])),
+                                       theta: Self.theta, eps: Self.eps, rows: rows)
             enc.memoryBarrier(scope: .buffers)
             // Positions 9..11 complete block 2; blocks 0..2 are pooled here.
             kernels.encodeIndexerBlockKeys(encoder: enc, rawKeys: rawBuf, kNorm: bf16Buffer(wk), kNormOffset: 0,
                                            blockKeys: blockKeys, headDim: hd, ratio: ratio, firstBlock: 0,
-                                           count: 3, rotaryDim: Self.rot, theta: Self.theta, eps: Self.eps)
+                                           count: 3, blockPositions: positionBuffer([thw[0], thw[4], thw[8]]),
+                                           rotaryDim: Self.rot, theta: Self.theta, eps: Self.eps)
         }
         var wantQ: [Float] = []
         for r in 0..<rows {
             for h in 0..<heads {
                 let base = (r * (heads + 1) + h) * hd
-                wantQ += Self.rope(Self.rmsNorm(Array(qk[base..<(base + hd)]), wq), position: p0 + r)
+                wantQ += Self.rope(Self.rmsNorm(Array(qk[base..<(base + hd)]), wq), position: thw[p0 + r])
             }
             let keyBase = (r * (heads + 1) + heads) * hd
             raw.replaceSubrange(((p0 + r) * hd)..<((p0 + r + 1) * hd), with: qk[keyBase..<(keyBase + hd)])
@@ -312,7 +330,7 @@ import Testing
             let mean = (0..<hd).map { i in
                 halfRound((0..<ratio).reduce(Float(0)) { $0 + raw[(b * ratio + $1) * hd + i] } / Float(ratio))
             }
-            wantK += Self.rope(Self.rmsNorm(mean, wk), position: b * ratio).map(halfRound)
+            wantK += Self.rope(Self.rmsNorm(mean, wk), position: thw[b * ratio]).map(halfRound)
         }
         expectClose(readHalf(blockKeys, count: wantK.count), wantK, rel: 4e-3, abs: 2e-3)
     }

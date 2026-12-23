@@ -244,11 +244,11 @@ enum RepackPlanner {
         }
         // Names, data types and shapes as in the pinned revision, not only
         // their count and total size.
-        if kind == .qwen36 {
+        if let identity = kind.qwenIdentity {
             let layout = QwenVisionPackIdentity.layoutSHA256(of: tensors)
-            guard layout == QwenVisionPackIdentity.layoutSHA256 else {
+            guard layout == identity.layoutSHA256 else {
                 throw RepackError.configurationInvalid(
-                    detail: "Qwen 3.6 vision tensors differ from the pinned revision "
+                    detail: "\(identity.pins.displayName) vision tensors differ from the pinned revision "
                         + "(layout sha256 \(layout))")
             }
         }
@@ -306,14 +306,15 @@ enum RepackPlanner {
             return VisionExpectation(
                 selects: { $0.hasPrefix(inklingVisionPrefix) }, count: 422,
                 bytes: 636_512_256, key: inklingVisionExecutionKey)
-        case .qwen36:
-            // mlx-community/Qwen3.6-35B-A3B-4bit: the tower in BF16, in shard 1
-            // between text tensors.
+        case .qwen36, .qwen4:
+            // The tower in BF16: Qwen 3.6 in shard 1 between text tensors,
+            // Qwen4 (mlx-community/Qwen4-35B-A3B-4bit) in two shards.
+            let identity: QwenVisionPackIdentity = kind == .qwen36 ? .qwen36 : .qwen4
             return VisionExpectation(
-                selects: { $0.hasPrefix(QwenVisionPackIdentity.tensorPrefix) },
+                selects: { $0.hasPrefix(identity.pins.tensorPrefix) },
                 count: QwenVisionPackIdentity.tensorCount,
                 bytes: QwenVisionPackIdentity.sourceBytes,
-                key: QwenVisionPackIdentity.executionKey)
+                key: identity.executionKey)
         }
     }
 

@@ -41,27 +41,218 @@ import Testing
 
     // MARK: - Admission
 
-    /// ChatML takes image parts only with an open pack; without one the
-    /// request is refused as before. Qwen4 has no tower, so an open pack does
-    /// not admit its images either.
-    @Test func chatMLImagesNeedAnOpenPack() throws {
+    /// Both Qwen dialects take image parts only with an open pack; without
+    /// one the request is refused as before.
+    @Test(arguments: [ChatDialect.chatml, .qwen4])
+    func imagesNeedAnOpenPack(dialect: ChatDialect) throws {
         let request = try Self.decode(Self.user([Self.imagePart(Self.imageA), Self.textPart("what")]))
         #expect(Self.code {
-            _ = try OpenAIRequestValidator.validate(request, modelID: "m", dialect: .chatml)
+            _ = try OpenAIRequestValidator.validate(request, modelID: "m", dialect: dialect)
         } == "vision_unavailable")
-        for ready in [false, true] {
-            #expect(Self.code {
-                _ = try OpenAIRequestValidator.validate(
-                    request, modelID: "m", dialect: .qwen4, imagesReady: ready)
-            } == "vision_unavailable", "ready: \(ready)")
-        }
         let accepted = try OpenAIRequestValidator.validate(
-            request, modelID: "m", dialect: .chatml, imagesReady: true)
+            request, modelID: "m", dialect: dialect, imagesReady: true)
         #expect(accepted.multimodalMessages?.count == 1)
         #expect(accepted.imageFiles.count == 1)
         #expect(accepted.imageIdentities.count == 1)
         #expect(accepted.imageIdentities[0].count == 1)
         #expect(accepted.imageIdentities[0][0].hasPrefix("0:"))
+    }
+
+    /// Admission counts the prompt that will run. Both estimates from the
+    /// flattened text would admit a prompt that does not fit: Qwen 3.6's
+    /// template trims it but not the spaces before an image, and "t" and "h"
+    /// are one token when no image stands between them.
+    @Test(arguments: [ChatDialect.chatml, .qwen4])
+    func admissionCountsTheExactPrompt(dialect: ChatDialect) async throws {
+        let base = try await Self.chatML()
+        let tokenizer = dialect == .qwen4 ? base.adapted(to: .qwen4) : base
+        let request = try OpenAIRequestValidator.validate(
+            Self.decode(Self.user(dialect == .chatml
+                ? [Self.textPart("what          "), Self.imagePart(Self.imageA)]
+                : [Self.textPart("t"), Self.imagePart(Self.imageA), Self.textPart("h")])),
+            modelID: "m", dialect: dialect, imagesReady: true)
+        let soft = request.imageFiles.mapValues { _ in 64 }
+        let exact = try QwenMultimodalPromptRenderer.tokens(
+            messages: try #require(request.multimodalMessages), imageTokenCounts: soft,
+            tokenizer: tokenizer, reasoningEffort: request.reasoningEffort).tokenIDs.count
+        let layout: VisionFeatureLayout = dialect == .qwen4 ? .qwen4 : .qwen36
+        func admit(_ maxContext: Int) -> String? {
+            Self.code {
+                try ServerImageTokenBudget.requireFit(request, softTokens: soft, tokenizer: tokenizer,
+                                                      maxContext: maxContext, layout: layout)
+            }
+        }
+        #expect(admit(exact) == "context_length_exceeded")
+        #expect(admit(exact + 1) == nil)
+        let flattened = try ServerModelSession.renderPrompt(
+            request, tokenizer: tokenizer, maxContext: 4_096).count
+        #expect(flattened + 64 + 2 < exact)
+    }
+
+    /// Tools and the reasoning level lengthen the prompt, so admission has to
+    /// count them.
+    @Test func admissionCountsToolsAndReasoning() async throws {
+        let tokenizer = try await Self.chatML().adapted(to: .qwen4)
+        let id = UUID()
+        let image = MultimodalMessage(role: .user, content: [.image(id: id), .text("what")])
+        let tool = GFTokenizer.FunctionDefinition(name: "look", description: "Looks.", parameters: .object([:]))
+        func admits(tools: [GFTokenizer.FunctionDefinition], effort: ReasoningEffort, _ maxContext: Int) -> Bool {
+            let request = ValidatedChatRequest(
+                messages: [.init(role: .user, content: "what")], multimodalMessages: [image],
+                imageIdentities: [["0:a"]], tools: tools, stream: false,
+                includeUsage: false, generationConfig: GenerationConfig(maxNewTokens: 16, temperature: 0),
+                maximumCompletionTokens: 16, reasoningEffort: effort)
+            return Self.code {
+                try ServerImageTokenBudget.requireFit(request, softTokens: [id: 64], tokenizer: tokenizer,
+                                                      maxContext: maxContext, layout: .qwen4)
+            } == nil
+        }
+        var lengths: Set<Int> = []
+        for (tools, effort) in [([], .low), ([], .xhigh), ([tool], .low)]
+            as [([GFTokenizer.FunctionDefinition], ReasoningEffort)] {
+            let exact = try QwenMultimodalPromptRenderer.tokens(
+                messages: [image], imageTokenCounts: [id: 64], tokenizer: tokenizer,
+                tools: tools, reasoningEffort: effort).tokenIDs.count
+            lengths.insert(exact)
+            #expect(!admits(tools: tools, effort: effort, exact))
+            #expect(admits(tools: tools, effort: effort, exact + 1))
+        }
+        #expect(lengths.count == 3)
+    }
+
+    /// Messages the chat template refuses are a client error, with and
+    /// without tools; other tokenizer errors stay the server's.
+    @Test func whatTheTemplateRefusesIsAClientError() async throws {
+        let tokenizer = try await Self.chatML()
+        let tool = GFTokenizer.FunctionDefinition(name: "look", description: nil, parameters: .object([:]))
+        let system = GFTokenizer.Message(role: .system, content: "a")
+        let user = GFTokenizer.Message(role: .user, content: "b")
+        for (messages, tools) in [([system, system, user], []), ([system, system, user], [tool]),
+                                  ([system], [tool]), ([.init(role: .developer, content: "a"), user], [])]
+            as [([GFTokenizer.Message], [GFTokenizer.FunctionDefinition])] {
+            do {
+                _ = try ServerModelSession.renderPrompt(
+                    request(messages, messages.map { _ in [] }, tools: tools), tokenizer: tokenizer, maxContext: 4_096)
+                Issue.record("accepted \(messages.map(\.role))")
+            } catch let error as GFTokenizerError {
+                let client = try #require(ServerModelSession.clientError(for: error))
+                #expect(Self.code { throw client } == "invalid_message")
+            }
+        }
+        #expect(ServerModelSession.clientError(for: .missingToolTemplate) == nil)
+    }
+
+    /// A prompt the renderer refuses is refused at admission, unless the
+    /// cached conversation goes on without rendering it. The new turn must
+    /// not hold the refused text, and the continuation has to fit.
+    @Test func onlyACachedContinuationOutlivesARefusal() async throws {
+        let tokenizer = try await Self.chatML()
+        let marker = QwenMultimodalPromptRenderer.placeholder
+        let first = request([.init(role: .user, content: marker)], [["0:a"]])
+        let (cache, kv) = try publishedImageTurn(tokenizer, request: first)
+        func next(_ text: String, _ identities: [String] = []) -> ValidatedChatRequest {
+            request(first.messages + [.init(role: .assistant, content: "a cat"), .init(role: .user, content: text)],
+                    [["0:a"], [], identities])
+        }
+        func goesOn(_ request: ValidatedChatRequest, _ cache: ServerPromptCache, _ tokenizer: GFTokenizer,
+                    _ maxContext: Int = 4_096) -> Bool {
+            ServerModelSession.continuesCache(request, cache: cache, domain: domain, tokenizer: tokenizer,
+                                              maxContext: maxContext)
+        }
+        #expect(goesOn(next("and?"), cache, tokenizer))
+        #expect(goesOn(next("and?", ["4:b"]), cache, tokenizer))
+        #expect(!goesOn(next(marker), cache, tokenizer))
+        #expect(!goesOn(next("and?"), ServerPromptCache(), tokenizer))
+        #expect(!goesOn(next("and?"), cache, tokenizer, kv.count + 1))
+        #expect(!goesOn(next("and?"), cache, tokenizer.adapted(to: .qwen4)))
+
+        let id = UUID()
+        let refused = ValidatedChatRequest(
+            messages: [.init(role: .user, content: marker)],
+            multimodalMessages: [MultimodalMessage(role: .user, content: [.image(id: id), .text(marker)])],
+            imageIdentities: [["0:a"]], tools: [], stream: false, includeUsage: false,
+            generationConfig: GenerationConfig(maxNewTokens: 16, temperature: 0), maximumCompletionTokens: 16)
+        func admit(_ continues: Bool) -> String? {
+            Self.code {
+                try ServerImageTokenBudget.requireFit(refused, softTokens: [id: 64], tokenizer: tokenizer,
+                                                      maxContext: 4_096, layout: .qwen36, continuesCache: { continues })
+            }
+        }
+        #expect(admit(false) == "invalid_message")
+        #expect(admit(true) == nil)
+    }
+
+    /// A cached continuation that no longer fits is a miss, so the shorter
+    /// fresh render that was admitted can run.
+    @Test func aContinuationThatDoesNotFitIsAMiss() {
+        let hit = ServerPromptCacheMatch.hit(effectivePromptIDs: [1, 2, 3], cachedPromptTokens: 2)
+        #expect(hit.fitting(maxContext: 4) == hit)
+        #expect(hit.fitting(maxContext: 3) == .miss(.continuationExceedsContext))
+        #expect(ServerPromptCacheMatch.renderThenResume(cachedPromptTokens: 9).fitting(maxContext: 3)
+                == .renderThenResume(cachedPromptTokens: 9))
+        #expect(ServerModelSession.leavesOnlyAFullRender(ServerModelSession.ContinuationExceedsContext()))
+    }
+
+    /// The thinking a client sends back reaches Qwen4's image prompt, whose
+    /// template renders it; the Qwen 3.6 one has no place for it.
+    @Test func thinkingReachesTheQwen4ImagePrompt() throws {
+        let request = try Self.decode(Self.user([Self.imagePart(Self.imageA)])
+            + #",{"role":"assistant","content":"a cat","reasoning_content":"fur"},{"role":"user","content":"and?"}"#)
+        func reasoning(_ dialect: ChatDialect) throws -> [String?] {
+            try #require(try OpenAIRequestValidator.validate(
+                request, modelID: "m", dialect: dialect, imagesReady: true).multimodalMessages).map(\.reasoning)
+        }
+        #expect(try reasoning(.qwen4) == [nil, "fur", nil])
+        #expect(try reasoning(.chatml) == [nil, nil, nil])
+    }
+
+    /// Two requests of one Qwen4 image chat as the session lays them out:
+    /// the second prompt starts with the first, so its snapshot is restored
+    /// for the same image and refused for another of the same size. The KV
+    /// itself holds the thinking and is not a prefix.
+    @Test func aQwen4ImageChatResumesFromItsPrompt() async throws {
+        let tokenizer = try await Self.chatML().adapted(to: .qwen4)
+        func layout(_ json: String) throws -> (ValidatedChatRequest, QwenMultimodalPromptRenderer.Tokens) {
+            let request = try OpenAIRequestValidator.validate(
+                Self.decode(json), modelID: "m", dialect: .qwen4, imagesReady: true)
+            let messages = try #require(request.multimodalMessages)
+            let ids = messages.flatMap(\.content).compactMap { part -> UUID? in
+                if case .image(let id) = part { id } else { nil }
+            }
+            return (request, try QwenMultimodalPromptRenderer.tokens(
+                messages: messages, imageTokenCounts: Dictionary(uniqueKeysWithValues: ids.map { ($0, 6) }),
+                tokenizer: tokenizer, reasoningEffort: request.reasoningEffort))
+        }
+        let tail = #",{"role":"assistant","content":"a cat"},{"role":"user","content":"and?"}"#
+        let opening = Self.user([Self.imagePart(Self.imageA), Self.textPart("what")])
+        let (first, prompt) = try layout(opening)
+        let kv = prompt.tokenIDs + tokenizer.encode("fur</think>a cat", addBOS: false)
+        let snapshot = RawPromptSnapshot(state: PromptStateSnapshot(position: prompt.tokenIDs.count),
+                                         promptTokenIDs: prompt.tokenIDs)
+        var cache = ServerPromptCache()
+        #expect(cache.publish(
+            domain: domain, request: first, content: "a cat", calls: [],
+            result: RawDecodeResult(
+                prefillTokens: prompt.tokenIDs.count, cachedPromptTokens: 0,
+                computedPrefillTokens: prompt.tokenIDs.count, prefillSeconds: 0, newTokens: 3,
+                decodeSeconds: 0, reason: .endOfTurn, kvPosition: kv.count, kvBackedTokenIDs: kv,
+                uncommittedBoundaryTokenIDs: [tokenizer.endOfTurnID],
+                promptSnapshot: snapshot)) == .published)
+
+        let (again, next) = try layout(opening + tail)
+        let match = cache.matchImagePrefix(domain: domain, request: again, promptIDs: next.tokenIDs,
+                                           imageRanges: next.imageRanges)
+        guard case .restore(let effective, let restored) = match else {
+            Issue.record("the follow-up did not resume from the prompt: \(match)")
+            return
+        }
+        #expect(effective == next.tokenIDs)
+        #expect(restored.state.position == prompt.tokenIDs.count)
+        let (swapped, same) = try layout(
+            Self.user([Self.imagePart(Self.imageB), Self.textPart("what")]) + tail)
+        #expect(same.tokenIDs == next.tokenIDs)
+        #expect(cache.matchImagePrefix(domain: domain, request: swapped, promptIDs: same.tokenIDs,
+                                       imageRanges: same.imageRanges).missReason == .imagesDiverged)
     }
 
     /// Images stay user-message content even with an open pack: a tool
@@ -275,6 +466,7 @@ import Testing
         #expect(Self.code { try prepared([image, Self.textPart("a cat?")], .chatml) } == nil)
         #expect(Self.code { try prepared([marker], .chatml) } == nil)
         #expect(Self.code { try prepared([image, marker], .gemma) } == nil)
+        #expect(Self.code { try prepared([image, marker], .qwen4) } == nil)
     }
 
     /// The history's image must be the same image at the same place: the

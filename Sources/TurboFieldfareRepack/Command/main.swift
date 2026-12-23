@@ -34,7 +34,7 @@ authentication. A cancelled or interrupted download can be continued with
 checkpoint metadata and reports download size, installed size, expert
 formats, and free space without writing a model.
 
-The optional image companion pack (Gemma 4, Inkling 2 and Qwen 3.6) installs beside an
+The optional image companion pack (Gemma 4, Inkling 2, Qwen 3.6 and Qwen4) installs beside an
 existing text model and is bound to it; the text model decides which
 checkpoint it comes from. --vision-source builds it from a local copy of that
 pinned checkpoint instead of downloading. Without the pack the text runtime is

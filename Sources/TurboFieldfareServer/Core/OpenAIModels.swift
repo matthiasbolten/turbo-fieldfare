@@ -866,7 +866,7 @@ public enum OpenAIRequestValidator {
                                           "messages", "unsupported_content")
                         }
                         guard dialect == .gemma || dialect == .inkling
-                                || (dialect == .chatml && imagesReady) else {
+                                || ((dialect == .chatml || dialect == .qwen4) && imagesReady) else {
                             throw invalid("the loaded model does not support images",
                                           "messages", "vision_unavailable")
                         }
@@ -968,14 +968,15 @@ public enum OpenAIRequestValidator {
                 throw invalid("message content is required",
                               "messages", "invalid_message")
             }
+            let reasoning = role == .assistant && dialect == .qwen4
+                ? try message.reasoningText() : nil
             result.append(GFTokenizer.Message(role: role,
                                               content: content,
                                               toolCalls: calls,
                                               toolCallID: message.toolCallID,
                                               name: message.name,
                                               textParts: message.content?.textParts(),
-                                              reasoning: role == .assistant && dialect == .qwen4
-                                                ? try message.reasoningText() : nil))
+                                              reasoning: reasoning))
             if orderedContent.isEmpty, let content {
                 orderedContent = [.text(content)]
             }
@@ -994,7 +995,8 @@ public enum OpenAIRequestValidator {
                 content: orderedContent,
                 toolCalls: calls,
                 toolCallID: message.toolCallID,
-                name: message.name))
+                name: message.name,
+                reasoning: reasoning))
             imageIdentities.append(messageIdentities)
             messageIdentities = []
         }

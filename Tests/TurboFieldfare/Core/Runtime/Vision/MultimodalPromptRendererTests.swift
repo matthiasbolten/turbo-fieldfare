@@ -41,6 +41,19 @@ import Testing
             tokenizer: tokenizer)
 
         #expect(input.imageSpans.map(\.features.tokenCount) == [2, 3])
+        #expect(try MultimodalPrompt.tokenCount(
+            messages: [MultimodalMessage(
+                role: .user,
+                content: [
+                    .text("before"), .image(id: firstID),
+                    .text("between"), .image(id: secondID), .text("after"),
+                ])],
+            imageTokenCounts: [firstID: 2, secondID: 3], tokenizer: tokenizer) == input.effectiveTokenIDs.count)
+        #expect(throws: MultimodalPromptRendererError.self) {
+            _ = try MultimodalPrompt.tokenCount(
+                messages: [MultimodalMessage(role: .user, content: [.image(id: firstID)])],
+                imageTokenCounts: [firstID: .max], tokenizer: tokenizer)
+        }
         // Reopening a stored chat finds its pictures by this frame alone.
         #expect(MultimodalPromptRenderer.imageRuns(in: input.effectiveTokenIDs)
                 == input.imageSpans.map(\.tokenRange))

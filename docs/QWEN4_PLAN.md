@@ -9,7 +9,7 @@ Status: Phasen 0–3 sind erledigt (2026-12-08), Phasen 4 bis 6 am 2026-12-09
 | Thema | Vorschlag |
 | --- | --- |
 | Quelle | `mlx-community/Qwen4-35B-A3B-4bit-text`, Revision `a273992c21ffb7ce7fdfd67c360a6497d5bb364f`, SHA-256 des Index `189aef351de2337359ca5f46db86de309162ced960caa1d306a557ce14d20ac2` |
-| Umfang | Nur Text. Das Pack enthält weder Vision-Tower noch MTP-Layer. Spekulatives Dekodieren mit MTP oder DFlash ist nicht Teil des Plans |
+| Umfang | Nur Text; Bilder folgten in [QWEN4_VISION_PLAN.md](QWEN4_VISION_PLAN.md). Das Pack enthält weder Vision-Tower noch MTP-Layer. Spekulatives Dekodieren mit MTP oder DFlash ist nicht Teil des Plans |
 | Familie | Neuer Wert `qwen4` in `manifest.json -> arch.family`. CLI und Server bleiben unverändert (`--model <Verzeichnis>`) |
 | Mac-App | Ein weiterer Descriptor `qwen4` im vorhandenen Modell-Picker |
 | Numerik-Referenz | Transformers `models/qwen4_moe` (PR #51678, gemergt am 2026-12-03, Merge-Commit `e5f7ee3`); es erbt von `qwen4_exp` |

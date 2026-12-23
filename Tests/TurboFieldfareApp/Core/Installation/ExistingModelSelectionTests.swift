@@ -67,7 +67,7 @@ import TurboFieldfare
     }
 
     @MainActor @Test(arguments: [ModelFamily.gemma4, .qwen36, .inkling2, .qwen4])
-    func gemmaInklingAndQwen36AreOfferedAVisionPack(family: ModelFamily) throws {
+    func everyFamilyIsOfferedAVisionPack(family: ModelFamily) throws {
         let root = try root()
         defer { try? FileManager.default.removeItem(at: root) }
         let text = try fixture(in: root, name: "model")
@@ -79,15 +79,10 @@ import TurboFieldfare
         try JSONSerialization.data(withJSONObject: json).write(to: manifest)
         #expect(try ManifestReader.peekFamily(directoryURL: text) == family)
         let candidate = try #require(ExistingModelSelection.inspect(root).candidates.first)
-        let hasPack = family == .gemma4 || family == .inkling2 || family == .qwen36
-        #expect(candidate.supportsImages == hasPack)
-        // Every family with a pack takes images now, Qwen 3.6 included.
-        #expect(candidate.imageInputAvailable == hasPack)
-        #expect(candidate.visionSummary.contains("no matching vision pack") == hasPack)
+        #expect(candidate.supportsImages)
+        #expect(candidate.imageInputAvailable)
+        #expect(candidate.visionSummary.contains("no matching vision pack"))
         #expect(!candidate.visionSummary.contains("later version"))
-        if !hasPack {
-            #expect(candidate.visionSummary.contains("Gemma 4, Inkling 2 and Qwen 3.6"))
-        }
     }
 
     @MainActor @Test func brokenAliasDoesNotHideAValidSiblingModel() throws {

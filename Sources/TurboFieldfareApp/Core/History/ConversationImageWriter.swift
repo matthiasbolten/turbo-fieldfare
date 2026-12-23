@@ -75,14 +75,14 @@ public struct ConversationImageWriter: Sendable {
                 .preprocess(fileURL: attachment.fileURL)
             modelInput = image.modelInput
             softTokens = image.geometry.tokenCount
-        case .qwen36:
+        case .qwen36, .qwen4:
             // The CPU resize. The stored copy is opaque sRGB at the model
             // size; its width and height give the grid on replay.
             let image = try QwenImagePreprocessor(device: device)
                 .preprocess(fileURL: attachment.fileURL)
             modelInput = image.modelInput
             softTokens = image.geometry.tokenCount
-        case .gemma4, .qwen4:
+        case .gemma4:
             let preprocessor = Gemma4ImagePreprocessor(device: device)
             let plan = try preprocessor.plan(fileURL: attachment.fileURL)
             let output = try preprocessor.preprocess(plan, capturingModelInput: true)

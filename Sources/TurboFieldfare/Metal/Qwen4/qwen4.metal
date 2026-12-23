@@ -59,6 +59,14 @@ static inline float2 qwen4_rope_pair(float x0, float x1, uint pair, uint rotary_
     return float2(x0 * c - x1 * s, x0 * s + x1 * c);
 }
 
+// Which of a token's (t, h, w) positions frequency pair `pair` rotates by:
+// interleaved MRoPE, as `prefill_rope_mrope_neox_subdim_block`. A text token
+// has the same value in all three.
+static inline uint qwen4_mrope_axis(uint pair) {
+    const uint residue = pair % 3u;
+    return residue == 1u ? 1u : (residue == 2u ? 2u : 0u);
+}
+
 // ---------------------------------------------------------------------------
 // Grouped RMSNorm: out[r, g*D + i] = x * rsqrt(mean_group(x^2) + eps) * w[g*D + i].
 // One threadgroup per (group, row). x rows start at r * x_stride (elements).
@@ -336,6 +344,7 @@ kernel void qwen4_indexer_query(
     constant uint& p0 [[buffer(7)]],
     constant float& theta [[buffer(8)]],
     constant float& eps [[buffer(9)]],
+    device const uint* row_positions [[buffer(10)]],
     uint2 tg [[threadgroup_position_in_grid]],
     uint2 tid2 [[thread_position_in_threadgroup]],
     uint2 tgs2 [[threads_per_threadgroup]],
@@ -361,7 +370,7 @@ kernel void qwen4_indexer_query(
     for (uint i = tid; i < hd; i += tgs) {
         if (i < half_rot) {
             const float2 v = qwen4_rope_pair(normed[i], normed[i + half_rot], i, rotary_dim,
-                                             float(p0 + r), theta);
+                                             float(row_positions[3u * r + qwen4_mrope_axis(i)]), theta);
             out[i] = v.x;
             out[i + half_rot] = v.y;
         } else if (i >= rotary_dim) {
@@ -372,7 +381,9 @@ kernel void qwen4_indexer_query(
 
 // Block keys for blocks [b0, b0 + count): mean of the block's `ratio` raw
 // keys (FP32 mean, rounded to FP16 like the reference's cast back), RMSNorm
-// with w_k, RoPE at the block's first position. One threadgroup per block.
+// with w_k, RoPE at the (t, h, w) position of the block's first token
+// (`block_positions`, three per block from block 0). One threadgroup per
+// block.
 kernel void qwen4_indexer_block_keys(
     device const half* raw_keys [[buffer(0)]],
     device const bfloat* w_k [[buffer(1)]],
@@ -383,6 +394,7 @@ kernel void qwen4_indexer_block_keys(
     constant uint& rotary_dim [[buffer(6)]],
     constant float& theta [[buffer(7)]],
     constant float& eps [[buffer(8)]],
+    device const uint* block_positions [[buffer(9)]],
     uint tgi [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint tgs [[threads_per_threadgroup]],
@@ -409,7 +421,7 @@ kernel void qwen4_indexer_block_keys(
     for (uint i = tid; i < hd; i += tgs) {
         if (i < half_rot) {
             const float2 v = qwen4_rope_pair(normed[i], normed[i + half_rot], i, rotary_dim,
-                                             float(start), theta);
+                                             float(block_positions[3u * b + qwen4_mrope_axis(i)]), theta);
             out[i] = half(v.x);
             out[i + half_rot] = half(v.y);
         } else if (i >= rotary_dim) {

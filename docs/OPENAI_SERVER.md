@@ -275,8 +275,7 @@ tool arguments back in another order than the model wrote them; a matched
 stop string also rules out the KV. If the KV does not fit, the server can
 return to the model state it saved at the end of the previous prompt, before
 the first generated token. That requires the new request to repeat the
-previous prompt exactly (same tools, reasoning level, messages and, for
-Inkling, images) and to add the assistant answer and a new message; the server
+previous prompt exactly (same tools, reasoning level, messages and images) and to add the assistant answer and a new message; the server
 then prefills only the new part. A saved prompt stays reusable however the
 previous turn ended, including tool calls, length cutoffs and stop strings.
 Otherwise the server prefills the whole request. The log reports
@@ -340,9 +339,8 @@ prompt text, tool arguments, headers, or request bodies.
 
 ## Images
 
-Gemma 4, Qwen 3.6 and Inkling 2 Mini accept images when their companion pack is
-installed; Qwen4 refuses them with `vision_unavailable`, and so does Qwen 3.6
-without an open pack.
+Every supported model accepts images when its companion pack is installed.
+Without an open pack Qwen 3.6 and Qwen4 refuse them with `vision_unavailable`.
 
 `messages[].content` accepts `image_url` parts in user messages. An
 `image_url` on any other role returns HTTP 400. The URL must be a data URL,
@@ -352,7 +350,7 @@ Image bytes go to disk as the request body arrives, so a large upload does not
 sit in memory. Before any pixel is decoded, the server works out how many
 tokens the images will occupy and rejects the request if they do not fit the
 context. An image costs at most 280 tokens on Gemma 4 and at most 1,024 on
-Qwen 3.6 and Inkling 2, plus its marker tokens. Bodies and images over their limits return
+Qwen 3.6, Qwen4 and Inkling 2, plus its marker tokens. Bodies and images over their limits return
 HTTP 413.
 
 The prompt cache keeps reusing the conversation's KV across image turns. It
@@ -361,15 +359,15 @@ bytes of its message's text before it, so a different picture with identical
 text, the same pictures in another order, or an image moved within its message
 starts a fresh prefill instead of resuming. On Qwen 3.6 a text follow-up
 resumes on the KV without encoding any image again; a tool result after an
-image turn prefills in full. On Inkling only the images after the reused
-prefix, the previous prompt, are encoded again.
+image turn prefills in full. On Inkling and Qwen4 only the images after the
+reused prefix, the previous prompt, are encoded again.
 
 A content part is either text or an image; one that carries both is refused
 with HTTP 400. A data URL written as ordinary text, or inside a tool schema,
 stays text and is never read as an image. On Qwen 3.6 a conversation with
 images must not contain the model's own vision markers, such as
 `<|image_pad|>`, as text; that is HTTP 400 as well, also for a streamed
-request.
+request. Qwen4 keeps such text as ordinary text.
 
 `GET /v1/models` reports `capabilities` as `["text", "image"]` when a valid
 companion pack is loaded and `["text"]` otherwise. The server rechecks the
