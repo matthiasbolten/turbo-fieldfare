@@ -2019,14 +2019,40 @@ import TurboFieldfare
                 "the failed restore left a fast path to a KV that no longer exists")
     }
 
+    /// The service keeps a chat's images for a replay. Nothing else may come
+    /// that would free them, when only the local server is used from now on.
+    @MainActor
+    @Test func newChatEndsTheOldOneInTheServiceAtOnce() async throws {
+        let client = FakeInferenceClient(eventDelay: .milliseconds(1))
+        let (model, root) = try await readyModel(client)
+        defer { try? FileManager.default.removeItem(at: root) }
+        model.newChat()
+        #expect(client.endedConversations == 0, "none was open")
+        model.promptText = "first"
+        model.send()
+        try await finish(model)
+        model.newChat()
+        #expect(client.endedConversations == 1)
+        model.newChat()
+        #expect(client.endedConversations == 1)
+        model.promptText = "second"
+        model.send()
+        try await finish(model)
+        #expect(model.error == nil)
+        #expect(client.gateRejections.isEmpty)
+    }
+
     /// An HTTP request can keep a message to a saved chat waiting for long. The
     /// user can take it back, and the chat the model holds is not lost by it.
     ///
     /// `tooLate`: the replay begins at the moment of the stop and goes through.
     /// Then the saved chat is the live one, but its message must not run.
+    /// `early`: the stop comes before the client knows the restore.
+    enum StopMoment: CaseIterable { case early, waiting, tooLate }
     @MainActor
-    @Test(arguments: [false, true])
-    func aMessageWaitingBehindAServerRequestCanBeTakenBack(tooLate: Bool) async throws {
+    @Test(arguments: StopMoment.allCases)
+    func aMessageWaitingBehindAServerRequestCanBeTakenBack(moment: StopMoment) async throws {
+        let tooLate = moment == .tooLate
         let client = FakeInferenceClient(eventDelay: .milliseconds(1))
         let (model, root) = try await readyModel(client)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -2043,10 +2069,17 @@ import TurboFieldfare
         model.openConversation(id: saved)
         try await waitUntil { await model.screen.document?.id == saved }
 
-        client.setRestoreMustWait(true, canBeWithdrawn: !tooLate)
+        client.setRestoreIsUnregistered(moment == .early)
+        client.setRestoreMustWait(moment != .early, canBeWithdrawn: !tooLate)
         model.promptText = "second"
         model.send()
-        try await waitUntil { client.isRestoreWaiting }
+        if moment == .early {
+            // On screen, and past the last check on this side.
+            try await waitUntil { await model.screen.isReplaying }
+            try await Task.sleep(for: .milliseconds(100))
+        } else {
+            try await waitUntil { client.isRestoreWaiting }
+        }
         #expect(!model.canCancel, "without a request in the way the replay runs")
         #expect(!model.showsStopControl)
         model.serverActivity = AppServerActivity(isGenerating: true, queued: 0)
@@ -2055,6 +2088,7 @@ import TurboFieldfare
         model.cancel()
         #expect(!model.canCancel)
         if tooLate { client.setRestoreMustWait(false) }
+        client.setRestoreIsUnregistered(false)
         try await waitUntil { await !model.isTurnInFlight }
 
         #expect(model.promptText == "second")

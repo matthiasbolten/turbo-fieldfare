@@ -220,6 +220,14 @@ public final class AppModel {
     private var sendTask: Task<Void, Never>?
     var serverTask: Task<Void, Never>?
     var serverGeneration: UInt64 = 0
+    /// A start was sent and no stop was confirmed since. `loadState` does not
+    /// answer that: it is this window's view of the model, and the port must be
+    /// closed whatever it says.
+    var serverMayBeOpen = false
+    /// The service went away during a send, which may have ended well just
+    /// before and then has nothing to report itself.
+    var pendingServiceLoss: AppInferenceError?
+    let replayStop = ReplayStopFlag()
     private var loadTask: Task<Void, Never>?
     private var installTask: Task<Void, Never>?
     private var visionInstallTask: Task<Void, Never>?
@@ -1678,10 +1686,13 @@ public final class AppModel {
             config: activeArchitecture,
             maxContext: maxContext,
             hostMemoryBytes: hostMemoryBytes, expertCacheSlots: runtimeOptions.expertCacheSlots) {
-            loadState = .failed(.modelLoadFailed(
+            let refusal = AppInferenceError.modelLoadFailed(
                 ContextAdmission.needDescription(config: activeArchitecture,
                                                  maxContext: maxContext,
-                                                 hostMemoryBytes: hostMemoryBytes, expertCacheSlots: runtimeOptions.expertCacheSlots)))
+                                                 hostMemoryBytes: hostMemoryBytes, expertCacheSlots: runtimeOptions.expertCacheSlots))
+            // The model that is loaded was not touched. It goes on, with its
+            // server, and only the reload is refused.
+            if loadState.isReady { error = refusal } else { loadState = .failed(refusal) }
             return
         }
         let forceLogitsHead = currentForceLogitsHead
@@ -2708,8 +2719,12 @@ public final class AppModel {
         error = nil
         // Only the intent is recorded here; the next turn opens the new lineage
         // on the inference side. Resetting eagerly as well raced that opening
-        // and sent two resets for one new chat, and it buys nothing: the KV
-        // allocation is fixed, so an unsent new chat holds no extra memory.
+        // and sent two resets for one new chat. The old conversation ends now,
+        // though: its images stay in memory as long as it does, and with only
+        // the local server in use no next turn would come.
+        if serviceEpoch != nil, loadState.isReady {
+            (client as? AppModelLifecycleClient)?.endConversation()
+        }
         serviceEpoch = nil
     }
 
@@ -2807,6 +2822,7 @@ public final class AppModel {
             guard let self else { return }
             await deliver(turn)
             sendTask = nil
+            applyPendingServiceLoss()
         }
     }
 
@@ -2891,6 +2907,7 @@ public final class AppModel {
             outputText = ""
             isDrawnAsTheLiveTurn = true
             isCancellationPending = false
+            replayStop.isSet = false
             let isReplayed = await replayIntoKV(id: replayID, restoring: held)
             let isStopped = isCancellationPending
             isCancellationPending = false
@@ -3130,6 +3147,8 @@ public final class AppModel {
     public func cancel() {
         guard canCancel else { return }
         isCancellationPending = true
+        // First, so that a restore not yet known to the client finds it.
+        replayStop.isSet = true
         client.cancel()
     }
 

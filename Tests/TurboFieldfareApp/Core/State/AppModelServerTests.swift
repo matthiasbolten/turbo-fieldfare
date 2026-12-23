@@ -50,8 +50,17 @@ private final class ServingClient: AppModelLifecycleClient, AppServerControlling
             onPrefillProgress: onPrefillProgress)
     }
     func unload() async { await lifecycle.unload() }
+    let turnHangs = Mutex(false)
     func generate(_ request: AppGenerationRequest) -> AsyncThrowingStream<AppInferenceEvent, Error> {
-        lifecycle.generate(request)
+        AsyncThrowingStream { continuation in
+            Task {
+                while turnHangs.withLock({ $0 }) { try? await Task.sleep(for: .milliseconds(5)) }
+                do {
+                    for try await event in lifecycle.generate(request) { continuation.yield(event) }
+                    continuation.finish()
+                } catch { continuation.finish(throwing: error) }
+            }
+        }
     }
     func cancel() {}
     func shutdownForTermination() {}
@@ -59,10 +68,11 @@ private final class ServingClient: AppModelLifecycleClient, AppServerControlling
 
 @MainActor
 @Suite struct AppModelServerTests {
-    private func makeModel(_ client: any AppInferenceClient, greedy: Bool = false) throws
-        -> (AppModel, URL) {
+    private func makeModel(_ client: any AppInferenceClient, greedy: Bool = false,
+                           hostMemoryBytes: UInt64 = 64 << 30) throws -> (AppModel, URL) {
         let directory = try makeCompleteModelInstall("server-state")
-        let model = AppModel(modelDirectory: directory, client: client)
+        let model = AppModel(modelDirectory: directory, client: client,
+                             hostMemoryBytes: hostMemoryBytes)
         if greedy { model.temperature = 0 }
         return (model, directory)
     }
@@ -185,6 +195,68 @@ private final class ServingClient: AppModelLifecycleClient, AppServerControlling
         #expect(!model.loadState.isReady)
         #expect(model.error != nil)
         client.startHangs.withLock { $0 = false }
+    }
+
+    /// The service never hears of a reload the app refuses itself, so model and
+    /// server go on, and the window must not say otherwise.
+    @Test func aRefusedReloadLeavesTheServerRunningAndStoppable() async throws {
+        let client = ServingClient()
+        let (model, directory) = try makeModel(client, hostMemoryBytes: 8 << 30)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        model.setServerEnabled(true)
+        model.loadModel()
+        await wait(model) { $0.serverState.endpoint != nil }
+        let context = model.maxContextTokens
+        model.setMaxContextTokens(262_144)
+        try #require(model.canReloadModel)
+        model.reloadModel()
+        #expect(model.error != nil)
+        #expect(model.loadState.isReady)
+        #expect(model.serverState.endpoint != nil)
+        #expect(client.lifecycle.ensureLoadedCallCount() == 1)
+        model.setServerEnabled(false)
+        await wait(model) { $0.serverState == .off }
+        #expect(client.calls.withLock { $0.last } == "stop")
+        model.setMaxContextTokens(context)
+        #expect(!model.hasStaleLoadedRuntime)
+    }
+
+    /// Whatever the window thinks of the model: a server that was started and
+    /// not seen to end is told to.
+    @Test func switchingOffReachesTheServiceWithoutAReadyModel() async throws {
+        let client = ServingClient()
+        let (model, directory) = try makeModel(client)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        model.setServerEnabled(true)
+        model.loadModel()
+        await wait(model) { $0.serverState.endpoint != nil }
+        model.loadState = .failed(.modelLoadFailed("only here"))
+        #expect(model.serverState == .waitingForModel)
+        model.setServerEnabled(false)
+        await wait(model) { $0.serverState == .off }
+        #expect(client.calls.withLock { $0.last } == "stop")
+    }
+
+    /// The answer is complete, so the turn has no loss to report.
+    @Test func aLossDuringATurnThatEndsWellIsNotForgotten() async throws {
+        let client = ServingClient()
+        let (model, directory) = try makeModel(client)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        model.setServerEnabled(true)
+        model.loadModel()
+        await wait(model) { $0.serverState.endpoint != nil }
+        client.turnHangs.withLock { $0 = true }
+        model.promptText = "hello"
+        model.send()
+        client.notify(.connectionLost("gone"))
+        await wait(model) { $0.pendingServiceLoss != nil }
+        #expect(model.loadState.isReady)
+        client.turnHangs.withLock { $0 = false }
+        await wait(model) { !$0.isTurnInFlight }
+        #expect(!model.loadState.isReady)
+        #expect(model.serverState == .waitingForModel)
+        #expect(model.error == .connectionLost("gone"))
+        #expect(model.pendingServiceLoss == nil)
     }
 
     /// "Off" is a promise that the port is closed.

@@ -20,6 +20,9 @@ final class FakeInferenceClient: AppModelLifecycleClient, AppInferenceTranscript
         var restoreFailure: AppInferenceError?
         /// A restore that waits for an HTTP request, as the service lets it.
         var restoreMustWait = false
+        /// Holds a restore back before `cancel()` can find it.
+        var restoreIsUnregistered = false
+        var endedConversations = 0
         var isRestoreWaiting = false
         var restoreWithdrawn = false
         var canWithdrawRestore = true
@@ -171,6 +174,37 @@ final class FakeInferenceClient: AppModelLifecycleClient, AppInferenceTranscript
             $0.restoreMustWait = waits
             $0.canWithdrawRestore = canBeWithdrawn
         }
+    }
+
+    func setRestoreIsUnregistered(_ value: Bool) {
+        state.value.withLock { $0.restoreIsUnregistered = value }
+    }
+
+    var endedConversations: Int { state.value.withLock { $0.endedConversations } }
+
+    func endConversation() {
+        state.value.withLock {
+            $0.endedConversations += 1
+            $0.conversationTokens = 0
+            $0.gate.endLineage()
+        }
+    }
+
+    func restoreConversation(
+        _ lineage: AppConversationLineage,
+        epoch: UUID,
+        options: AppRuntimeOptions,
+        maxContextTokens: Int,
+        isStopped: @escaping @Sendable () -> Bool,
+        onPrefillProgress: @escaping @Sendable (Int, Int) -> Void
+    ) async throws -> Int {
+        while state.value.withLock({ $0.restoreIsUnregistered }) {
+            try? await Task.sleep(for: .milliseconds(1))
+        }
+        if isStopped() { throw AppInferenceError.cancelled }
+        return try await restoreConversation(
+            lineage, epoch: epoch, options: options,
+            maxContextTokens: maxContextTokens, onPrefillProgress: onPrefillProgress)
     }
 
     var isRestoreWaiting: Bool { state.value.withLock { $0.isRestoreWaiting } }

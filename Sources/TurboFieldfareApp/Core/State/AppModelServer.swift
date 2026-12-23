@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import TurboFieldfareDecodeProtocol
 
 public struct AppServerSettings: Equatable, Sendable {
@@ -47,6 +48,16 @@ public enum AppServerState: Equatable, Sendable {
         case .stopping: "Stopping"
         case .failed: "Not running"
         }
+    }
+}
+
+/// Whether the user stopped the replay that is running, readable off the main
+/// actor.
+final class ReplayStopFlag: Sendable {
+    private let value = Mutex(false)
+    var isSet: Bool {
+        get { value.withLock { $0 } }
+        set { value.withLock { $0 = newValue } }
     }
 }
 
@@ -130,12 +141,25 @@ extension AppModel {
         }
     }
 
-    /// The process with the model is gone, not only the server in it. A turn or
-    /// a load that is running reports that itself.
+    /// The process with the model is gone, not only the server in it. A load
+    /// that is running reports that itself, and so does a turn, unless its
+    /// answer was complete already: looked at again when the send is over.
     private func serviceWasLost(_ lost: AppInferenceError) {
-        guard loadState.isReady, !isTurnInFlight else { return }
+        guard loadState.isReady else { return }
+        guard !isTurnInFlight else {
+            pendingServiceLoss = lost
+            return
+        }
         recordLostServiceConnection(lost)
         error = lost
+    }
+
+    /// The send is over. If it reported the loss, the model is not ready any
+    /// more and there is nothing to add.
+    func applyPendingServiceLoss() {
+        guard let lost = pendingServiceLoss else { return }
+        pendingServiceLoss = nil
+        serviceWasLost(lost)
     }
 
     /// The service ends the server by itself when the model goes; this only
@@ -156,13 +180,16 @@ extension AppModel {
         // In order: a quick off and on must not reach the service as on and off.
         let previous = serverTask
         guard settings.isEnabled else {
-            guard loadState.isReady else { serverState = .off; return }
+            guard loadState.isReady || serverMayBeOpen else { serverState = .off; return }
             serverState = .stopping
             serverTask = Task { [weak self] in
                 await previous?.value
                 do {
                     try await controller.stopServer()
+                    self?.serverMayBeOpen = false
                 } catch {
+                    // The client has ended the service, and the server with it.
+                    self?.serverMayBeOpen = false
                     guard let self, generation == self.serverGeneration else { return }
                     self.serviceWasLost((error as? AppInferenceError)
                         ?? .connectionLost("\(error)"))
@@ -181,6 +208,7 @@ extension AppModel {
         serverTask = Task { [weak self] in
             await previous?.value
             guard let current = self?.serverGeneration, current == generation else { return }
+            self?.serverMayBeOpen = true
             let result: AppServerState
             do {
                 result = .running(try await controller.startServer(

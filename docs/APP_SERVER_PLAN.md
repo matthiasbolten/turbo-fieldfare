@@ -150,7 +150,7 @@ Bedienung: [OPENAI_SERVER](OPENAI_SERVER.md#run-it-inside-the-mac-app). Aufbau:
   nächster Turn rechnet das Gespräch neu vor.
 - **Bilder:** Für dieses Vorrechnen behält das Gespräch die Bild-Features jetzt
   bei allen Modellen, auch bei Gemma 4 und auch bei ausgeschaltetem Server. Das
-  sind einige MB je Bild; frei werden sie mit dem Gespräch.
+  sind einige MB je Bild; frei werden sie mit dem Gespräch, also bei „New Chat“.
 - **`forceLogitsHead` (3.1):** gilt, sobald der Server beim Laden eingeschaltet
   ist. Wurde das Modell für Temperatur 0 ohne ihn geladen, verlangt die App
   einen Neustart des Modells.

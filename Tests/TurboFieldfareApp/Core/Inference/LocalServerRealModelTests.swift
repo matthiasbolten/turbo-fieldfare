@@ -203,6 +203,22 @@ struct LocalServerRealModelTests {
         #expect(aheadBody.contains(#""completion_tokens":100"#))
         #expect(try await chat(client, second, epoch: restored, turn: 2).text.contains("Zanzibar"))
 
+        // New Chat ends the old one at once, also while a request runs, which
+        // must not notice. The old chat takes no more turns.
+        async let during = ask("Count from 1 to 100.", maxNew: 100)
+        try await waitFor("generating") { $0.isGenerating }
+        client.endConversation()
+        await #expect(throws: AppInferenceError.self) {
+            _ = try await chat(client, second, epoch: restored, turn: 3)
+        }
+        let (duringStatus, duringBody) = try await during
+        #expect(duringStatus == 200)
+        #expect(duringBody.contains("20, 21, 22"))
+        #expect(duringBody.contains(#""completion_tokens":100"#))
+        let fresh = UUID()
+        _ = try await chat(client, first, epoch: fresh, turn: 0)
+        #expect(try await chat(client, second, epoch: fresh, turn: 1).text.contains("Zanzibar"))
+
         // Stopping a chat that waits ends the wait, not the request.
         async let undisturbed = ask("Count from 1 to 100.", maxNew: 150)
         try await waitFor("generating") { $0.isGenerating }

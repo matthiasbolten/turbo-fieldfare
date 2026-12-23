@@ -249,6 +249,8 @@ public enum DecodeServiceCommand: Codable, Sendable {
     case load(DecodeLoadRequest)
     case generate(DecodeGenerationRequest)
     case resetConversation(DecodeResetConversationRequest)
+    /// Drops the open conversation and what is kept for it. Has no answer.
+    case endConversation
     case restoreConversation(DecodeRestoreConversationRequest)
     /// Stops whatever the app has running, a load included.
     case cancel

@@ -414,6 +414,13 @@ public final class DecodeServiceInferenceClient: AppModelLifecycleClient,
         }
     }
 
+    /// Nobody waits for it. Every later command goes behind it on the same
+    /// socket, so it cannot reach the conversation that comes next.
+    public func endConversation() {
+        guard let handles = currentHandles() else { return }
+        try? write(.endConversation, to: handles.input, expecting: handles.responses)
+    }
+
     /// Replays a stored conversation onto the service and waits for it to say
     /// the KV holds it.
     ///
@@ -428,6 +435,19 @@ public final class DecodeServiceInferenceClient: AppModelLifecycleClient,
         maxContextTokens: Int,
         onPrefillProgress: @escaping @Sendable (Int, Int) -> Void
     ) async throws -> Int {
+        try await restoreConversation(
+            lineage, epoch: epoch, options: options, maxContextTokens: maxContextTokens,
+            isStopped: { false }, onPrefillProgress: onPrefillProgress)
+    }
+
+    public func restoreConversation(
+        _ lineage: AppConversationLineage,
+        epoch: UUID,
+        options: AppRuntimeOptions,
+        maxContextTokens: Int,
+        isStopped: @escaping @Sendable () -> Bool,
+        onPrefillProgress: @escaping @Sendable (Int, Int) -> Void
+    ) async throws -> Int {
         guard let handles = currentHandles() else {
             // The service died while idle and the router tore the connection
             // down with nothing telling the window. Reported as a refused
@@ -439,6 +459,9 @@ public final class DecodeServiceInferenceClient: AppModelLifecycleClient,
         let requestID = UUID()
         serviceTurns.begin(requestID)
         defer { serviceTurns.end(requestID) }
+        // From here `cancel()` finds the restore. A stop from before that is
+        // seen here.
+        if isStopped() { throw AppInferenceError.cancelled }
         try write(.restoreConversation(DecodeRestoreConversationRequest(
             epoch: epoch,
             tokenIDs: lineage.tokenIDs,

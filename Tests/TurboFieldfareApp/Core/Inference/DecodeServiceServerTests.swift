@@ -157,6 +157,23 @@ import TurboFieldfareDecodeProtocol
         #expect(!turns.stop(id).isKnown)
     }
 
+    @Test func aRestoreStoppedBeforeItIsKnownIsNeverSent() async throws {
+        let (client, socket) = try await loadedClient()
+        defer { client.shutdownForTermination() }
+        await #expect(throws: AppInferenceError.cancelled) {
+            _ = try await client.restoreConversation(
+                AppConversationLineage(tokenIDs: [1, 2, 3], committedTurns: 1),
+                epoch: UUID(), options: AppRuntimeOptions(), maxContextTokens: 512,
+                isStopped: { true }, onPrefillProgress: { _, _ in })
+        }
+        // The next thing the service hears of is this.
+        client.endConversation()
+        guard case .endConversation = try await socket.readCommand() else {
+            Issue.record("the restore was sent"); return
+        }
+        #expect(!client.serviceTurns.stop().isKnown)
+    }
+
     @Test func aWaitingRestoreIsWithdrawnByItsID() async throws {
         let (client, socket) = try await loadedClient()
         defer { client.shutdownForTermination() }

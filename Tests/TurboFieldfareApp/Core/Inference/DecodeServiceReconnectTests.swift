@@ -104,6 +104,7 @@ private final class FakeDecodeService: @unchecked Sendable {
             case .unload(let id):
                 try? accepted.output.write(contentsOf: DecodeFrameCodec.encode(
                     DecodeServiceEvent(kind: .unloaded, generationID: id)))
+            case .endConversation: break
             case .cancel, .cancelGeneration:
                 cancels.withLock { $0 += 1 }
             case .startHTTPServer(let request):

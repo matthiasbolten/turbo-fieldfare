@@ -197,6 +197,9 @@ enum DecodeServiceError: Error, CustomStringConvertible {
                     writer.close()
                     return
                 }
+            case .endConversation:
+                conversation.endLineage()
+                await client.resetConversation()
             case .restoreConversation(let request):
                 defer { chatTurns.finish(request.requestID) }
                 guard modelDirectory != nil else {
