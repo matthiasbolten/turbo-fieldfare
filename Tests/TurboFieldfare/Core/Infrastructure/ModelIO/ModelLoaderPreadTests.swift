@@ -89,6 +89,10 @@ import Metal
         #expect(released.remainingSlotScratchBytes == 0)
         #expect(model.openLayerFileCount() == 0)
 
+        // The file that was verified, not one that took its place meanwhile.
+        let file = dir.appendingPathComponent("packed_experts")
+            .appendingPathComponent(model.packedExpertsLayout.layers[1].file)
+        try Data(count: Data(contentsOf: file).count).write(to: file, options: .atomic)
         let view = try model.routedExpert(layer: 1, expert: 4)
         #expect(model.openLayerFileCount() == 1)
         #expect(Self.readBytes(view)[1] == 4)

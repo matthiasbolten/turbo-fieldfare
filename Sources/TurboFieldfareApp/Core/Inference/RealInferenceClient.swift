@@ -720,7 +720,7 @@ actor RealInferenceSession {
                         languageModel: model,
                         residencyPolicy: request.runtimeOptions.visionResidencyPolicy,
                         checkCancellation: { try Task.checkCancellation() })
-                    await ModelTurn.current?.didEncodeImage()
+                    try await ModelTurn.current?.didEncodeImage()
                 }
                 var content = request.imageAttachments.map {
                     MultimodalContentPart.image(id: $0.id)

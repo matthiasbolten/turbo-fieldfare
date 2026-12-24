@@ -1261,7 +1261,7 @@ public actor ServerModelSession: ServerInferenceBackend {
                 throw MultimodalPromptRendererError.placeholderMismatch
             }
             spans.append(MultimodalImageSpan(tokenRange: range, features: features))
-            await ModelTurn.current?.didEncodeImage()
+            try await ModelTurn.current?.didEncodeImage()
         }
         return try MultimodalPrefillInput(
             effectiveTokenIDs: bridge.effectiveTokenIDs,
@@ -1336,7 +1336,7 @@ public actor ServerModelSession: ServerInferenceBackend {
             spans.append(MultimodalImageSpan(
                 tokenRange: (range.lowerBound - cachedTokens)..<(range.upperBound - cachedTokens),
                 features: features))
-            await ModelTurn.current?.didEncodeImage()
+            try await ModelTurn.current?.didEncodeImage()
         }
         guard !spans.isEmpty else { return nil }
         let suffix = Array(ids.dropFirst(cachedTokens))
@@ -1379,7 +1379,7 @@ public actor ServerModelSession: ServerInferenceBackend {
                     try Task.checkCancellation()
                     features[entry.id] = try encodeTurnImage(
                         entry.image, visionRuntime: visionRuntime)
-                    await ModelTurn.current?.didEncodeImage()
+                    try await ModelTurn.current?.didEncodeImage()
                 }
             }
             return try MultimodalPrompt.render(

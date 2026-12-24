@@ -111,6 +111,25 @@ import TurboFieldfareValidationSupport
         try await scheduler.run {}
     }
 
+    /// Before the generation starts, so a request whose client has left does not
+    /// cost the previous one its KV.
+    @Test func aStopDuringTheHandoverAfterAnImageIsNoticed() async throws {
+        let scheduler = ModelTurnScheduler()
+        let isHeld = Mutex(false)
+        let images = Task {
+            try await scheduler.run {
+                isHeld.withLock { $0 = true }
+                while scheduler.waitingCount == 0 { await Task.yield() }
+                try await ModelTurn.current?.didEncodeImage()
+                Issue.record("went on after the stop")
+            }
+        }
+        while !isHeld.withLock({ $0 }) { await Task.yield() }
+        try await scheduler.run { images.cancel() }
+        await #expect(throws: CancellationError.self) { try await images.value }
+        try await scheduler.run {}
+    }
+
     /// A task that outlives its session must not hand over a model that is not
     /// its own any more.
     @Test func aTurnThatEndedHandsNothingOver() async throws {

@@ -66,13 +66,16 @@ public struct Model {
 
     final class StreamersBox: @unchecked Sendable {
         var streamers: [PreadExpertStreamer?]
-        var layerVerified: [Bool]
+        /// The packed expert files as they were verified, by layer. They stay
+        /// open when an image releases the streamers: a file opened again by
+        /// name could be another one.
+        var layerFiles: [FileHandle?]
         /// `ple.bin` as it was verified. Every runner reads this file, also if
         /// another one has taken its place in the directory since.
         var pleFile: FileHandle?
         init(numLayers: Int) {
             self.streamers = Array(repeating: nil, count: numLayers)
-            self.layerVerified = Array(repeating: false, count: numLayers)
+            self.layerFiles = Array(repeating: nil, count: numLayers)
         }
     }
 
@@ -393,21 +396,24 @@ public struct Model {
             .appendingPathComponent("packed_experts")
             .appendingPathComponent(basename)
         let manifestRel = "packed_experts/\(basename)"
-        let layerFD = try modelDirectory.openFile(manifestRel)
-        defer { close(layerFD) }
-        if !streamersBox.layerVerified[L] {
+        let layerFile: FileHandle
+        if let verified = streamersBox.layerFiles[L] {
+            layerFile = verified
+        } else {
+            layerFile = FileHandle(fileDescriptor: try modelDirectory.openFile(manifestRel),
+                                   closeOnDealloc: true)
             guard let entry = manifest.files[manifestRel] else {
                 throw ModelError.missingFile(name: manifestRel)
             }
             let actualSize = try modelDirectory.fileSize(
-                fileDescriptor: layerFD, relativePath: manifestRel)
+                fileDescriptor: layerFile.fileDescriptor, relativePath: manifestRel)
             guard actualSize == entry.size else {
                 throw ModelError.tensorSizeMismatch(
                     name: manifestRel, expected: entry.size, actual: actualSize)
             }
             switch integrityPolicy {
             case .fullSha256:
-                try Sha256Verifier.verifyFile(fileDescriptor: layerFD,
+                try Sha256Verifier.verifyFile(fileDescriptor: layerFile.fileDescriptor,
                                               named: manifestRel,
                                               expectedHex: entry.sha256)
             case .sizeCheckTrustedReceipt:
@@ -434,8 +440,8 @@ public struct Model {
             slotCount: slotCount,
             cachePolicy: expertCachePolicy,
             missReadChunkBytes: config.family == .inkling2 ? Self.inklingMissReadChunkBytes : nil,
-            fileDescriptor: layerFD)
-        streamersBox.layerVerified[L] = true
+            fileDescriptor: layerFile.fileDescriptor)
+        streamersBox.layerFiles[L] = layerFile
     }
 
     /// Inkling 2 reads each expert miss (4.5 MB NVFP4, 8.2 MB MXFP8 in the
@@ -912,9 +918,9 @@ extension Model {
                 var released = streamersBox.streamers
                 streamersBox.streamers = Array(
                     repeating: nil, count: packedExpertsLayout.numLayers)
-                // `layerVerified` deliberately survives the release. Clearing it
-                // would make every image turn from the second on re-verify all
-                // 30 packed expert files, ~12.9 GB, inside this queue.
+                // `layerFiles` deliberately survives the release. Without it
+                // every image turn from the second on would have to verify all
+                // 30 packed expert files again, ~12.9 GB, inside this queue.
                 released.removeAll()
             }
             let remaining = streamersBox.streamers.compactMap { $0 }

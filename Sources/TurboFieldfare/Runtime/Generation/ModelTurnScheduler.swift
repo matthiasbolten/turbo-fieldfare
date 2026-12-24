@@ -146,7 +146,12 @@ package final class ModelTurn: Sendable {
     }
 
     /// The tower's work for the image is done; its features are the caller's.
-    package func didEncodeImage() async { await didPrefillChunk() }
+    /// Throws if the task was cancelled while the other session had the model:
+    /// no KV has been touched yet, so there is nothing to clean up.
+    package func didEncodeImage() async throws {
+        await didPrefillChunk()
+        try Task.checkCancellation()
+    }
 
     fileprivate func end() { state.withLock { $0.hasEnded = true } }
 }
