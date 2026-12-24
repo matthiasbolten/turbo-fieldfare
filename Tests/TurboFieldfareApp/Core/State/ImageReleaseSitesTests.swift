@@ -13,7 +13,7 @@ import Testing
     /// Every file in the app that calls `AppImageAttachmentStore.remove`, and
     /// how many times.
     ///
-    /// `AppModel.swift`, eight, all of them the composer's own lifecycle or the
+    /// `AppModel.swift`, seven, all of them the composer's own lifecycle or the
     /// send's hand-off:
     ///
     /// 1. `addImages` — a staging batch is all-or-nothing, so the copies made
@@ -27,8 +27,6 @@ import Testing
     /// 6. `deliver`, stage 4 — the links made before a retain failed.
     /// 7. `deliver`, the hand-off — the composer's own copies, now that the turn
     ///    is carried by its retained links.
-    /// 8. `restoreComposer` — the turn's copies when the composer was used again
-    ///    while it was in flight, so the draft's are the ones that survive.
     ///
     /// `AppModelHistory.swift`, five. Three inside the one effect handler
     /// `releaseImagesOfHeldConversation`: the out-of-context turns, the live
@@ -38,7 +36,7 @@ import Testing
     /// retain failed, and `writeStoredImages` releasing them all once the
     /// stored copies are written.
     private static let allowed: [String: Int] = [
-        "Core/State/AppModel.swift": 8,
+        "Core/State/AppModel.swift": 7,
         "Core/State/AppModelHistory.swift": 5,
     ]
 

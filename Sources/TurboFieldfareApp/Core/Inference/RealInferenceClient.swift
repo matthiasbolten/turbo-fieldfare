@@ -290,6 +290,19 @@ struct SessionLoadKey: Equatable, Sendable {
         self.options = options
         self.forceLogitsHead = forceLogitsHead
     }
+
+    /// Whether a session loaded like this can run what `needed` asks for.
+    ///
+    /// Prefill is chosen per request, so it does not count: the app offers no
+    /// reload for it, and refusing the turn left the chat unusable. A session
+    /// with the logits head also decodes greedily.
+    func serves(_ needed: SessionLoadKey) -> Bool {
+        var loaded = self
+        loaded.options.prefillEnabled = needed.options.prefillEnabled
+        loaded.options.prefillChunkTokens = needed.options.prefillChunkTokens
+        if !needed.forceLogitsHead { loaded.forceLogitsHead = false }
+        return loaded == needed
+    }
 }
 
 struct TokenizerDirectoryCache: Equatable, Sendable {
@@ -911,12 +924,9 @@ actor RealInferenceSession {
                 directory: request.modelDirectory.standardizedFileURL,
                 maxContext: request.maxContextTokens,
                 options: request.runtimeOptions,
-                // A session loaded with the logits head also runs greedy turns;
-                // with the local server on, every session is.
-                forceLogitsHead: Self.forceLogitsHead(for: request)
-                    || loadedKey?.forceLogitsHead == true)
+                forceLogitsHead: Self.forceLogitsHead(for: request))
             guard let loadedKey else { throw AppInferenceError.modelNotLoaded }
-            guard loadedKey == requestKey else { throw AppInferenceError.reloadRequired }
+            guard loadedKey.serves(requestKey) else { throw AppInferenceError.reloadRequired }
             guard let runner, let tokenizer, let ctx, let scratch else {
                 throw AppInferenceError.modelLoadFailed("session lost its loaded state")
             }

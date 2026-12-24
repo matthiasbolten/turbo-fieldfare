@@ -207,11 +207,14 @@ import TurboFieldfare
         }
     }
 
-    /// The message goes back once even when the composer was used again while
-    /// the turn was in flight — and the turn's own copies are released rather
-    /// than left behind.
+    /// A message handed back while the composer already holds the next one goes
+    /// in front of it: neither text is lost, and every picture keeps its file.
     @MainActor
-    @Test func acomposerUsedDuringTheTurnKeepsItsOwnDraft() async throws {
+    @Test(arguments: [("the message that failed", "the message that failed\n\na new draft"),
+                      ("", "a new draft")])
+    func aMessageHandedBackJoinsTheDraftWrittenMeanwhile(
+        sentText: String, expected: String
+    ) async throws {
         let fixture = try makeFixture(
             client: TerminalEventClient(.failed(.unknown("broken"), partial: nil)))
         defer { fixture.tearDown() }
@@ -220,7 +223,7 @@ import TurboFieldfare
 
         let sent = try fixture.attachments.stage(
             data: Data("sent".utf8), displayName: "sent.png")
-        model.promptText = "the message that failed"
+        model.promptText = sentText
         model.setComposerAttachmentsForTesting([sent])
         model.send()
         model.promptText = "a new draft"
@@ -229,9 +232,11 @@ import TurboFieldfare
         model.setComposerAttachmentsForTesting([drafted])
         await SendWaiting.turnEnds(model)
 
-        #expect(model.promptText == "a new draft")
-        #expect(model.imageAttachments.map(\.id) == [drafted.id])
-        #expect(FileManager.default.fileExists(atPath: drafted.fileURL.path))
+        #expect(model.promptText == expected)
+        #expect(model.imageAttachments.map(\.id) == [sent.id, drafted.id])
+        for attachment in model.imageAttachments {
+            #expect(FileManager.default.fileExists(atPath: attachment.fileURL.path))
+        }
         #expect(model.conversation.turns.isEmpty)
     }
 

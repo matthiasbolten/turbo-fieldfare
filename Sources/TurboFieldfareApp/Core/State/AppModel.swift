@@ -1514,8 +1514,8 @@ public final class AppModel {
             return
         }
         // The whole send, not just the generation: a picture attached during
-        // a deferred replay met `restoreComposer`'s draft-wins rule when the
-        // replay failed, which deleted the sent message's own pictures.
+        // a deferred replay would join the sent message's own when a failed
+        // replay hands that message back.
         guard !isTurnInFlight else {
             // A promise drop admitted before the run started can be delivered
             // after it. Returning silently made the images look as though they
@@ -3160,6 +3160,10 @@ public final class AppModel {
     /// what is drawn there is this very message with nothing underneath it;
     /// false for a turn the runtime rewound, which the window keeps drawing as
     /// the current one until the next send replaces it.
+    ///
+    /// The editor stays open during a turn, so it may hold the next message by
+    /// now. The one handed back goes in front of it, text and pictures: nothing
+    /// else holds either any more.
     func restoreComposer(_ turn: PreparedTurn,
                          error: AppInferenceError?,
                          withdrawingFromTranscript: Bool) {
@@ -3188,14 +3192,10 @@ public final class AppModel {
         }
         if promptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             promptText = turn.prompt
+        } else if !turn.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            promptText = turn.prompt + "\n\n" + promptText
         }
-        if imageAttachments.isEmpty {
-            imageAttachments = turn.images
-        } else {
-            // The composer was used again while the turn was in flight, and its
-            // copies are the ones the next send will carry.
-            for attachment in turn.images { attachmentStore.remove(attachment) }
-        }
+        imageAttachments = turn.images + imageAttachments
         if let error { self.error = error }
     }
 

@@ -28,7 +28,8 @@ struct LocalServerRealModelTests {
     private func chat(_ client: DecodeServiceInferenceClient, _ prompt: String,
                       epoch: UUID? = nil, turn: Int? = nil, maxNew: Int = 32,
                       images: [StagedImage] = [], model: URL = LocalServerSmoke.model,
-                      effort: String? = nil,
+                      effort: String? = nil, options: AppRuntimeOptions = Self.options,
+                      temperature: Float = 0,
                       onFirstToken: @Sendable () -> Void = {}) async throws -> Turn {
         var result = Turn()
         // Without an epoch: a new chat, as the app's New Chat opens one, also
@@ -38,8 +39,8 @@ struct LocalServerRealModelTests {
         if turn == 0 { try await client.resetConversation(epoch: epoch) }
         for try await event in client.generate(AppGenerationRequest(
             modelDirectory: model.standardizedFileURL, prompt: prompt, imageAttachments: images,
-            maxNewTokens: maxNew, maxContextTokens: 4_096, temperature: 0,
-            runtimeOptions: Self.options, continuesConversation: true,
+            maxNewTokens: maxNew, maxContextTokens: 4_096, temperature: temperature,
+            runtimeOptions: options, continuesConversation: true,
             conversationEpoch: epoch, turnIndex: turn, reasoningEffort: effort)) {
             switch event {
             case .token(let token):
@@ -458,6 +459,38 @@ struct LocalServerRealModelTests {
         let onAgain = try await seconds("church")
         print("prefill on \(on) s, off \(off) s, on \(onAgain) s")
         #expect(off > 1.5 * max(on, onAgain))
+    }
+
+    /// The chat takes the setting per message too, whatever the model was
+    /// loaded with, and keeps its context when it changes.
+    @Test(.timeLimit(.minutes(5)), arguments: [true, false])
+    func prefillCanBeChangedDuringAChat(loadedWithPrefill: Bool) async throws {
+        let data = FileManager.default.temporaryDirectory
+            .appendingPathComponent("local-server-smoke-\(UUID())", isDirectory: true)
+        try FileManager.default.createDirectory(at: data, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: data) }
+        let client = DecodeServiceInferenceClient(
+            serviceURL: LocalServerSmoke.service.standardizedFileURL, appDataDirectory: data)
+        defer { client.shutdownForTermination() }
+        try await client.ensureLoaded(
+            modelDirectory: LocalServerSmoke.model.standardizedFileURL, maxContextTokens: 4_096,
+            options: AppRuntimeOptions(prefillEnabled: loadedWithPrefill),
+            forceLogitsHead: true, onState: { _ in })
+        for temperature: Float in [0, 0.2] {
+            let epoch = UUID()
+            for (turn, prefill) in [loadedWithPrefill, !loadedWithPrefill, loadedWithPrefill].enumerated() {
+                let reply = try await chat(
+                    client, turn == 0 ? "My cat is called Zanzibar. Reply with just: OK"
+                        : "What is my cat called? Reply with just the name.",
+                    epoch: epoch, turn: turn, options: AppRuntimeOptions(prefillEnabled: prefill),
+                    temperature: temperature)
+                print("loaded \(loadedWithPrefill), prefill \(prefill), t \(temperature): \(reply.text)")
+                if turn > 0 {
+                    #expect(reply.text.contains("Zanzibar"))
+                    #expect((reply.end?.cachedPromptTokens ?? 0) > 0)
+                }
+            }
+        }
     }
 
     /// Images need 16 slots. With 8 the server says so before it reads one.

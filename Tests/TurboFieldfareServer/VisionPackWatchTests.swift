@@ -233,6 +233,46 @@ import Testing
         try await server.shutdown()
     }
 
+    /// The model has to go when the server stops, also while a check of the pack
+    /// hangs on a stalled volume.
+    @Test(.timeLimit(.minutes(1)), arguments: ["/health", "/v1/models"])
+    func aHangingCheckDoesNotKeepTheBackend(path: String) async throws {
+        let pack = try Self.makePack()
+        defer { try? FileManager.default.removeItem(at: pack) }
+        let baseline = VisionPackWatch.inspect(pack)
+        let looks = Mutex(0)
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        let watch = VisionPackWatch(capability: "ready", packURL: pack) { _ in
+            // The first look sets the baseline, the second is the request's.
+            let look = looks.withLock { $0 += 1; return $0 }
+            if look > 1 { release.wait() }
+            return baseline
+        }
+        weak var backend: RefusingBackend?
+        do {
+            let held = RefusingBackend()
+            backend = held
+            let server = TurboFieldfareHTTPServer(
+                modelID: "qwen", queueLimit: 1, backend: held,
+                chatDialect: .chatml, visionCapability: "ready", visionWatch: watch)
+            let channel = try await server.start(port: 0)
+            let port = try #require(channel.localAddress?.port)
+            let request = Task {
+                try? await URLSession.shared.data(
+                    from: URL(string: "http://127.0.0.1:\(port)\(path)")!)
+            }
+            for _ in 0..<500 where looks.withLock({ $0 }) < 2 {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            #expect(looks.withLock { $0 } == 2, "the check never began")
+            try await server.shutdown()
+            _ = await request.value
+        }
+        for _ in 0..<200 where backend != nil { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(backend == nil, "the hanging check still holds the backend")
+    }
+
     @Test func healthModelsAndAdmissionFollowThePack() async throws {
         let pack = try Self.makePack()
         defer { try? FileManager.default.removeItem(at: pack) }

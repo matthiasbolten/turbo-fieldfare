@@ -3227,9 +3227,8 @@ extension AppModelHistoryTests {
     /// The composer's pictures are closed for the whole send, replay included.
     ///
     /// The picture guards asked `isRunning`, which a deferred replay never
-    /// sets, so a picture attached during the replay met the draft-wins rule
-    /// when the replay failed and the sent message's own pictures were
-    /// deleted.
+    /// sets, so a picture attached during the replay ended up in the sent
+    /// message when the replay failed and handed that message back.
     @MainActor
     @Test func theComposersPicturesCannotBeChangedDuringAReplay() async throws {
         let client = FakeInferenceClient(eventDelay: .milliseconds(120))

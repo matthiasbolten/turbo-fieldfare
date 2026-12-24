@@ -334,23 +334,23 @@ private final class ServerHTTPHandler: ChannelInboundHandler, @unchecked Sendabl
                                   omittingEmptySubsequences: false).first.map(String.init) ?? head.uri
         switch (head.method, path) {
         case (.GET, "/health"):
-            withCheckedCapability(context) { context, vision in
-                self.writeJSON(context, status: .ok, object: [
+            withCheckedCapability(context) { handler, context, vision in
+                handler.writeJSON(context, status: .ok, object: [
                     "status": "ok",
                     "vision": vision,
                 ])
             }
         case (.GET, "/v1/models"):
-            withCheckedCapability(context) { context, vision in
+            withCheckedCapability(context) { handler, context, vision in
                 let response = OpenAIModelList(
                     object: "list",
-                    data: [.init(id: self.modelID,
+                    data: [.init(id: handler.modelID,
                                  object: "model",
                                  created: 0,
                                  ownedBy: "turbofieldfare",
                                  capabilities: vision == "ready"
                                     ? ["text", "image"] : ["text"])])
-                self.writeCodable(context, status: .ok, response)
+                handler.writeCodable(context, status: .ok, response)
             }
         case (.POST, "/v1/chat/completions"):
             guard head.headers.first(name: "content-type")?
@@ -374,21 +374,26 @@ private final class ServerHTTPHandler: ChannelInboundHandler, @unchecked Sendabl
 
     /// Answers with the capability after a fresh look at the pack's files.
     /// The look runs off the event loop, which every connection shares: a
-    /// stalled volume delays this answer and nothing else.
+    /// stalled volume delays this answer and nothing else. Until it is done it
+    /// must not hold the handler either, which holds the backend and with it the
+    /// model: the connection can close and the model can be unloaded meanwhile.
+    /// `respond` is given the handler for that reason and must not capture it.
     private func withCheckedCapability(
         _ context: ChannelHandlerContext,
-        _ respond: @escaping @Sendable (ChannelHandlerContext, String) -> Void
+        _ respond: @escaping @Sendable (ServerHTTPHandler, ChannelHandlerContext, String) -> Void
     ) {
         guard let visionWatch else {
-            respond(context, visionCapability())
+            respond(self, context, visionCapability())
             return
         }
-        let contextBox = SendableContext(context)
+        let connection = WeakConnection(handler: self, context: context)
         let eventLoop = context.eventLoop
         visionWatch.refresh { vision in
+            guard connection.isOpen else { return }
             eventLoop.execute {
-                guard contextBox.value.channel.isActive else { return }
-                respond(contextBox.value, vision)
+                guard let handler = connection.handler, let context = connection.context,
+                      context.channel.isActive else { return }
+                respond(handler, context, vision)
             }
         }
     }
@@ -924,6 +929,22 @@ private final class ChildChannelRegistry: Sendable {
     var count: Int {
         state.withLock { $0.channels.count }
     }
+}
+
+/// A connection that work outside its event loop does not keep alive.
+///
+/// `@unchecked`: both are used on the event loop only; `isOpen` just looks
+/// whether they are still there.
+private final class WeakConnection: @unchecked Sendable {
+    private(set) weak var handler: ServerHTTPHandler?
+    private(set) weak var context: ChannelHandlerContext?
+
+    init(handler: ServerHTTPHandler, context: ChannelHandlerContext) {
+        self.handler = handler
+        self.context = context
+    }
+
+    var isOpen: Bool { handler != nil && context != nil }
 }
 
 private final class SendableContext: @unchecked Sendable {

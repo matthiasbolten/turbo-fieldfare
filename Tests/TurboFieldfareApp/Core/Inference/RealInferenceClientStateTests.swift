@@ -110,6 +110,28 @@ import TurboFieldfare
         registry.clear(next)
     }
 
+    /// Prefill can be switched without a reload. Everything else the model was
+    /// loaded with still has to match.
+    @Test(arguments: [true, false])
+    func aLoadedSessionServesEitherPrefillSetting(loadedWithPrefill: Bool) {
+        let directory = URL(fileURLWithPath: "/tmp/model.gturbo")
+        func key(_ options: AppRuntimeOptions, context: Int = 4_096,
+                 logits: Bool = false) -> SessionLoadKey {
+            SessionLoadKey(directory: directory, maxContext: context, options: options,
+                           forceLogitsHead: logits)
+        }
+        let options = AppRuntimeOptions(prefillEnabled: loadedWithPrefill)
+        var switched = options
+        switched.prefillEnabled.toggle()
+        switched.prefillChunkTokens = 64
+        #expect(key(options).serves(key(switched)))
+        #expect(key(options, logits: true).serves(key(switched)))
+        #expect(!key(options).serves(key(switched, logits: true)))
+        #expect(!key(options).serves(key(switched, context: 8_192)))
+        switched.expertCacheSlots = 24
+        #expect(!key(options).serves(key(switched)))
+    }
+
     @Test func generationRunnerPolicyKeepsFusionHeadForPureGreedyChunkedPrefill() {
         let request = AppGenerationRequest(
             modelDirectory: URL(fileURLWithPath: "/tmp/model.gturbo"),
