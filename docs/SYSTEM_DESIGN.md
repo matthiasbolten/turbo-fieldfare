@@ -560,7 +560,9 @@ vision tower instead of loading its own.
   finds enough memory: at least 16 GB, and room for two
   caches as large as the one the chat's runner has allocated.
   `TURBO_FIELDFARE_SERVER_RUNNER=own` or `shared` in the service's environment
-  overrides that for diagnostics.
+  overrides that for diagnostics. Making the runner needs the model for a
+  moment. If the chat keeps it for 20 seconds, as its first prompt after a load
+  can on a slow volume, the server starts on the chat's runner instead.
 - **Taking turns on the model.** Both runners use the same expert slots, and a
   step must not lose a slot its GPU work still reads. So only one session holds
   the model at a time.

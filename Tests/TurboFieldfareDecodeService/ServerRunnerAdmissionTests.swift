@@ -44,6 +44,11 @@ import TurboFieldfare
         #expect(!inkling(131_072, gigabytes: 16, slots: 32))
     }
 
+    @Test func aRunnerThatDoesNotSayItsSizeStaysAlone() {
+        #expect(!ServerRunnerAdmission.allowsOwnRunner(
+            contextBytes: nil, expertCacheBytes: 0, hostMemoryBytes: 64 << 30, environment: [:]))
+    }
+
     @Test func theOverrideDecides() {
         #expect(allows(262_144, gigabytes: 8, override: "own"))
         #expect(!allows(4_096, gigabytes: 64, override: "shared"))

@@ -130,6 +130,24 @@ import TurboFieldfareValidationSupport
         try await scheduler.run {}
     }
 
+    /// Switching the server on must not wait for the chat without end.
+    @Test func aLimitedWaitEndsAndDoesNotCutTheWorkShort() async throws {
+        let scheduler = ModelTurnScheduler()
+        try await scheduler.run {
+            await #expect(throws: CancellationError.self) {
+                try await scheduler.run(waitingAtMost: .milliseconds(20)) {
+                    Issue.record("ran without the model")
+                }
+            }
+            #expect(scheduler.waitingCount == 0)
+        }
+        let value = try await scheduler.run(waitingAtMost: .milliseconds(20)) {
+            try await Task.sleep(for: .milliseconds(100))
+            return 1
+        }
+        #expect(value == 1)
+    }
+
     /// A task that outlives its session must not hand over a model that is not
     /// its own any more.
     @Test func aTurnThatEndedHandsNothingOver() async throws {

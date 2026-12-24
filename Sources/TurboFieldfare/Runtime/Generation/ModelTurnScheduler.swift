@@ -53,6 +53,35 @@ public final class ModelTurnScheduler: Sendable {
         return try await ModelTurn.local.withValue(turn, operation: operation)
     }
 
+    /// As `run`, but throws `CancellationError` if another session still has the
+    /// model after `limit`. An operation that has begun is not cut short.
+    package func run<Value: Sendable>(
+        waitingAtMost limit: Duration,
+        _ operation: @escaping @Sendable () async throws -> Value
+    ) async throws -> Value {
+        // Cancelled only while it waits: `operation` must not see the deadline.
+        let hasBegun = Mutex(false)
+        let work = Task {
+            try await run {
+                try hasBegun.withLock {
+                    try Task.checkCancellation()
+                    $0 = true
+                }
+                return try await operation()
+            }
+        }
+        let deadline = Task {
+            try await Task.sleep(for: limit)
+            hasBegun.withLock { if !$0 { work.cancel() } }
+        }
+        defer { deadline.cancel() }
+        return try await withTaskCancellationHandler {
+            try await work.value
+        } onCancel: {
+            work.cancel()
+        }
+    }
+
     private func acquire(onWait: @Sendable () -> Void) async throws {
         try Task.checkCancellation()
         let isMine = state.withLock { state in

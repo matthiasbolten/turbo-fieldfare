@@ -68,7 +68,9 @@ model load.
   prefill chunk and after every image, so each runs at about half speed, and
   neither has to read its context again because of the other. A single image is
   not interrupted: the other side waits for that long. A streaming client gets
-  heartbeats meanwhile.
+  heartbeats meanwhile. If the server is switched on while the chat keeps the
+  model for more than 20 seconds, it starts without a cache of its own and takes
+  turns, as described below; switching it off and on again changes that.
 - **Memory.** The second KV cache is as large as the chat's: about 430 MB more
   for Gemma 4 with 8K context, 910 MB with 32K. It is there only while the
   server is on.

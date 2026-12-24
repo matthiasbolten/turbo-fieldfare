@@ -71,7 +71,7 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
     private let kCaches: [MTLBuffer]
     private let vCaches: [MTLBuffer]
     /// Per visit, so a layer inside the loop counts once for every pass.
-    public var contextBytes: UInt64 {
+    public var contextBytes: UInt64? {
         (kCaches + vCaches).reduce(0) { $0 + UInt64($1.length) }
     }
     private let capacities: [Int]

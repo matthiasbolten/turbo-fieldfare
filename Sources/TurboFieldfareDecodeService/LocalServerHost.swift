@@ -197,8 +197,13 @@ actor LocalServerHost {
                        shutdown: { try await server.shutdown() })
     }
 
-    /// Nil when memory does not allow one, or it could not be made. The server
-    /// then works all the same, taking turns with the chat.
+    /// Well below the 60 seconds after which the app gives the start up and
+    /// ends this process, and the chat with it.
+    private static let ownRunnerWait: Duration = .seconds(20)
+
+    /// Nil when memory does not allow one, the chat keeps the model too long, or
+    /// it could not be made. The server then works all the same, taking turns
+    /// with the chat.
     private func ownRunner(beside shared: AppSharedRuntime) async -> ServerRunner? {
         guard ServerRunnerAdmission.allowsOwnRunner(
             contextBytes: shared.runner.contextBytes,
@@ -207,8 +212,12 @@ actor LocalServerHost {
             hostMemoryBytes: ContextAdmission.hostMemoryBytes,
             environment: ProcessInfo.processInfo.environment) else { return nil }
         do {
-            // The chat may be generating on the same model.
-            return try await coordinator.turns.run { try ServerRunner(beside: shared) }
+            // The chat may be generating on the same model. Its first prompt
+            // after a load also verifies all expert files, which takes minutes
+            // on a slow volume.
+            return try await coordinator.turns.run(waitingAtMost: Self.ownRunnerWait) {
+                try ServerRunner(beside: shared)
+            }
         } catch {
             FileHandle.standardError.write(Data(
                 "Local server without a runner of its own: \(error)\n".utf8))

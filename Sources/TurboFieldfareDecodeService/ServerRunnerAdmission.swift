@@ -18,7 +18,8 @@ enum ServerRunnerAdmission {
     /// `contextBytes` is what the chat's runner has allocated, because the
     /// second one allocates the same. `ContextAdmission` only knows the geometry
     /// of Gemma 4; Inkling 2, for one, keeps a cache per pass of its loop.
-    static func allowsOwnRunner(contextBytes: UInt64, expertCacheBytes: UInt64,
+    /// Nil, for a runner that does not say, allows none.
+    static func allowsOwnRunner(contextBytes: UInt64?, expertCacheBytes: UInt64,
                                 hostMemoryBytes: UInt64,
                                 environment: [String: String]) -> Bool {
         switch environment[overrideEnvironmentKey] {
@@ -26,6 +27,7 @@ enum ServerRunnerAdmission {
         case "shared": return false
         default: break
         }
+        guard let contextBytes else { return false }
         let measured = ContextAdmission.measuredExpertCacheBytes
         let needed = ContextAdmission.nonKVRuntimeFootprintBytes
             + (max(expertCacheBytes, measured) - measured)

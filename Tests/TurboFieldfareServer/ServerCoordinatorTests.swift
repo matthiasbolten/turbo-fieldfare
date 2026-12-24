@@ -20,6 +20,16 @@ private actor TestGate {
     }
 }
 
+/// A state that never comes fails the test instead of hanging the suite.
+private func until(sourceLocation: SourceLocation = #_sourceLocation,
+                   _ condition: () async -> Bool) async throws {
+    let end = ContinuousClock.now + .seconds(30)
+    while await !condition() {
+        try #require(ContinuousClock.now < end, "waited too long", sourceLocation: sourceLocation)
+        await Task.yield()
+    }
+}
+
 private extension ServerCoordinator {
     /// An operation that lets the other side have the model while it waits.
     nonisolated func runInParts(_ gate: TestGate, priority: ServerTurnPriority = .request,
@@ -48,15 +58,11 @@ struct ServerCoordinatorTests {
                 return 1
             }
         }
-        while await !coordinator.isActive {
-            await Task.yield()
-        }
+        try await until { await coordinator.isActive }
         let queued = Task {
             try await coordinator.run { 2 }
         }
-        while await coordinator.queuedCount != 1 {
-            await Task.yield()
-        }
+        try await until { await coordinator.queuedCount == 1 }
         await #expect(throws: ServerRequestError.queueFull) {
             try await coordinator.run { 3 }
         }
@@ -76,14 +82,14 @@ struct ServerCoordinatorTests {
         @Sendable func note(_ name: String) { order.withLock { $0.append(name) } }
 
         let active = Task { try await coordinator.run { note("http 1"); await gate.wait() } }
-        while await !coordinator.activity.isGenerating { await Task.yield() }
+        try await until { await coordinator.activity.isGenerating }
         let second = Task { try await coordinator.run { note("http 2") } }
-        while await coordinator.activity.queued != 1 { await Task.yield() }
+        try await until { await coordinator.activity.queued == 1 }
         let third = Task { try await coordinator.run { note("http 3") } }
-        while await coordinator.activity.queued != 2 { await Task.yield() }
+        try await until { await coordinator.activity.queued == 2 }
 
         let chat = Task { try await coordinator.run(priority: .interactive) { note("chat") } }
-        while await coordinator.queuedCount != 3 { await Task.yield() }
+        try await until { await coordinator.queuedCount == 3 }
         #expect(await coordinator.activity
             == ServerActivity(isGenerating: true, queued: 2, chatIsWaiting: true))
         await #expect(throws: ServerRequestError.queueFull) {
@@ -100,7 +106,7 @@ struct ServerCoordinatorTests {
         let gate = TestGate()
         let order = Mutex<[Int]>([])
         let active = Task { try await coordinator.run { await gate.wait() } }
-        while await !coordinator.isActive { await Task.yield() }
+        try await until { await coordinator.isActive }
         var chats: [Task<Void, any Error>] = []
         for index in 1...3 {
             chats.append(Task {
@@ -108,7 +114,7 @@ struct ServerCoordinatorTests {
                     order.withLock { $0.append(index) }
                 }
             })
-            while await coordinator.queuedCount != index { await Task.yield() }
+            try await until { await coordinator.queuedCount == index }
         }
         chats[1].cancel()
         await #expect(throws: CancellationError.self) { try await chats[1].value }
@@ -128,10 +134,10 @@ struct ServerCoordinatorTests {
         }
         let gate = TestGate()
         let chat = Task { try await coordinator.run(priority: .interactive) { await gate.wait() } }
-        while await !coordinator.isActive { await Task.yield() }
+        try await until { await coordinator.isActive }
         #expect(seen.withLock { $0 }.isEmpty)
         let request = Task { try await coordinator.run {} }
-        while await coordinator.activity.queued != 1 { await Task.yield() }
+        try await until { await coordinator.activity.queued == 1 }
         await coordinator.setQueueLimit(0)
         await #expect(throws: ServerRequestError.queueFull) { try await coordinator.run {} }
         await gate.open()
@@ -152,20 +158,21 @@ struct ServerCoordinatorTests {
         @Sendable func note(_ name: String) { order.withLock { $0.append(name) } }
         // The gates stand for a step that hands the model over.
         let request = Task { try await coordinator.runInParts(requestGate) { note("http 1") } }
-        while await !coordinator.activity.isGenerating { await Task.yield() }
+        // Admitted is not enough: the chat could still get the model first.
+        try await until { order.withLock { $0.count } == 1 }
         let chat = Task {
             try await coordinator.runInParts(chatGate, priority: .interactive) { note("chat 1") }
         }
-        while order.withLock({ $0.count }) != 2 { await Task.yield() }
+        try await until { order.withLock({ $0.count }) == 2 }
         #expect(await coordinator.activity == ServerActivity(isGenerating: true))
         // Of the same side, the next one waits.
         let secondChat = Task {
             try await coordinator.run(priority: .interactive) { note("chat 2") }
         }
-        while await coordinator.queuedCount != 1 { await Task.yield() }
+        try await until { await coordinator.queuedCount == 1 }
         #expect(await coordinator.activity.chatIsWaiting)
         let secondRequest = Task { try await coordinator.run { note("http 2") } }
-        while await coordinator.activity.queued != 1 { await Task.yield() }
+        try await until { await coordinator.activity.queued == 1 }
         await #expect(throws: ServerRequestError.queueFull) { try await coordinator.run {} }
         // A hold is for sides that share the KV.
         await coordinator.holdForInteractive(limit: .seconds(60))
@@ -185,13 +192,16 @@ struct ServerCoordinatorTests {
         let coordinator = ServerCoordinator(queueLimit: 1, chatWaitNotice: .milliseconds(20))
         await coordinator.setInterleaves(true)
         let gate = TestGate()
-        let request = Task { try await coordinator.run { await gate.wait() } }
-        while await !coordinator.activity.isGenerating { await Task.yield() }
+        let hasModel = Mutex(false)
+        let request = Task {
+            try await coordinator.run { hasModel.withLock { $0 = true }; await gate.wait() }
+        }
+        try await until { hasModel.withLock { $0 } }
         let hasBegun = Mutex(false)
         let chat = Task {
             try await coordinator.run(priority: .interactive) { hasBegun.withLock { $0 = true } }
         }
-        while await !coordinator.activity.chatIsWaiting { await Task.yield() }
+        try await until { await coordinator.activity.chatIsWaiting }
         #expect(!hasBegun.withLock { $0 })
         if isStopped {
             chat.cancel()
@@ -211,10 +221,10 @@ struct ServerCoordinatorTests {
         await coordinator.setInterleaves(true)
         let gate = TestGate()
         let chat = Task { try await coordinator.runInParts(gate, priority: .interactive) {} }
-        while await !coordinator.isActive { await Task.yield() }
+        try await until { await coordinator.isActive }
         await coordinator.setInterleaves(false)
         let request = Task { try await coordinator.run {} }
-        while await coordinator.activity.queued != 1 { await Task.yield() }
+        try await until { await coordinator.activity.queued == 1 }
         // And the other way round it may start at once.
         await coordinator.setInterleaves(true)
         try await request.value
@@ -236,9 +246,9 @@ struct ServerCoordinatorTests {
                 await coordinator.holdForInteractive(limit: .seconds(60))
             }
         }
-        while await !coordinator.isActive { await Task.yield() }
+        try await until { await coordinator.isActive }
         let request = Task { try await coordinator.run { note("http") } }
-        while await coordinator.queuedCount != 1 { await Task.yield() }
+        try await until { await coordinator.queuedCount == 1 }
         await gate.open()
         try await restore.value
         #expect(await !coordinator.isActive)
@@ -270,9 +280,9 @@ struct ServerCoordinatorTests {
         let coordinator = ServerCoordinator(queueLimit: 1)
         let gate = TestGate()
         let chat = Task { try await coordinator.run(priority: .interactive) { await gate.wait() } }
-        while await !coordinator.isActive { await Task.yield() }
+        try await until { await coordinator.isActive }
         let queued = Task { try await coordinator.run {} }
-        while await coordinator.queuedCount != 1 { await Task.yield() }
+        try await until { await coordinator.queuedCount == 1 }
         let prepared = Mutex(false)
         await #expect(throws: ServerRequestError.queueFull) {
             try await coordinator.runPreparing(

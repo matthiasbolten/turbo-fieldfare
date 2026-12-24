@@ -86,8 +86,10 @@ import Metal
         #expect(released.releasedLayerCount == 1)
         #expect(released.releasedSlotScratchBytes == expectedScratch)
         #expect(released.remainingOpenLayerCount == 0)
+        #expect(released.remainingOpenFileCount == 1)
         #expect(released.remainingSlotScratchBytes == 0)
-        #expect(model.openLayerFileCount() == 0)
+        #expect(model.openLayerStreamerCount() == 0)
+        #expect(model.openLayerFileCount() == 1)
 
         // The file that was verified, not one that took its place meanwhile.
         let file = dir.appendingPathComponent("packed_experts")

@@ -38,6 +38,8 @@ struct LocalServerRealModelTests {
 
     private struct Turn { var text = ""; var end: AppDiagnostics?; var wasCancelled = false }
 
+    /// Name `onPrefill` and `onFirstToken` at the call: a trailing closure would
+    /// be the first of them.
     private func chat(_ client: DecodeServiceInferenceClient, _ prompt: String,
                       epoch: UUID? = nil, turn: Int? = nil, maxNew: Int = 32,
                       images: [StagedImage] = [], model: URL = LocalServerSmoke.model,
@@ -266,9 +268,8 @@ struct LocalServerRealModelTests {
 
         // Stopping a chat that runs lets the waiting request go next.
         let (started, startedContinuation) = AsyncStream.makeStream(of: Void.self)
-        async let stopped = chat(client, "Count from 1 to 500.", maxNew: 800) {
-            startedContinuation.finish()
-        }
+        async let stopped = chat(client, "Count from 1 to 500.", maxNew: 800,
+            onFirstToken: { startedContinuation.finish() })
         for await _ in started {}
         async let after = ask("Say hello.", maxNew: 8)
         try await waitFor("queued behind the chat") { $0.queued == 1 && !$0.isGenerating }
@@ -356,7 +357,7 @@ struct LocalServerRealModelTests {
         let count = "Count from 1 to 100."
         let alone = try await chat(client, count, maxNew: 150)
         let (started, startedContinuation) = AsyncStream.makeStream(of: Void.self)
-        async let during = chat(client, count, maxNew: 150) { startedContinuation.finish() }
+        async let during = chat(client, count, maxNew: 150, onFirstToken: { startedContinuation.finish() })
         for await _ in started {}
         _ = try await client.startServer(port: Self.port, queueLimit: 1, prefillEnabled: true)
         #expect(try await get("/health").0 == 200)
@@ -381,9 +382,8 @@ struct LocalServerRealModelTests {
         try await waitFor("queued") { $0.queued == 1 }
         #expect(try await ask("No room.", maxNew: 8).0 == 429)
         let (writing, writingContinuation) = AsyncStream.makeStream(of: Void.self)
-        async let stopped = chat(client, "Count from 1 to 500.", maxNew: 800) {
-            writingContinuation.finish()
-        }
+        async let stopped = chat(client, "Count from 1 to 500.", maxNew: 800,
+            onFirstToken: { writingContinuation.finish() })
         for await _ in writing {}
         client.cancel()
         #expect((try await stopped.end?.generatedTokens ?? 800) < 800)
@@ -400,7 +400,7 @@ struct LocalServerRealModelTests {
         let (again, againContinuation) = AsyncStream.makeStream(of: Void.self)
         let cut = Task { try await ask("Count from 1 to 500.", maxNew: 800) }
         try await waitFor("generating") { $0.isGenerating }
-        async let kept = chat(client, count, maxNew: 150) { againContinuation.finish() }
+        async let kept = chat(client, count, maxNew: 150, onFirstToken: { againContinuation.finish() })
         for await _ in again {}
         try await client.stopServer()
         #expect((try? await cut.value)?.0 != 200)
@@ -563,7 +563,7 @@ struct LocalServerRealModelTests {
         // Stopping a chat leaves the server working.
         let (started, startedContinuation) = AsyncStream.makeStream(of: Void.self)
         async let stopped = chat(client, "Count from 1 to 500.", maxNew: 800, model: family.model,
-                                 effort: plain) { startedContinuation.finish() }
+                                 effort: plain, onFirstToken: { startedContinuation.finish() })
         for await _ in started {}
         client.cancel()
         #expect((try await stopped.end?.generatedTokens ?? 800) < 800)

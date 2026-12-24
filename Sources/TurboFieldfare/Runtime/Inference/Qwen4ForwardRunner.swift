@@ -86,7 +86,7 @@ public final class Qwen4ForwardRunner: ForwardRunner, ChunkedPrefillRunner, Cont
     private let gdn: GDN
     private let gdnState: GDNStateManager
     private let kv: KVCacheManager
-    public var contextBytes: UInt64 {
+    public var contextBytes: UInt64? {
         layers.reduce(kv.allocatedBytes) { sum, layer in
             sum + UInt64((layer.indexer?.rawKeys.length ?? 0) + (layer.indexer?.blockKeys.length ?? 0))
         }

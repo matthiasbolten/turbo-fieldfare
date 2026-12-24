@@ -16,7 +16,10 @@ public struct VisionExpertResidencyTransition: Sendable, Equatable {
     public let gpuDrainNanoseconds: UInt64
     public let releasedLayerCount: Int
     public let releasedSlotScratchBytes: UInt64
+    /// Layers that still have a streamer with its expert slots.
     public let remainingOpenLayerCount: Int
+    /// Verified layer files that stay open; releasing the slots keeps them.
+    public let remainingOpenFileCount: Int
     public let remainingSlotScratchBytes: UInt64
     public let wallNanoseconds: UInt64
 }

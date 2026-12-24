@@ -457,9 +457,15 @@ public struct Model {
         streamersQueue.sync { streamersBox.streamers.compactMap { $0?.evictionCount }.reduce(0, +) }
     }
 
-    /// Test hook: how many layer files have been opened so far.
+    /// Test hook: how many verified layer files are open. An image does not
+    /// close them.
     public func openLayerFileCount() -> Int {
-        streamersQueue.sync { streamersBox.streamers.compactMap { $0 }.count }
+        streamersQueue.sync { streamersBox.layerFiles.count { $0 != nil } }
+    }
+
+    /// Test hook: how many layers have a streamer, and so expert slots.
+    public func openLayerStreamerCount() -> Int {
+        streamersQueue.sync { streamersBox.streamers.count { $0 != nil } }
     }
 
 }
@@ -930,6 +936,7 @@ extension Model {
                 releasedLayerCount: policy == .onDemand ? releasedLayerCount : 0,
                 releasedSlotScratchBytes: policy == .onDemand ? releasedBytes : 0,
                 remainingOpenLayerCount: remaining.count,
+                remainingOpenFileCount: streamersBox.layerFiles.count { $0 != nil },
                 remainingSlotScratchBytes: remaining.reduce(UInt64(0)) {
                     $0 + $1.diagnosticSlotScratchBytes
                 },

@@ -23,8 +23,8 @@ public struct ForwardRunnerCounters: Sendable, Equatable {
 public protocol ForwardRunner: ContinuableLogitProducer {
     var maxContext: Int { get }
     /// What the runner has allocated for the context: its KV cache, and
-    /// whatever else grows with `maxContext`.
-    var contextBytes: UInt64 { get }
+    /// whatever else grows with `maxContext`. Nil if it does not say.
+    var contextBytes: UInt64? { get }
     var counters: ForwardRunnerCounters { get }
     /// Nil unless the runner was built with early expert reads.
     var earlyExpertReadStats: EarlyExpertReadStats? { get }
@@ -33,6 +33,7 @@ public protocol ForwardRunner: ContinuableLogitProducer {
 }
 
 extension ForwardRunner {
+    public var contextBytes: UInt64? { nil }
     public var earlyExpertReadStats: EarlyExpertReadStats? { nil }
     public func finishRequest() throws {}
 }

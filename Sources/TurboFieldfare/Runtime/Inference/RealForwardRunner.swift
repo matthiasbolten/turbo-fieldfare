@@ -578,7 +578,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
     /// The KV cache, for tests that read rotated keys back.
     var kvCacheForTesting: KVCacheManager? { kv }
 
-    public var contextBytes: UInt64 { kv?.allocatedBytes ?? 0 }
+    public var contextBytes: UInt64? { kv?.allocatedBytes ?? 0 }
 
     public func prepareForContinuation(expectedPosition: Int) throws {
         try finishPendingBeforeReuse()
