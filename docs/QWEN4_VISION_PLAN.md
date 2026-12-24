@@ -1,6 +1,6 @@
 # Bildeingabe für Qwen4
 
-Stand: 2026-12-22 · Basis: Branch `qwen36-vision` (`c79ceb8`). Umgesetzt;
+Stand: 2026-12-24 · Basis: Branch `qwen36-vision` (`c79ceb8`). Umgesetzt;
 offene Punkte in Abschnitt 5. Folgt auf
 [QWEN36_VISION_PLAN.md](QWEN36_VISION_PLAN.md), Abschnitt 7.
 
@@ -106,10 +106,23 @@ Datenordner, 8K Kontext, 16 Slots):
 - Nach einem Neustart der App: gespeicherten Bildchat geöffnet und mit einem
   zweiten Bild fortgesetzt. Die Antwort beschreibt beide Bilder richtig.
 
+**M1 MacBook Air mit 8 GB** (24.12.2026, `a4099ef`, macOS 27.2.1,
+Swift 6.4.4):
+
+- `TurboFieldfareRepack --vision-output` hat das Pack über das Netz
+  installiert; die Prüfung mit `--verify-vision-install` lief durch, und das
+  Manifest ist bytegleich mit dem auf dem M3 Max (SHA-256 `60b7f718…`).
+- **Keine Bilder auf dem M1.** Der Tower verlangt die Metal-Familie Apple8,
+  also M2 oder neuer. Die Grenze gilt für alle Modelle seit der Bildeingabe
+  für Gemma 4. Alle sechs Bildläufe endeten vor dem Laden des Modells mit
+  Exit 1 und der Meldung „the image tower requires an M2 or newer Apple
+  Silicon Mac“.
+- Text läuft: 3,2–3,8 tok/s bei höchstens 1.442 MiB Footprint, siehe
+  [BENCHMARKS.md](BENCHMARKS.md#qwen4-on-the-same-m1-macbook-air).
+
 ## 5. Offen
 
-- `TurboFieldfareRepack --vision-output` wurde für Qwen4 nicht über das Netz
-  ausgeführt; die App nutzt denselben Installer.
 - Kein Vergleich der Logits des ganzen Modells mit Bild gegen Transformers
   oder mlx.
-- Keine Messung auf einem Mac mit 8 GB.
+- Keine Messung mit Bild auf einem Mac mit 8 GB. Dafür ist ein M2 oder neuer
+  nötig.

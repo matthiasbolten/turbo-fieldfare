@@ -1,10 +1,10 @@
 # Benchmarks
 
 This page records TurboFieldfare measurements on an 8 GB M2 MacBook Air and a
-24 GB M5 Pro, plus Qwen 3.6 on an 8 GB M1 MacBook Air. Each number belongs to
-the workload shown. Prompt length, generated length, cache state, and hardware
-all change throughput, so ranges across workloads are not run-to-run
-variation.
+24 GB M5 Pro, plus Qwen 3.6 and Qwen4 on an 8 GB M1 MacBook Air. Each number
+belongs to the workload shown. Prompt length, generated length, cache state,
+and hardware all change throughput, so ranges across workloads are not
+run-to-run variation.
 
 Each table states its workload and decoding settings. TurboFieldfare uses the
 model installed by the [command-line instructions](../README.md#command-line-interface).
@@ -19,6 +19,7 @@ Decode rate excludes model installation, model loading, and prompt prefill.
 | 24 GB M5 Pro, [mlx-lm](#same-host-mlx-comparison) | 76.3–82.1 tok/s | 8.3–9.8 GB RSS; 14.7–15.3 GB GPU allocation |
 | M5, TurboFieldfare, Qwen 3.6 35B-A3B | 18.8-23.1 tok/s | ~1.45 GB footprint |
 | [8 GB M1 MacBook Air](#on-a-physical-8-gb-m1-macbook-air), TurboFieldfare, Qwen 3.6 35B-A3B, prefetch off | 4.0–4.9 tok/s | 1,465–1,467 MiB footprint |
+| [8 GB M1 MacBook Air](#qwen4-on-the-same-m1-macbook-air), TurboFieldfare, Qwen4 35B-A3B, thinking and prefetch off | 3.2–3.8 tok/s | 1,423–1,442 MiB footprint |
 
 Prefetch defaults off. TurboFieldfare uses the full-generation workloads below;
 MLX uses the separate [comparison workloads](#same-host-mlx-comparison).
@@ -206,6 +207,38 @@ run per case in a fresh process under `/usr/bin/time -l`.
   consistent with streaming experts from SSD.
 - How the model reached the Mac (download or copy) was not recorded. Each
   number is one measured run, not an average.
+
+### Qwen4 on the same M1 MacBook Air
+
+These rows ran on 2026-12-24 on the same model of Mac (`MacBookAir10,1`, 8 GB,
+512 GB SSD), connected to power with Low Power Mode off: macOS 27.2.1 (26B131),
+Swift 6.4.4, release build of commit `a4099ef`. The model was downloaded on
+that Mac; its `manifest.json` SHA-256 is `4f774e9a…116b473d`, matching the
+maintainer installation. Prompts, seeds, sampling, 16 expert-cache slots, 4K
+context, prefetch off, and three discarded warmups are as in the Qwen 3.6 rows
+above. One setting deviates from the
+[community protocol](COMMUNITY_BENCHMARKS.md): thinking was off
+(`--reasoning-effort off`).
+
+| Case | Prompt / generated tokens | Prefill | Decode | Peak RSS / footprint |
+| --- | --- | ---: | ---: | ---: |
+| short-explanation | 74 / 620 | 14.97 s | 3.770 tok/s | 1,075 / 1,423 MiB |
+| medium-review | 438 / 660 | 36.78 s | 3.469 tok/s | 1,037 / 1,435 MiB |
+| long-synthesis | 2,951 / 532 | 219.27 s | 3.227 tok/s | 1,081 / 1,442 MiB |
+
+- All six processes exited 0 with `stop=endOfTurn`. Each warmup produced
+  byte-identical output to its measured run, and the measured answers are
+  complete, without loops or repeated blocks. Warmup decode was 3.780, 3.561
+  and 3.184 tok/s, within 3% of the measured runs.
+- Decode was 20–27% slower than the Qwen 3.6 rows above. Prompt and generated
+  token counts differ, so this is not a same-workload comparison.
+- System swap was 727 MB before the first warmup, peaked at 958 MB between
+  runs, and was 926 MB at the end. `/usr/bin/time` reported zero swaps for the
+  model process.
+- System time was 185 of 392 s in long-synthesis.
+- Image input could not be measured: the image tower requires an M2 or newer
+  Mac, and all image runs were refused before the model was loaded.
+- Each number is one measured run, not an average.
 
 ## Same-host MLX comparison
 
