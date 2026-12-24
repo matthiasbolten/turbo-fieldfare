@@ -964,6 +964,7 @@ public actor MultimodalConversation {
             // embedding sequence here keeps the two from ever disagreeing on
             // disk.
             for index in range { embeddingTokenIDs[index] = 0 }
+            await ModelTurn.current?.didEncodeImage()
         }
 
         let prefillInput = spans.isEmpty ? nil : try MultimodalPrefillInput(
@@ -1127,6 +1128,7 @@ public actor MultimodalConversation {
                 throw MultimodalPromptRendererError.placeholderMismatch
             }
             spans.append(MultimodalImageSpan(tokenRange: range, features: features))
+            await ModelTurn.current?.didEncodeImage()
         }
         // As on the text path: an answer cut off inside an Inkling section
         // closes it before the turn's end-sampling token. Gemma needs nothing.

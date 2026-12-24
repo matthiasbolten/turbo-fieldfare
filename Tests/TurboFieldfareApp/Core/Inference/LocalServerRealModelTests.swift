@@ -43,6 +43,7 @@ struct LocalServerRealModelTests {
                       images: [StagedImage] = [], model: URL = LocalServerSmoke.model,
                       effort: String? = nil, options: AppRuntimeOptions = Self.options,
                       temperature: Float = 0,
+                      onPrefill: @Sendable () -> Void = {},
                       onFirstToken: @Sendable () -> Void = {}) async throws -> Turn {
         var result = Turn()
         // Without an epoch: a new chat, as the app's New Chat opens one, also
@@ -62,7 +63,8 @@ struct LocalServerRealModelTests {
             case .finished(let end): result.end = end
             case .cancelled(let end): result.end = end; result.wasCancelled = true
             case .failed(let error, _): throw error
-            case .prefillProgress, .memorySample: break
+            case .prefillProgress(let done, _): if done > 0 { onPrefill() }
+            case .memorySample: break
             }
         }
         // Token events are thinned out; the whole answer is in the mailbox.
@@ -657,6 +659,70 @@ struct LocalServerRealModelTests {
         #expect(status == 400)
         #expect(body.contains("16 expert-cache slots"))
         #expect(try await ask("Say hello.", maxNew: 4).0 == 200)
+    }
+
+    /// While the chat reads several images, the server can be switched on, answer
+    /// and be switched off. None of it waits for the last image.
+    @Test(.enabled(if: FileManager.default.fileExists(
+            atPath: "scratch/gemma4.vision.gturbo/manifest.json")),
+          .timeLimit(.minutes(5)))
+    func betweenTwoImagesTheServerGetsTheModel() async throws {
+        let data = FileManager.default.temporaryDirectory
+            .appendingPathComponent("local-server-smoke-\(UUID())", isDirectory: true)
+        try FileManager.default.createDirectory(at: data, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: data) }
+        let client = DecodeServiceInferenceClient(
+            serviceURL: try LocalServerSmoke.service(ownRunner: true, in: data),
+            appDataDirectory: data)
+        defer { client.shutdownForTermination() }
+        try await client.ensureLoaded(
+            modelDirectory: LocalServerSmoke.model.standardizedFileURL, maxContextTokens: 4_096,
+            options: Self.options, forceLogitsHead: true, onState: { _ in })
+        let fixture = URL(fileURLWithPath:
+            "Tests/TurboFieldfare/Core/Runtime/Vision/Fixtures/images/nasa-pia21216.jpg")
+        let store = AppImageAttachmentStore()
+        let images = try (0..<8).map { _ in try store.stage(fixture) }
+        defer { for image in images { try? FileManager.default.removeItem(at: image.fileURL) } }
+        let prompt = "Describe these images in one sentence."
+        let clock = ContinuousClock()
+        let sent = clock.now
+        let encoded = Mutex<Duration?>(nil)
+        let note: @Sendable () -> Void = {
+            encoded.withLock { $0 = $0 ?? sent.duration(to: clock.now) }
+        }
+        let alone = try await chat(client, prompt, maxNew: 40, images: images, onPrefill: note)
+        let encodeTime = try #require(encoded.withLock { $0 })
+
+        let isEncoded = Mutex(false)
+        async let during = chat(client, prompt, maxNew: 40, images: images,
+                                onPrefill: { isEncoded.withLock { $0 = true } })
+        try await Task.sleep(for: encodeTime / 8)
+        let began = clock.now
+        _ = try await client.startServer(port: Self.port, queueLimit: 1, prefillEnabled: true)
+        let started = began.duration(to: clock.now)
+        let withServer = try #require(client.currentInferenceMemoryBytes)
+        #expect(try await ask("Say hello.", maxNew: 1).0 == 200)
+        let answered = began.duration(to: clock.now)
+        let cut = Task { try await ask("Count from 1 to 500.", maxNew: 800) }
+        try await Task.sleep(for: .milliseconds(100))
+        try await client.stopServer()
+        let stopped = began.duration(to: clock.now)
+        print("8 images \(encodeTime); start \(started), answer \(answered), stop \(stopped)")
+        #expect(!isEncoded.withLock { $0 }, "the chat had read all its images")
+        #expect((try? await cut.value)?.0 != 200)
+        let reply = try await during
+        #expect(reply.end?.generatedTokenIDs == alone.end?.generatedTokenIDs)
+
+        // The figure an idle app shows does not keep the server's KV cache.
+        _ = try await client.startServer(port: Self.port, queueLimit: 1, prefillEnabled: true)
+        #expect(try await ask("Say hello.", maxNew: 4).0 == 200)
+        let before = try #require(client.currentInferenceMemoryBytes)
+        try await client.stopServer()
+        try await Task.sleep(for: .seconds(3))
+        let after = try #require(client.currentInferenceMemoryBytes)
+        print("memory: \(withServer) with a new server, \(before) before the stop, \(after) after it")
+        #expect(after + 200_000_000 < before)
+        await client.unload()
     }
 
     /// A replay without the image's features would answer as though the image

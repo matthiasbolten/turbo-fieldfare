@@ -341,6 +341,20 @@ private final class ServingClient: AppModelLifecycleClient, AppServerControlling
         client.memory.withLock { $0 = 987_654 }
         client.notify(.activity(AppServerActivity(isGenerating: true, queued: 0)))
         await wait(model) { $0.liveMemoryBytes == 987_654 }
+        // Switched off without a request: the server's KV cache is gone.
+        client.memory.withLock { $0 = 123_456 }
+        model.setServerEnabled(false)
+        await wait(model) { $0.serverState == .off }
+        #expect(model.liveMemoryBytes == 123_456)
+        // Freed a moment later.
+        client.memory.withLock { $0 = 100_000 }
+        client.notify(.activity(AppServerActivity()))
+        await wait(model) { $0.liveMemoryBytes == 100_000 }
+        #expect(model.serverState == .off)
+        client.memory.withLock { $0 = 234_567 }
+        model.setServerEnabled(true)
+        await wait(model) { $0.serverState.endpoint != nil }
+        #expect(model.liveMemoryBytes == 234_567)
     }
 
     @Test func aClientThatCannotServeOffersNothing() throws {

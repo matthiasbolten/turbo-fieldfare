@@ -6,9 +6,11 @@ import Synchronization
 /// Each session has a runner, and so a KV cache, of its own. They share the
 /// model's expert slots, which one step fills and reads until its GPU work is
 /// done. So exactly one session holds the model at any time, and it hands the
-/// model over only where no step is open: after a decoded token and after a
-/// prefill chunk. Everything else in `run`, such as an image encode, is
-/// exclusive. Without a second session waiting, a handover does nothing.
+/// model over only where no step is open: after a decoded token, a prefill
+/// chunk or an encoded image. Everything else in `run` is exclusive, so it must
+/// not add up to more than seconds: the other session waits for it, and so does
+/// switching the server on or off. Without a second session waiting, a handover
+/// does nothing.
 public final class ModelTurnScheduler: Sendable {
     /// Every switch makes the sessions evict each other's experts; at eight
     /// tokens two of them together were about as fast as one alone
@@ -35,10 +37,9 @@ public final class ModelTurnScheduler: Sendable {
     /// Runs `operation` holding the model. The runtime's loops inside it, also
     /// in tasks it creates with `Task {}`, hand over through `ModelTurn.current`.
     ///
-    /// `onWait` is called if another session has the model, before the wait.
-    /// That can take long, for example while the other one encodes images, so a
-    /// cancellation ends it. Once `operation` runs, a cancellation does not keep
-    /// it from getting the model back: it needs the model to clean up.
+    /// `onWait` is called if another session has the model, before the wait. A
+    /// cancellation ends the wait. Once `operation` runs, a cancellation does not
+    /// keep it from getting the model back: it needs the model to clean up.
     public func run<Value: Sendable>(
         onWait: @Sendable () -> Void = {},
         _ operation: @Sendable () async throws -> Value
@@ -105,11 +106,11 @@ public final class ModelTurnScheduler: Sendable {
 }
 
 /// A session's hold on the model, for the loops that can hand it over.
-final class ModelTurn: Sendable {
+package final class ModelTurn: Sendable {
     /// Without the `@TaskLocal` macro, for the same toolchains as `@StoredState`.
     fileprivate static let local = TaskLocal<ModelTurn?>(wrappedValue: nil)
     /// Nil when nothing schedules the model, as in the CLI.
-    static var current: ModelTurn? { local.get() }
+    package static var current: ModelTurn? { local.get() }
 
     private struct State {
         var tokens = 0
@@ -143,6 +144,9 @@ final class ModelTurn: Sendable {
         }
         if isOver { await scheduler.handOver() }
     }
+
+    /// The tower's work for the image is done; its features are the caller's.
+    package func didEncodeImage() async { await didPrefillChunk() }
 
     fileprivate func end() { state.withLock { $0.hasEnded = true } }
 }

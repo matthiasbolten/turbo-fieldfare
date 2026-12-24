@@ -126,11 +126,12 @@ extension AppModel {
             switch serverState {
             case .starting, .running:
                 serverActivity = activity
-                // The service sends its memory along; without a chat turn
-                // nothing else would refresh the figure.
-                sampleLiveMemory()
             default: break
             }
+            // The service sends its memory along, once more after the server
+            // has ended; without a chat turn nothing else would refresh the
+            // figure.
+            sampleMemoryWithServer()
         case .connectionLost(let reason):
             // Of a service that was replaced meanwhile: the model in use now
             // is not affected.
@@ -198,6 +199,7 @@ extension AppModel {
                 }
                 guard let self, generation == self.serverGeneration else { return }
                 self.serverState = .off
+                self.sampleMemoryWithServer()
             }
             return
         }
@@ -230,11 +232,16 @@ extension AppModel {
             }
             guard let self, generation == self.serverGeneration else { return }
             self.serverState = result
+            self.sampleMemoryWithServer()
             // Changed while the server was starting.
             if self.runtimeOptions.prefillEnabled != prefillEnabled {
                 self.serverPrefillDidChange()
             }
         }
+    }
+
+    private func sampleMemoryWithServer() {
+        if loadState.isReady { sampleLiveMemory() }
     }
 
     /// Prefill is chosen per request, so a running server takes it over without

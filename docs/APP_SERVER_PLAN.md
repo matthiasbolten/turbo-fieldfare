@@ -315,12 +315,13 @@ wie die Slot-Zahl ändern sich nur auf Grundlage dieser Messungen.
   `TurnGatedProducer` rufen die Decode-Schleife und alle Prefill-Schleifen einen
   Haken auf, der über eine Task-lokale Variable zum Scheduler findet. Ohne
   zweite Sitzung tut er nichts. Gewechselt wird reihum, ohne Vorrang für den
-  Chat, nach 8 Tokens oder einem Prefill-Abschnitt.
+  Chat, nach 8 Tokens, einem Prefill-Abschnitt oder einem Bild.
 - **Exklusiv außer an den Haken:** Eine Sitzung hält das Modell vom Beginn bis
   zum Ende ihres Turns und gibt es nur an den Haken ab, statt es je Schritt zu
-  holen. Bild-Encodes, Schnappschüsse und das Aufräumen nach Fehlern bleiben so
-  ohne eigene Absicherung ungestört. Dafür wartet die andere Sitzung, solange
-  Bilder gelesen werden, bei mehreren Bildern auf alle. Eine
+  holen. Der Encode eines Bildes, Schnappschüsse und das Aufräumen nach Fehlern
+  bleiben so ohne eigene Absicherung ungestört. Zwischen zwei Bildern wird
+  gewechselt; sonst müsste auch das Ein- und Ausschalten des Servers auf alle
+  Bilder eines Turns warten. Eine
   HTTP-Anfrage, die so noch vor ihrem Beginn wartet, bekommt Heartbeats und
   lässt sich abbrechen.
 - **Plätze:** Kein Umbau in `LoadedModel` und `GenerationSlot`.

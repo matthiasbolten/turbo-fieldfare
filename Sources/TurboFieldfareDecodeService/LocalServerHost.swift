@@ -128,6 +128,7 @@ actor LocalServerHost {
                 running = started
                 try? writer.write(DecodeServiceEvent(
                     kind: .serverStarted, generationID: request.requestID,
+                    currentMemoryBytes: AppMemorySampler().sample(),
                     serverPort: request.port,
                     serverModelID: started.modelID))
             } catch {
@@ -143,7 +144,9 @@ actor LocalServerHost {
                 try? writer.write(DecodeServiceEvent(
                     kind: shutdownFailure == nil ? .serverStopped : .serverFailed,
                     generationID: requestID,
-                    error: shutdownFailure.map { "the local server could not be closed: \($0)" }))
+                    error: shutdownFailure.map { "the local server could not be closed: \($0)" },
+                    currentMemoryBytes: AppMemorySampler().sample()))
+                reportFreedMemory()
             }
         }
     }
@@ -254,6 +257,22 @@ actor LocalServerHost {
             visionTowerMappedBytes: client.currentVisionTowerBytes,
             serverIsGenerating: activity.isGenerating, serverQueued: activity.queued,
             serverBlocksChat: activity.chatIsWaiting))
+    }
+
+    /// The memory of the server's runner is only gone about a second after the
+    /// stop, and an idle service sends nothing else that would say so.
+    private func reportFreedMemory() {
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(2))
+            await self?.sendMemoryWithoutServer()
+        }
+    }
+
+    private func sendMemoryWithoutServer() {
+        guard running == nil, modelIsLoaded else { return }
+        try? writer.write(DecodeServiceEvent(
+            kind: .serverStatus, generationID: UUID(),
+            currentMemoryBytes: AppMemorySampler().sample()))
     }
 
     private func beginChange() async {

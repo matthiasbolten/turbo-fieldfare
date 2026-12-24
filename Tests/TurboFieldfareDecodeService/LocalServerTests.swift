@@ -151,6 +151,7 @@ import TurboFieldfareDecodeProtocol
         #expect(event.generationID == id)
         #expect(event.kind == (fails ? .serverFailed : .serverStopped))
         #expect((event.error != nil) == fails)
+        #expect((event.currentMemoryBytes ?? 0) > 0)
     }
 
     /// A load that finds its model already there keeps the image tower, so the

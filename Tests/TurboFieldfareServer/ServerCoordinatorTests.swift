@@ -175,6 +175,32 @@ struct ServerCoordinatorTests {
         #expect(await !coordinator.isActive)
     }
 
+    /// Admitted beside a request that keeps the model, the chat has not begun
+    /// yet either, and can still be taken back.
+    @Test(arguments: [false, true]) func aChatWaitingForTheModelIsReported(isStopped: Bool) async throws {
+        let coordinator = ServerCoordinator(queueLimit: 1, chatWaitNotice: .milliseconds(20))
+        await coordinator.setInterleaves(true)
+        let gate = TestGate()
+        let request = Task { try await coordinator.run { await gate.wait() } }
+        while await !coordinator.activity.isGenerating { await Task.yield() }
+        let hasBegun = Mutex(false)
+        let chat = Task {
+            try await coordinator.run(priority: .interactive) { hasBegun.withLock { $0 = true } }
+        }
+        while await !coordinator.activity.chatIsWaiting { await Task.yield() }
+        #expect(!hasBegun.withLock { $0 })
+        if isStopped {
+            chat.cancel()
+            await #expect(throws: CancellationError.self) { try await chat.value }
+            #expect(await coordinator.activity == ServerActivity(isGenerating: true))
+        }
+        await gate.open()
+        try await request.value
+        if !isStopped { try await chat.value }
+        #expect(hasBegun.withLock { $0 } == !isStopped)
+        #expect(await coordinator.activity == ServerActivity())
+    }
+
     /// A server that ends up on the chat's runner while a chat turn runs.
     @Test func withoutInterleavingARunningChatIsWaitedFor() async throws {
         let coordinator = ServerCoordinator(queueLimit: 1)

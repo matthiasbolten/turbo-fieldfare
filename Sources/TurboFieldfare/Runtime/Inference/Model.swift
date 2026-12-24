@@ -67,7 +67,9 @@ public struct Model {
     final class StreamersBox: @unchecked Sendable {
         var streamers: [PreadExpertStreamer?]
         var layerVerified: [Bool]
-        var pleVerified = false
+        /// `ple.bin` as it was verified. Every runner reads this file, also if
+        /// another one has taken its place in the directory since.
+        var pleFile: FileHandle?
         init(numLayers: Int) {
             self.streamers = Array(repeating: nil, count: numLayers)
             self.layerVerified = Array(repeating: false, count: numLayers)
@@ -353,24 +355,31 @@ public struct Model {
         guard let ple = manifest.ple, let entry = manifest.files[ple.file] else {
             throw ModelError.missingFile(name: "ple.bin")
         }
-        let handle = FileHandle(fileDescriptor: try modelDirectory.openFile(ple.file),
+        return try streamersQueue.sync {
+            let verified = try streamersBox.pleFile ?? openVerifiedPLEFile(ple.file, entry: entry)
+            streamersBox.pleFile = verified
+            // One each, because a runner closes its own.
+            let copy = fcntl(verified.fileDescriptor, F_DUPFD_CLOEXEC, 0)
+            guard copy >= 0 else { throw ModelError.posixFailed(call: "dup(ple.bin)", errno: errno) }
+            return FileHandle(fileDescriptor: copy, closeOnDealloc: true)
+        }
+    }
+
+    private func openVerifiedPLEFile(_ name: String, entry: ManifestFileEntry) throws -> FileHandle {
+        let handle = FileHandle(fileDescriptor: try modelDirectory.openFile(name),
                                 closeOnDealloc: true)
-        try streamersQueue.sync {
-            guard !streamersBox.pleVerified else { return }
-            let actualSize = try modelDirectory.fileSize(
-                fileDescriptor: handle.fileDescriptor, relativePath: ple.file)
-            guard actualSize == entry.size else {
-                throw ModelError.tensorSizeMismatch(
-                    name: ple.file, expected: entry.size, actual: actualSize)
-            }
-            switch integrityPolicy {
-            case .fullSha256:
-                try Sha256Verifier.verifyFile(fileDescriptor: handle.fileDescriptor,
-                                              named: ple.file, expectedHex: entry.sha256)
-            case .sizeCheckTrustedReceipt:
-                break
-            }
-            streamersBox.pleVerified = true
+        let actualSize = try modelDirectory.fileSize(
+            fileDescriptor: handle.fileDescriptor, relativePath: name)
+        guard actualSize == entry.size else {
+            throw ModelError.tensorSizeMismatch(
+                name: name, expected: entry.size, actual: actualSize)
+        }
+        switch integrityPolicy {
+        case .fullSha256:
+            try Sha256Verifier.verifyFile(fileDescriptor: handle.fileDescriptor,
+                                          named: name, expectedHex: entry.sha256)
+        case .sizeCheckTrustedReceipt:
+            break
         }
         return handle
     }

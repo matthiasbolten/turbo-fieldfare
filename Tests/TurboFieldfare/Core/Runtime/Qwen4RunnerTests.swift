@@ -174,6 +174,28 @@ import Testing
         }
     }
 
+    /// A second runner on the model, the local server's, must not pick up a
+    /// file that nobody verified.
+    @Test func everyRunnerReadsTheVerifiedPLEFile() throws {
+        let toy = try Qwen4Toy.build(seed: 0x0A4E_0001)
+        defer { try? FileManager.default.removeItem(at: toy.root) }
+        let ctx = try MetalContext()
+        let url = toy.model.appendingPathComponent("ple.bin")
+        let model = try Model.load(directoryURL: toy.model, device: ctx.device, expecting: toy.arch)
+        let intact = try Data(contentsOf: url)
+        do {
+            _ = try Qwen4ForwardRunner(model: model, context: ctx, maxContext: 16, chunkTokens: 1)
+        }
+        var other = intact
+        other[0] ^= 1
+        try other.write(to: url, options: .atomic)
+        // The first runner has closed its own; the model's is still open.
+        let file = try model.openPLEFile()
+        var bytes = [UInt8](repeating: 0, count: 16)
+        #expect(pread(file.fileDescriptor, &bytes, 16, 0) == 16)
+        #expect(bytes == Array(intact.prefix(16)))
+    }
+
     /// A failed read keeps its errno; only the end of the file is corruption.
     @Test func pleReadErrorsAreToldApart() throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("ple-read-\(UUID().uuidString)")

@@ -64,10 +64,11 @@ model load.
 
 - **Chat and requests at the same time.** On a Mac with at least 16 GB, the
   server gets a KV cache of its own. One HTTP request and one chat turn can then
-  run together. They take turns on the model every eight tokens and after every
-  prefill chunk, so each runs at about half speed, and neither has to read its
-  context again because of the other. Reading an image is not interrupted: the
-  other side waits for that long. A streaming client gets heartbeats meanwhile.
+  run together. They take turns on the model every eight tokens, after every
+  prefill chunk and after every image, so each runs at about half speed, and
+  neither has to read its context again because of the other. A single image is
+  not interrupted: the other side waits for that long. A streaming client gets
+  heartbeats meanwhile.
 - **Memory.** The second KV cache is as large as the chat's: about 430 MB more
   for Gemma 4 with 8K context, 910 MB with 32K. It is there only while the
   server is on.

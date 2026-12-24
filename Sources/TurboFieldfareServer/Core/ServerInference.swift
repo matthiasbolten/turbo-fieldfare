@@ -313,7 +313,8 @@ public struct ServerActivity: Equatable, Sendable {
     public var isGenerating: Bool
     /// HTTP requests waiting for their turn.
     public var queued: Int
-    /// The chat waits until the HTTP request that runs is over.
+    /// The chat has not begun, because of the HTTP request that runs: until it
+    /// is over, or if the two sides interleave, until it hands the model over.
     public var chatIsWaiting: Bool
 
     public init(isGenerating: Bool = false, queued: Int = 0, chatIsWaiting: Bool = false) {
@@ -343,6 +344,11 @@ public actor ServerCoordinator {
     private var requestIsActive = false
     private var chatIsActive = false
     private var interleaves = false
+    /// The admitted chat turn that does not have the model yet.
+    private var chatWithoutModel: UUID?
+    private var chatWaitsForModel = false
+    /// A handover usually comes within a few tokens; that is not worth a notice.
+    private let chatWaitNotice: Duration
     /// Every operation runs through it, so that work for a second runner can
     /// also find a safe moment while the first one generates.
     public nonisolated let turns: ModelTurnScheduler
@@ -355,9 +361,11 @@ public actor ServerCoordinator {
     /// it must not block.
     public init(queueLimit: Int,
                 turns: ModelTurnScheduler = ModelTurnScheduler(),
+                chatWaitNotice: Duration = .milliseconds(500),
                 onActivity: (@Sendable (ServerActivity) -> Void)? = nil) {
         self.queueLimit = queueLimit
         self.turns = turns
+        self.chatWaitNotice = chatWaitNotice
         self.onActivity = onActivity
     }
 
@@ -375,7 +383,8 @@ public actor ServerCoordinator {
         ServerActivity(
             isGenerating: requestIsActive,
             queued: waiters.count { $0.priority == .request },
-            chatIsWaiting: requestIsActive && waiters.contains { $0.priority == .interactive })
+            chatIsWaiting: requestIsActive
+                && (chatWaitsForModel || waiters.contains { $0.priority == .interactive }))
     }
 
     /// Keeps HTTP requests waiting until the next interactive turn has begun.
@@ -443,10 +452,37 @@ public actor ServerCoordinator {
         let wasQueued = try await acquire(priority, onQueued: onQueued)
         defer { release(priority) }
         // Admitted beside the other side, it may still have to wait for the
-        // model, and for long if that one encodes images.
-        return try await turns.run(onWait: { if !wasQueued { onQueued() } }) {
-            try await operation(prepared)
+        // model, for example while that one encodes an image.
+        guard priority == .interactive else {
+            return try await turns.run(onWait: { if !wasQueued { onQueued() } }) {
+                try await operation(prepared)
+            }
         }
+        let id = UUID()
+        chatWithoutModel = id
+        defer { chatHasModel(id) }
+        return try await turns.run(onWait: {
+            if !wasQueued { onQueued() }
+            Task { await self.noticeChatWait(id) }
+        }) {
+            await self.chatHasModel(id)
+            return try await operation(prepared)
+        }
+    }
+
+    private func noticeChatWait(_ id: UUID) async {
+        try? await Task.sleep(for: chatWaitNotice)
+        guard chatWithoutModel == id else { return }
+        chatWaitsForModel = true
+        reportActivity()
+    }
+
+    /// Or does not wait for it any more.
+    private func chatHasModel(_ id: UUID) {
+        guard chatWithoutModel == id else { return }
+        chatWithoutModel = nil
+        chatWaitsForModel = false
+        reportActivity()
     }
 
     private func canStart(_ priority: ServerTurnPriority) -> Bool {
@@ -1225,6 +1261,7 @@ public actor ServerModelSession: ServerInferenceBackend {
                 throw MultimodalPromptRendererError.placeholderMismatch
             }
             spans.append(MultimodalImageSpan(tokenRange: range, features: features))
+            await ModelTurn.current?.didEncodeImage()
         }
         return try MultimodalPrefillInput(
             effectiveTokenIDs: bridge.effectiveTokenIDs,
@@ -1276,7 +1313,7 @@ public actor ServerModelSession: ServerInferenceBackend {
     /// KV. Nil when no image is left to place.
     private func encodeImages(
         _ layout: ImagePromptLayout, after cachedTokens: Int
-    ) throws -> MultimodalPrefillInput? {
+    ) async throws -> MultimodalPrefillInput? {
         guard let visionRuntime else {
             throw ServerRequestError.invalid(
                 message: "image support is unavailable",
@@ -1299,6 +1336,7 @@ public actor ServerModelSession: ServerInferenceBackend {
             spans.append(MultimodalImageSpan(
                 tokenRange: (range.lowerBound - cachedTokens)..<(range.upperBound - cachedTokens),
                 features: features))
+            await ModelTurn.current?.didEncodeImage()
         }
         guard !spans.isEmpty else { return nil }
         let suffix = Array(ids.dropFirst(cachedTokens))
@@ -1341,6 +1379,7 @@ public actor ServerModelSession: ServerInferenceBackend {
                     try Task.checkCancellation()
                     features[entry.id] = try encodeTurnImage(
                         entry.image, visionRuntime: visionRuntime)
+                    await ModelTurn.current?.didEncodeImage()
                 }
             }
             return try MultimodalPrompt.render(
@@ -1465,8 +1504,8 @@ public actor ServerModelSession: ServerInferenceBackend {
             effectivePromptIDs = effective
             completionStart = .resume(cachedPromptTokens: cached)
             // Only the images after the cached prefix are encoded.
-            multimodalInput = try imageLayout.flatMap {
-                try encodeImages($0, after: cached)
+            if let imageLayout {
+                multimodalInput = try await encodeImages(imageLayout, after: cached)
             }
         case .restore(let effective, let snapshot):
             // Back to the end of the previous prompt; the rest, the canonical
@@ -1475,8 +1514,9 @@ public actor ServerModelSession: ServerInferenceBackend {
             ServerLog.promptCacheRestore(cachedTokens: snapshot.state.position)
             effectivePromptIDs = effective
             completionStart = .restore(snapshot)
-            multimodalInput = try imageLayout.flatMap {
-                try encodeImages($0, after: snapshot.state.position)
+            if let imageLayout {
+                multimodalInput = try await encodeImages(
+                    imageLayout, after: snapshot.state.position)
             }
         case .renderThenResume(let cached):
             // Build the new turn as a continuation on the cached KV rather than
@@ -1509,7 +1549,7 @@ public actor ServerModelSession: ServerInferenceBackend {
                 multimodalInput = nil
             } else if let imageLayout {
                 effectivePromptIDs = imageLayout.tokenIDs
-                multimodalInput = try encodeImages(imageLayout, after: 0)
+                multimodalInput = try await encodeImages(imageLayout, after: 0)
             } else {
                 let rendered = try await renderMultimodal(request)
                 effectivePromptIDs = rendered.effectiveTokenIDs

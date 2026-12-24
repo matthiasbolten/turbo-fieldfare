@@ -565,8 +565,8 @@ vision tower instead of loading its own.
   step must not lose a slot its GPU work still reads. So only one session holds
   the model at a time.
   [`ModelTurnScheduler`](../Sources/TurboFieldfare/Runtime/Generation/ModelTurnScheduler.swift)
-  passes it on, longest waiting first, after eight decoded tokens or one prefill
-  chunk, when no step is open. The decode and prefill loops call it; without a
+  passes it on, longest waiting first, after eight decoded tokens, one
+  prefill chunk or one image, when no step is open. The loops over them call it; without a
   second session it does nothing. Each session computes exactly what it computes
   alone.
 - **One queue.** Every chat turn, every restore of a saved chat and every HTTP

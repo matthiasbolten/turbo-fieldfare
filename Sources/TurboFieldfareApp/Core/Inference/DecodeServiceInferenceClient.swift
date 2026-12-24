@@ -31,7 +31,8 @@ public final class DecodeServiceInferenceClient: AppModelLifecycleClient,
     public static let conversationRestoreTimeout: Duration = .seconds(1_800)
 
     /// Binding a port is instant; ending the server waits for a request to
-    /// notice, which takes at most one prefill chunk.
+    /// notice, which takes at most one prefill chunk or image. A chat that is
+    /// running delays both for as long.
     public static let serverCommandTimeout: Duration = .seconds(60)
 
     private let connection = Mutex(Connection())
@@ -568,6 +569,7 @@ public final class DecodeServiceInferenceClient: AppModelLifecycleClient,
             throw AppInferenceError.unknown(
                 event.error ?? "the decode service refused to start the server")
         }
+        noteMemory(event)
         return AppServerEndpoint(port: port, modelID: modelID)
     }
 
@@ -587,7 +589,13 @@ public final class DecodeServiceInferenceClient: AppModelLifecycleClient,
                     event.error
                         ?? "the decode service did not confirm that the local server ended")
             }
+            noteMemory(event)
         }
+    }
+
+    private func noteMemory(_ event: DecodeServiceEvent) {
+        guard let bytes = event.currentMemoryBytes else { return }
+        inferenceMemory.withLock { $0 = bytes }
     }
 
     public func shutdownForTermination() {
