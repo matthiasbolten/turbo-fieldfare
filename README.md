@@ -213,8 +213,9 @@ from 100% to 200%. Changes apply immediately and are remembered across launches.
 
 Turn on **Local Server** in the right pane to let other programs on this Mac
 use the loaded model through the OpenAI-compatible API. Chat and server share
-one model and take turns; a chat message goes next, after a request that is
-already running. The server is off by default. See
+one model. On a Mac with 16 GB or more they can answer at the same time, each at
+about half the speed; with less memory, a chat message waits for a request that
+is already running. The server is off by default. See
 [Run it inside the Mac app](docs/OPENAI_SERVER.md#run-it-inside-the-mac-app).
 
 #### Conversation history

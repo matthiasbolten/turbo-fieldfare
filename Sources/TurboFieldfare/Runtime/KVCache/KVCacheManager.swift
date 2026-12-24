@@ -65,6 +65,11 @@ public final class KVCacheManager {
     public private(set) var position: Int = 0
     public private(set) var highWaterPosition: Int = 0
 
+    /// K and V of all layers.
+    var allocatedBytes: UInt64 {
+        zip(strides, capacityTokens).reduce(0) { $0 + UInt64(2 * $1.0 * $1.1) }
+    }
+
     private static let fp16Size = 2
 
     public init(device: MTLDevice,

@@ -21,6 +21,7 @@ import Testing
         struct Failure: Error {}
         let state = Mutex(State())
         let maxContext = 4_096
+        var contextBytes: UInt64 { 0 }
         let counters = ForwardRunnerCounters()
         let answer: Int
         let vocab: Int
@@ -58,6 +59,7 @@ import Testing
         let base: StubRunner
         init(_ base: StubRunner) { self.base = base }
         var maxContext: Int { base.maxContext }
+        var contextBytes: UInt64 { 0 }
         var counters: ForwardRunnerCounters { base.counters }
         var continuationPosition: Int { base.continuationPosition }
         func prepareForContinuation(expectedPosition: Int) throws {

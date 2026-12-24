@@ -758,7 +758,8 @@ public final class DecodeServiceInferenceClient: AppModelLifecycleClient,
             }
             self?.notifyServerObserver(.activity(AppServerActivity(
                 isGenerating: event.serverIsGenerating ?? false,
-                queued: event.serverQueued ?? 0)))
+                queued: event.serverQueued ?? 0,
+                blocksChat: event.serverBlocksChat ?? false)))
         }) { [weak self] router, error in
             self?.invalidateConnection(expecting: router)
             self?.notifyServerObserver(.connectionLost("\(error)"))

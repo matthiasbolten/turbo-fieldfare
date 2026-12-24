@@ -43,6 +43,15 @@ public struct Model {
     public var sourceSnapshotHash: String? { manifest.sourceSnapshotHash }
     public var sharedExpertWeightBits: Int { manifest.quant?.sharedExpert.weightBits ?? 8 }
 
+    /// What `slots` expert slots in every layer take.
+    public func expertCacheBytes(slots: Int) -> UInt64 {
+        let page = UInt64(getpagesize())
+        return (0..<packedExpertsLayout.numLayers).reduce(0) { sum, layer in
+            let stride = packedExpertsLayout.expertStride(layer: layer)
+            return sum + UInt64(max(0, slots)) * ((stride + page - 1) / page * page)
+        }
+    }
+
     let residentBuffer: ResidentBuffer
     let residentIndex: ResidentIndex
     let packedExpertsLayout: PackedExpertsLayout

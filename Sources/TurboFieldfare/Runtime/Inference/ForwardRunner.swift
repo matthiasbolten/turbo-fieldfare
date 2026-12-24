@@ -22,6 +22,9 @@ public struct ForwardRunnerCounters: Sendable, Equatable {
 /// loaded model's family.
 public protocol ForwardRunner: ContinuableLogitProducer {
     var maxContext: Int { get }
+    /// What the runner has allocated for the context: its KV cache, and
+    /// whatever else grows with `maxContext`.
+    var contextBytes: UInt64 { get }
     var counters: ForwardRunnerCounters { get }
     /// Nil unless the runner was built with early expert reads.
     var earlyExpertReadStats: EarlyExpertReadStats? { get }

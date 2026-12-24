@@ -551,13 +551,31 @@ of the previous prompt (see [Images: Inkling 2 Mini](#inkling-2-mini)).
 
 The decode service can also run the HTTP server, on the model the chat uses.
 [`LocalServerHost`](../Sources/TurboFieldfareDecodeService/LocalServerHost.swift)
-starts and stops it. `ServerModelSession.sharing` adopts the loaded model,
-runner and vision tower instead of loading its own.
+starts and stops it. `ServerModelSession.sharing` adopts the loaded model and
+vision tower instead of loading its own.
 
-- **One turn at a time.** Every chat turn, every restore of a saved chat and
-  every HTTP request passes through one `ServerCoordinator`. Chat turns are
-  always admitted and go to the front; the queue limit counts HTTP requests.
-- **One KV cache.** Whoever runs next owns it. Before an HTTP request, the chat
+- **Two sessions.** The server gets a runner of its own, with its own KV cache
+  and scratch buffers, if
+  [`ServerRunnerAdmission`](../Sources/TurboFieldfareDecodeService/ServerRunnerAdmission.swift)
+  finds enough memory: at least 16 GB, and room for two
+  caches as large as the one the chat's runner has allocated.
+  `TURBO_FIELDFARE_SERVER_RUNNER=own` or `shared` in the service's environment
+  overrides that for diagnostics.
+- **Taking turns on the model.** Both runners use the same expert slots, and a
+  step must not lose a slot its GPU work still reads. So only one session holds
+  the model at a time.
+  [`ModelTurnScheduler`](../Sources/TurboFieldfare/Runtime/Generation/ModelTurnScheduler.swift)
+  passes it on, longest waiting first, after eight decoded tokens or one prefill
+  chunk, when no step is open. The decode and prefill loops call it; without a
+  second session it does nothing. Each session computes exactly what it computes
+  alone.
+- **One queue.** Every chat turn, every restore of a saved chat and every HTTP
+  request passes through one `ServerCoordinator`. It runs one request at a time,
+  and beside it one chat turn if there are two runners. Chat turns are always
+  admitted; the queue limit counts HTTP requests.
+- **One KV cache, if memory is short.** The server then uses the chat's runner,
+  the two sides exclude each other, and a waiting chat turn goes to the front.
+  Whoever runs next owns the KV. Before an HTTP request, the chat
   gives up the KV but keeps its token record and image features
   (`surrenderKV()`), and its next turn replays them. Before a chat turn, the
   server drops its prompt cache (`releaseKV()`). Neither side continues from

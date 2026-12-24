@@ -19,6 +19,10 @@ public enum ContextAdmission {
     // owns its slots; the streamer rounds each allocation to the host page size.
     private static let expertStrideBytes = 3_358_720
 
+    /// The expert cache that `nonKVRuntimeFootprintBytes` was measured with:
+    /// Gemma 4 with 16 slots in each of its 30 layers.
+    public static let measuredExpertCacheBytes = UInt64(16 * 30 * expertStrideBytes)
+
     private static func additionalExpertCacheBytes(config: ArchConfig, slots: Int) -> UInt64 {
         let page = Int(getpagesize())
         let slotBytes = ((expertStrideBytes + page - 1) / page) * page

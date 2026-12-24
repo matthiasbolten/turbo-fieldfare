@@ -397,10 +397,12 @@ public struct DecodeServiceEvent: Codable, Sendable {
     public var runner: DecodeRunnerDiagnostics?
     public var serverPort: Int?
     public var serverModelID: String?
-    /// An HTTP request holds the model.
+    /// An HTTP request is running.
     public var serverIsGenerating: Bool?
-    /// HTTP requests waiting for it.
+    /// HTTP requests waiting for their turn.
     public var serverQueued: Int?
+    /// The chat waits until that request is over.
+    public var serverBlocksChat: Bool?
 
     public init(kind: DecodeServiceEventKind, generationID: UUID,
                 sequence: UInt64 = 0, textDelta: String = "",
@@ -426,7 +428,9 @@ public struct DecodeServiceEvent: Codable, Sendable {
                 serverPort: Int? = nil,
                 serverModelID: String? = nil,
                 serverIsGenerating: Bool? = nil,
-                serverQueued: Int? = nil) {
+                serverQueued: Int? = nil,
+                serverBlocksChat: Bool? = nil) {
+        self.serverBlocksChat = serverBlocksChat
         self.serverPort = serverPort
         self.serverModelID = serverModelID
         self.serverIsGenerating = serverIsGenerating

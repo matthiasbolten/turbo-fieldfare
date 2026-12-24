@@ -8,7 +8,9 @@ import TurboFieldfareServerCore
 ///
 /// Start and stop come from the input thread through `submit`, not through the
 /// command loop: the loop waits for a whole chat turn, and switching the server
-/// off must not. Both sides of the model take turns through `coordinator`.
+/// off must not. Both sides of the model go through `coordinator`: with a
+/// runner of its own the server generates while the chat does, otherwise the
+/// two take the chat's runner in turn.
 actor LocalServerHost {
     private enum Command: Sendable {
         case start(DecodeStartServerRequest)
@@ -153,10 +155,11 @@ actor LocalServerHost {
             throw AppInferenceError.invalidRequest("The server settings are out of range.")
         }
         let shared = try await client.sharedRuntime()
+        let own = await ownRunner(beside: shared)
         let session = try ServerModelSession.sharing(ServerSharedRuntime(
             modelDirectory: shared.modelDirectory, context: shared.context,
             model: shared.model, tokenizer: shared.tokenizer,
-            runner: shared.runner, scratch: shared.scratch,
+            runner: own?.runner ?? shared.runner, scratch: own?.scratch ?? shared.scratch,
             configuration: shared.configuration,
             visionRuntime: shared.visionRuntime,
             visionRuntimeError: shared.visionRuntimeError,
@@ -164,11 +167,15 @@ actor LocalServerHost {
             visionPackURL: visionPack.url, visionPackBaseline: visionPack.baseline))
         await session.setPrefillEnabled(request.prefillEnabled)
         await coordinator.setQueueLimit(request.queueLimit)
+        // No request is left from the last server, which may have been set up
+        // the other way.
+        await coordinator.setInterleaves(own != nil)
         let modelID = request.modelID ?? session.defaultModelID
         let server = TurboFieldfareHTTPServer(
             modelID: modelID,
             queueLimit: request.queueLimit,
-            backend: SharedModelBackend(session: session, client: client),
+            backend: own == nil
+                ? SharedRunnerBackend(session: session, client: client) : session,
             coordinator: coordinator,
             chatDialect: session.chatDialect,
             visionCapability: session.visionCapability,
@@ -180,9 +187,30 @@ actor LocalServerHost {
             throw error
         }
         return Running(id: request.requestID, modelID: modelID,
-                       releaseKV: { await session.releaseKV() },
+                       releaseKV: { [hasOwnRunner = own != nil] in
+                           if !hasOwnRunner { await session.releaseKV() }
+                       },
                        setPrefill: { await session.setPrefillEnabled($0) },
                        shutdown: { try await server.shutdown() })
+    }
+
+    /// Nil when memory does not allow one, or it could not be made. The server
+    /// then works all the same, taking turns with the chat.
+    private func ownRunner(beside shared: AppSharedRuntime) async -> ServerRunner? {
+        guard ServerRunnerAdmission.allowsOwnRunner(
+            contextBytes: shared.runner.contextBytes,
+            expertCacheBytes: shared.model.expertCacheBytes(
+                slots: shared.configuration.expertCacheSlots),
+            hostMemoryBytes: ContextAdmission.hostMemoryBytes,
+            environment: ProcessInfo.processInfo.environment) else { return nil }
+        do {
+            // The chat may be generating on the same model.
+            return try await coordinator.turns.run { try ServerRunner(beside: shared) }
+        } catch {
+            FileHandle.standardError.write(Data(
+                "Local server without a runner of its own: \(error)\n".utf8))
+            return nil
+        }
     }
 
     private func stopRunning() async {
@@ -224,7 +252,8 @@ actor LocalServerHost {
             kind: .serverStatus, generationID: running.id,
             currentMemoryBytes: AppMemorySampler().sample(),
             visionTowerMappedBytes: client.currentVisionTowerBytes,
-            serverIsGenerating: activity.isGenerating, serverQueued: activity.queued))
+            serverIsGenerating: activity.isGenerating, serverQueued: activity.queued,
+            serverBlocksChat: activity.chatIsWaiting))
     }
 
     private func beginChange() async {
@@ -251,8 +280,8 @@ actor LocalServerHost {
     }
 }
 
-/// The server's session behind the chat's: every request takes the KV first.
-private struct SharedModelBackend: ServerInferenceBackend {
+/// The server's session on the chat's runner: every request takes the KV first.
+private struct SharedRunnerBackend: ServerInferenceBackend {
     let session: ServerModelSession
     let client: RealInferenceClient
 

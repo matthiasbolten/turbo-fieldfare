@@ -86,6 +86,11 @@ public final class Qwen4ForwardRunner: ForwardRunner, ChunkedPrefillRunner, Cont
     private let gdn: GDN
     private let gdnState: GDNStateManager
     private let kv: KVCacheManager
+    public var contextBytes: UInt64 {
+        layers.reduce(kv.allocatedBytes) { sum, layer in
+            sum + UInt64((layer.indexer?.rawKeys.length ?? 0) + (layer.indexer?.blockKeys.length ?? 0))
+        }
+    }
     private let shared: SharedExpertRuntime
     private let prefillShared: PrefillSharedExpert
     private let moe: MoE
@@ -408,6 +413,7 @@ public final class Qwen4ForwardRunner: ForwardRunner, ChunkedPrefillRunner, Cont
             try await run(tokens: chunk, startPosition: startPosition + done, logits: last ? logits : nil)
             done += chunk.count
             onProgress(done)
+            await ModelTurn.current?.didPrefillChunk()
         }
         return PrefillResult(newPosition: position, seed: .logitsWritten)
     }
@@ -1113,6 +1119,7 @@ extension Qwen4ForwardRunner: MultimodalPrefillRunner {
                                 deltaAfter: positions.deltaAt[end]))
                 done = end
                 onProgress(done)
+                await ModelTurn.current?.didPrefillChunk()
             }
         } catch {
             // A stop or failure inside an image: the rest of it needs its

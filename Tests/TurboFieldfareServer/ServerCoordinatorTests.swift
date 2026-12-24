@@ -1,5 +1,6 @@
 import Synchronization
 import Testing
+@testable import TurboFieldfare
 @testable import TurboFieldfareServerCore
 
 private actor TestGate {
@@ -12,6 +13,23 @@ private actor TestGate {
     func open() {
         continuation?.resume()
         continuation = nil
+    }
+}
+
+private extension ServerCoordinator {
+    /// An operation that lets the other side have the model while it waits.
+    nonisolated func runInParts(_ gate: TestGate, priority: ServerTurnPriority = .request,
+                                _ start: @escaping @Sendable () -> Void) async throws {
+        try await run(priority: priority) {
+            start()
+            let isOpen = Mutex(false)
+            let waiting = Task { await gate.wait(); isOpen.withLock { $0 = true } }
+            while !isOpen.withLock({ $0 }) {
+                await ModelTurn.current?.didPrefillChunk()
+                await Task.yield()
+            }
+            await waiting.value
+        }
     }
 }
 
@@ -62,7 +80,8 @@ struct ServerCoordinatorTests {
 
         let chat = Task { try await coordinator.run(priority: .interactive) { note("chat") } }
         while await coordinator.queuedCount != 3 { await Task.yield() }
-        #expect(await coordinator.activity == ServerActivity(isGenerating: true, queued: 2))
+        #expect(await coordinator.activity
+            == ServerActivity(isGenerating: true, queued: 2, chatIsWaiting: true))
         await #expect(throws: ServerRequestError.queueFull) {
             try await coordinator.run { note("http 4") }
         }
@@ -117,6 +136,60 @@ struct ServerCoordinatorTests {
         #expect(seen.withLock { $0 } == [
             ServerActivity(queued: 1), ServerActivity(isGenerating: true), ServerActivity(),
         ])
+    }
+
+    /// Each side has a runner of its own: one request and one chat turn at the
+    /// same time, and the queue limit is the requests' alone.
+    @Test func interleavingRunsOneOfEachSide() async throws {
+        let coordinator = ServerCoordinator(queueLimit: 1)
+        await coordinator.setInterleaves(true)
+        let requestGate = TestGate(), chatGate = TestGate()
+        let order = Mutex<[String]>([])
+        @Sendable func note(_ name: String) { order.withLock { $0.append(name) } }
+        // The gates stand for a step that hands the model over.
+        let request = Task { try await coordinator.runInParts(requestGate) { note("http 1") } }
+        while await !coordinator.activity.isGenerating { await Task.yield() }
+        let chat = Task {
+            try await coordinator.runInParts(chatGate, priority: .interactive) { note("chat 1") }
+        }
+        while order.withLock({ $0.count }) != 2 { await Task.yield() }
+        #expect(await coordinator.activity == ServerActivity(isGenerating: true))
+        // Of the same side, the next one waits.
+        let secondChat = Task {
+            try await coordinator.run(priority: .interactive) { note("chat 2") }
+        }
+        while await coordinator.queuedCount != 1 { await Task.yield() }
+        #expect(await coordinator.activity.chatIsWaiting)
+        let secondRequest = Task { try await coordinator.run { note("http 2") } }
+        while await coordinator.activity.queued != 1 { await Task.yield() }
+        await #expect(throws: ServerRequestError.queueFull) { try await coordinator.run {} }
+        // A hold is for sides that share the KV.
+        await coordinator.holdForInteractive(limit: .seconds(60))
+        await requestGate.open()
+        try await request.value
+        try await secondRequest.value
+        #expect(order.withLock { $0 } == ["http 1", "chat 1", "http 2"])
+        await chatGate.open()
+        try await chat.value
+        try await secondChat.value
+        #expect(await !coordinator.isActive)
+    }
+
+    /// A server that ends up on the chat's runner while a chat turn runs.
+    @Test func withoutInterleavingARunningChatIsWaitedFor() async throws {
+        let coordinator = ServerCoordinator(queueLimit: 1)
+        await coordinator.setInterleaves(true)
+        let gate = TestGate()
+        let chat = Task { try await coordinator.runInParts(gate, priority: .interactive) {} }
+        while await !coordinator.isActive { await Task.yield() }
+        await coordinator.setInterleaves(false)
+        let request = Task { try await coordinator.run {} }
+        while await coordinator.activity.queued != 1 { await Task.yield() }
+        // And the other way round it may start at once.
+        await coordinator.setInterleaves(true)
+        try await request.value
+        await gate.open()
+        try await chat.value
     }
 
     /// Restoring a chat and sending to it are two turns. A request that waits

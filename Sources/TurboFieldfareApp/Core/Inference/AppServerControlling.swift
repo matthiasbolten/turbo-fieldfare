@@ -18,10 +18,14 @@ public struct AppServerEndpoint: Equatable, Sendable {
 public struct AppServerActivity: Equatable, Sendable {
     public var isGenerating: Bool
     public var queued: Int
+    /// The chat waits until the request that runs is over. Only when the two
+    /// share one KV cache; otherwise they generate at the same time.
+    public var blocksChat: Bool
 
-    public init(isGenerating: Bool = false, queued: Int = 0) {
+    public init(isGenerating: Bool = false, queued: Int = 0, blocksChat: Bool = false) {
         self.isGenerating = isGenerating
         self.queued = queued
+        self.blocksChat = blocksChat
     }
 }
 

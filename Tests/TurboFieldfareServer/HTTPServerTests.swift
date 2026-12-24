@@ -700,6 +700,52 @@ struct HTTPServerTests {
         try await server.shutdown()
     }
 
+    /// Admitted beside a chat that keeps the model, as while it encodes images:
+    /// the client hears from the server, and can leave.
+    @Test func aRequestWaitingForTheModelIsAliveAndCanBeCancelled() async throws {
+        let coordinator = ServerCoordinator(queueLimit: 1)
+        await coordinator.setInterleaves(true)
+        let backend = QueueHeartbeatBackend()
+        let server = TurboFieldfareHTTPServer(
+            modelID: "test-model",
+            queueLimit: 1,
+            backend: backend,
+            coordinator: coordinator,
+            heartbeatInterval: .milliseconds(50))
+        let channel = try await server.start(port: 0)
+        let port = try #require(channel.localAddress?.port)
+        let (hold, letGo) = AsyncStream.makeStream(of: Void.self)
+        let chat = Task {
+            try await coordinator.run(priority: .interactive) { for await _ in hold {} }
+        }
+        while await !coordinator.isActive { await Task.yield() }
+
+        let socket = try connectedSocket(port: port)
+        try writeAll(socket: socket, text: httpRequest(
+            port: port,
+            body: #"{"model":"test-model","messages":[{"role":"user","content":"hi"}],"stream":true}"#,
+            connection: "keep-alive"))
+        let response = Result {
+            try readUntil(socket: socket, timeoutMilliseconds: 2_000,
+                          condition: { $0.contains(": ping\n\n") })
+        }
+        #expect(await coordinator.activity.isGenerating)
+        Darwin.close(socket)
+        let deadline = ContinuousClock.now + .seconds(2)
+        while await coordinator.activity.isGenerating, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        // The chat still has the model.
+        #expect(await !coordinator.activity.isGenerating)
+        #expect(await coordinator.isActive)
+        #expect(await backend.startedCount == 0)
+
+        letGo.finish()
+        try await chat.value
+        try await server.shutdown()
+        #expect(try response.get().contains(#""role":"assistant""#))
+    }
+
     @Test func queueLimitBoundsRequestsBeforePreparation() async throws {
         let backend = AdmissionBlockingPreparationBackend()
         let server = TurboFieldfareHTTPServer(

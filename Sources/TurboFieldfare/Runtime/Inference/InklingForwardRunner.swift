@@ -70,6 +70,10 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
     // Per-visit state.
     private let kCaches: [MTLBuffer]
     private let vCaches: [MTLBuffer]
+    /// Per visit, so a layer inside the loop counts once for every pass.
+    public var contextBytes: UInt64 {
+        (kCaches + vCaches).reduce(0) { $0 + UInt64($1.length) }
+    }
     private let capacities: [Int]
     private let convStates: [[MTLBuffer]]      // k, v, post-attention, post-MLP
 
@@ -414,6 +418,7 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
             cursor += chunk.count
             done += chunk.count
             onProgress(done)
+            await ModelTurn.current?.didPrefillChunk()
         }
         return PrefillResult(newPosition: cursor, seed: .logitsWritten)
     }
@@ -463,6 +468,7 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
                            logits: end == tokens.count ? logits : nil, splices: splices)
             done = end
             onProgress(done)
+            await ModelTurn.current?.didPrefillChunk()
         }
         return PrefillResult(newPosition: startPosition + tokens.count, seed: .logitsWritten)
     }

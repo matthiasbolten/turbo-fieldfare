@@ -578,6 +578,8 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
     /// The KV cache, for tests that read rotated keys back.
     var kvCacheForTesting: KVCacheManager? { kv }
 
+    public var contextBytes: UInt64 { kv?.allocatedBytes ?? 0 }
+
     public func prepareForContinuation(expectedPosition: Int) throws {
         try finishPendingBeforeReuse()
         guard let kv else {
@@ -748,6 +750,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                 writeFinalHead: spanIndex == spans.count - 1,
                 rope: .sequential(span.startPosition + ropeDelta))
             onProgress(span.completedCount)
+            await ModelTurn.current?.didPrefillChunk()
         }
         if outputMode == .greedyIfAvailable, useFusedGreedyHead {
             return PrefillResult(newPosition: startPosition + tokens.count,
@@ -860,6 +863,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                     : nil)
             completed += item.range.count
             onProgress(completed)
+            await ModelTurn.current?.didPrefillChunk()
         }
         if outputMode == .greedyIfAvailable, useFusedGreedyHead {
             return PrefillResult(newPosition: startPosition + tokens.count,
@@ -981,6 +985,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                 ropeDelta = positions.deltaAt[end]
                 offset = end
                 onProgress(end)
+                await ModelTurn.current?.didPrefillChunk()
             }
         } catch {
             // A stop between two chunks of one image leaves the cursor inside

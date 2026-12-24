@@ -302,24 +302,33 @@ public extension ServerInferenceBackend {
 public enum ServerTurnPriority: Equatable, Sendable {
     /// An HTTP request: first come, first served, bounded by the queue limit.
     case request
-    /// The Mac app's chat: always admitted, and next in line. It does not
-    /// interrupt the generation that is running.
+    /// The Mac app's chat: always admitted, and next in line. Unless the two
+    /// sides interleave, it waits for the generation that is running.
     case interactive
 }
 
 /// What the HTTP side of a coordinator is doing.
 public struct ServerActivity: Equatable, Sendable {
-    /// An HTTP request holds the model.
+    /// An HTTP request is running.
     public var isGenerating: Bool
-    /// HTTP requests waiting for it.
+    /// HTTP requests waiting for their turn.
     public var queued: Int
+    /// The chat waits until the HTTP request that runs is over.
+    public var chatIsWaiting: Bool
 
-    public init(isGenerating: Bool = false, queued: Int = 0) {
+    public init(isGenerating: Bool = false, queued: Int = 0, chatIsWaiting: Bool = false) {
         self.isGenerating = isGenerating
         self.queued = queued
+        self.chatIsWaiting = chatIsWaiting
     }
 }
 
+/// Admits the generations on one loaded model.
+///
+/// One HTTP request and one chat turn at most run at a time. By default they
+/// also exclude each other, because they use the same KV cache. When each side
+/// has a runner of its own, `setInterleaves(true)` lets both run, and they take
+/// turns on the model through `turns`.
 public actor ServerCoordinator {
     private struct Waiter {
         let id: UUID
@@ -331,8 +340,12 @@ public actor ServerCoordinator {
     private let onActivity: (@Sendable (ServerActivity) -> Void)?
     private var lastActivity = ServerActivity()
     private var admittedCount = 0
-    private var activePriority: ServerTurnPriority?
-    private var active: Bool { activePriority != nil }
+    private var requestIsActive = false
+    private var chatIsActive = false
+    private var interleaves = false
+    /// Every operation runs through it, so that work for a second runner can
+    /// also find a safe moment while the first one generates.
+    public nonisolated let turns: ModelTurnScheduler
     private var waiters: [Waiter] = []
     private var shuttingDown = false
     /// Set while the model is kept free for the next interactive turn.
@@ -341,23 +354,35 @@ public actor ServerCoordinator {
     /// `onActivity` runs on this actor with every change of the HTTP side, so
     /// it must not block.
     public init(queueLimit: Int,
+                turns: ModelTurnScheduler = ModelTurnScheduler(),
                 onActivity: (@Sendable (ServerActivity) -> Void)? = nil) {
         self.queueLimit = queueLimit
+        self.turns = turns
         self.onActivity = onActivity
     }
 
     /// Applies to requests that arrive from now on.
     public func setQueueLimit(_ limit: Int) { queueLimit = limit }
 
+    /// Whether requests and chat turns may run at the same time. Only when they
+    /// use different runners.
+    public func setInterleaves(_ value: Bool) {
+        interleaves = value
+        grantWaiters()
+    }
+
     public var activity: ServerActivity {
-        ServerActivity(isGenerating: activePriority == .request,
-                       queued: waiters.count { $0.priority == .request })
+        ServerActivity(
+            isGenerating: requestIsActive,
+            queued: waiters.count { $0.priority == .request },
+            chatIsWaiting: requestIsActive && waiters.contains { $0.priority == .interactive })
     }
 
     /// Keeps HTTP requests waiting until the next interactive turn has begun.
     /// For the owner of an interactive turn whose work goes on in a second one:
     /// without it, a request would run between the two. Ends by itself after
     /// `limit`, so a second turn that never comes cannot block the server.
+    /// Without effect while the two sides interleave.
     public func holdForInteractive(limit: Duration) {
         let id = UUID()
         hold = id
@@ -371,7 +396,7 @@ public actor ServerCoordinator {
     public func endHold() {
         guard hold != nil else { return }
         hold = nil
-        if !active { grantNext() }
+        grantWaiters()
     }
 
     private func reportActivity() {
@@ -405,7 +430,7 @@ public actor ServerCoordinator {
             // One more than may wait, for the request that runs. None runs while
             // the chat has the model, so then the extra one is refused here,
             // before its prompt is prepared.
-            let running = activePriority == .interactive || hold != nil ? 0 : 1
+            let running = !interleaves && (chatIsActive || hold != nil) ? 0 : 1
             guard admittedCount - running < queueLimit else {
                 throw ServerRequestError.queueFull
             }
@@ -415,20 +440,42 @@ public actor ServerCoordinator {
 
         let prepared = try await prepare()
         try Task.checkCancellation()
-        try await acquire(priority, onQueued: onQueued)
-        defer { release() }
-        return try await operation(prepared)
+        let wasQueued = try await acquire(priority, onQueued: onQueued)
+        defer { release(priority) }
+        // Admitted beside the other side, it may still have to wait for the
+        // model, and for long if that one encodes images.
+        return try await turns.run(onWait: { if !wasQueued { onQueued() } }) {
+            try await operation(prepared)
+        }
     }
 
+    private func canStart(_ priority: ServerTurnPriority) -> Bool {
+        switch priority {
+        case .request:
+            !requestIsActive && (interleaves || (!chatIsActive && hold == nil))
+        case .interactive:
+            !chatIsActive && (interleaves || !requestIsActive)
+        }
+    }
+
+    private func start(_ priority: ServerTurnPriority) {
+        switch priority {
+        case .request: requestIsActive = true
+        case .interactive:
+            chatIsActive = true
+            hold = nil
+        }
+    }
+
+    /// Returns whether it had to wait, and so called `onQueued`.
     private func acquire(_ priority: ServerTurnPriority,
-                         onQueued: @escaping @Sendable () -> Void) async throws {
+                         onQueued: @escaping @Sendable () -> Void) async throws -> Bool {
         try Task.checkCancellation()
         guard !shuttingDown else { throw CancellationError() }
-        if !active, priority == .interactive || hold == nil {
-            activePriority = priority
-            if priority == .interactive { hold = nil }
+        if canStart(priority) {
+            start(priority)
             reportActivity()
-            return
+            return false
         }
         if priority == .request {
             guard activity.queued < queueLimit else { throw ServerRequestError.queueFull }
@@ -452,9 +499,10 @@ public actor ServerCoordinator {
             Task { await self.cancelWaiter(id) }
         }
         if Task.isCancelled {
-            release()
+            release(priority)
             throw CancellationError()
         }
+        return true
     }
 
     private func cancelWaiter(_ id: UUID) {
@@ -464,17 +512,19 @@ public actor ServerCoordinator {
         waiter.continuation.resume(throwing: CancellationError())
     }
 
-    private func release() {
-        activePriority = nil
-        grantNext()
+    private func release(_ priority: ServerTurnPriority) {
+        switch priority {
+        case .request: requestIsActive = false
+        case .interactive: chatIsActive = false
+        }
+        grantWaiters()
     }
 
-    /// Chats are at the front, so a hold only ever keeps requests back.
-    private func grantNext() {
-        if let next = waiters.first, next.priority == .interactive || hold == nil {
-            waiters.removeFirst()
-            if next.priority == .interactive { hold = nil }
-            activePriority = next.priority
+    /// Chats are at the front, so they get the model first.
+    private func grantWaiters() {
+        while let index = waiters.firstIndex(where: { canStart($0.priority) }) {
+            let next = waiters.remove(at: index)
+            start(next.priority)
             next.continuation.resume()
         }
         reportActivity()
@@ -491,7 +541,7 @@ public actor ServerCoordinator {
     }
 
     public var queuedCount: Int { waiters.count }
-    public var isActive: Bool { active }
+    public var isActive: Bool { requestIsActive || chatIsActive }
 }
 
 /// How the server reads the images of a request: one plan per image, and the
@@ -868,11 +918,11 @@ public actor ServerModelSession: ServerInferenceBackend {
     }
 
     /// A session on a model someone else loaded and goes on using: the Mac
-    /// app's decode service, whose chat runs on the same runner.
+    /// app's decode service, whose chat runs on the same model.
     ///
-    /// The owner runs one turn at a time across both users, calls `releaseKV()`
-    /// before it writes the KV itself, and drops this session before it unloads
-    /// the model.
+    /// The owner runs both users through one `ServerCoordinator` and drops this
+    /// session before it unloads the model. If the runner is shared as well, it
+    /// also calls `releaseKV()` before it writes the KV itself.
     public static func sharing(_ shared: ServerSharedRuntime) throws -> ServerModelSession {
         let capability: String
         if !shared.model.config.family.supportsImageInput

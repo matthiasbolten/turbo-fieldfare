@@ -11,6 +11,19 @@ import Testing
 enum LocalServerSmoke {
     static let model = URL(fileURLWithPath: "scratch/gemma4.gturbo", isDirectory: true)
     static let service = URL(fileURLWithPath: ".build/release/TurboFieldfareDecodeService")
+    /// The service with the server on a runner of its own, or on the chat's as
+    /// on a Mac with little memory. launchd passes no environment on.
+    static func service(ownRunner: Bool, in directory: URL) throws -> URL {
+        let script = directory.appendingPathComponent("decode-service.sh")
+        try """
+            #!/bin/sh
+            export TURBO_FIELDFARE_SERVER_RUNNER=\(ownRunner ? "own" : "shared")
+            exec '\(service.standardizedFileURL.path)' "$@"
+            """.write(to: script, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o755], ofItemAtPath: script.path)
+        return script
+    }
     static var enabled: Bool {
         ProcessInfo.processInfo.environment["TURBO_FIELDFARE_LOCAL_SERVER_SMOKE"] == "1"
             && FileManager.default.fileExists(atPath: model.path + "/manifest.json")
@@ -63,6 +76,18 @@ struct LocalServerRealModelTests {
         return ((response as? HTTPURLResponse)?.statusCode ?? 0, String(decoding: data, as: UTF8.self))
     }
 
+    /// The answer in a response. The order of the fields around it changes.
+    private func content(_ body: String) throws -> String {
+        let json = try JSONSerialization.jsonObject(with: Data(body.utf8)) as? [String: Any]
+        let choice = (json?["choices"] as? [[String: Any]])?.first
+        let message = try #require(choice?["message"] as? [String: Any])
+        // Inkling may still be thinking when its tokens are used up.
+        let text = (message["reasoning_content"] as? String ?? "")
+            + (message["content"] as? String ?? "")
+        #expect(!text.isEmpty)
+        return text
+    }
+
     private func ask(_ prompt: String, maxNew: Int, imageAt url: URL? = nil,
                      modelID: String = "gemma-4-26b-a4b-it", effort: String? = nil) async throws -> (Int, String) {
         var request = URLRequest(
@@ -86,13 +111,14 @@ struct LocalServerRealModelTests {
         return ((response as? HTTPURLResponse)?.statusCode ?? 0, String(decoding: data, as: UTF8.self))
     }
 
-    @Test(.timeLimit(.minutes(10))) func chatAndHTTPShareOneModel() async throws {
+    @Test(.timeLimit(.minutes(10))) func chatAndHTTPShareOneRunner() async throws {
         let data = FileManager.default.temporaryDirectory
             .appendingPathComponent("local-server-smoke-\(UUID())", isDirectory: true)
         try FileManager.default.createDirectory(at: data, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: data) }
         let client = DecodeServiceInferenceClient(
-            serviceURL: LocalServerSmoke.service.standardizedFileURL, appDataDirectory: data)
+            serviceURL: try LocalServerSmoke.service(ownRunner: false, in: data),
+            appDataDirectory: data)
         defer { client.shutdownForTermination() }
         let activity = Mutex(AppServerActivity())
         client.observeServer { note in
@@ -298,9 +324,95 @@ struct LocalServerRealModelTests {
         await #expect(throws: URLError.self) { _ = try await get("/health") }
     }
 
+    /// With a runner of its own the server generates while the chat does.
+    @Test(.timeLimit(.minutes(5))) func chatAndHTTPGenerateTogether() async throws {
+        let data = FileManager.default.temporaryDirectory
+            .appendingPathComponent("local-server-smoke-\(UUID())", isDirectory: true)
+        try FileManager.default.createDirectory(at: data, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: data) }
+        let client = DecodeServiceInferenceClient(
+            serviceURL: try LocalServerSmoke.service(ownRunner: true, in: data),
+            appDataDirectory: data)
+        defer { client.shutdownForTermination() }
+        let seen = Mutex<[AppServerActivity]>([])
+        client.observeServer { note in
+            if case .activity(let value) = note { seen.withLock { $0.append(value) } }
+        }
+        func waitFor(_ what: String, _ condition: (AppServerActivity) -> Bool) async throws {
+            for _ in 0..<6_000 {
+                if let last = seen.withLock({ $0.last }), condition(last) { return }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            throw AppInferenceError.unknown("never \(what)")
+        }
+        try await client.ensureLoaded(
+            modelDirectory: LocalServerSmoke.model.standardizedFileURL,
+            maxContextTokens: 4_096, options: Self.options, forceLogitsHead: true,
+            onState: { _ in })
+
+        // Switched on in the middle of an answer, which goes on undisturbed.
+        let count = "Count from 1 to 100."
+        let alone = try await chat(client, count, maxNew: 150)
+        let (started, startedContinuation) = AsyncStream.makeStream(of: Void.self)
+        async let during = chat(client, count, maxNew: 150) { startedContinuation.finish() }
+        for await _ in started {}
+        _ = try await client.startServer(port: Self.port, queueLimit: 1, prefillEnabled: true)
+        #expect(try await get("/health").0 == 200)
+        #expect(try await during.end?.generatedTokenIDs == alone.end?.generatedTokenIDs)
+
+        // A chat of two turns within one request, which goes on undisturbed.
+        let request = try await ask(count, maxNew: 300)
+        #expect(request.0 == 200)
+        async let running = ask(count, maxNew: 300)
+        try await waitFor("generating") { $0.isGenerating }
+        let epoch = UUID()
+        _ = try await chat(client, "My cat is called Zanzibar. Reply with just: OK",
+                           epoch: epoch, turn: 0)
+        let reply = try await chat(client, "What is my cat called? Reply with just the name.",
+                                   epoch: epoch, turn: 1)
+        #expect(reply.text.contains("Zanzibar"))
+        #expect((reply.end?.cachedPromptTokens ?? 0) > 0)
+        #expect(seen.withLock { $0.last?.isGenerating } == true, "the request was over already")
+
+        // The queue is the requests' own, and a stop ends the chat alone.
+        async let waiting = ask("Say hello.", maxNew: 8)
+        try await waitFor("queued") { $0.queued == 1 }
+        #expect(try await ask("No room.", maxNew: 8).0 == 429)
+        let (writing, writingContinuation) = AsyncStream.makeStream(of: Void.self)
+        async let stopped = chat(client, "Count from 1 to 500.", maxNew: 800) {
+            writingContinuation.finish()
+        }
+        for await _ in writing {}
+        client.cancel()
+        #expect((try await stopped.end?.generatedTokens ?? 800) < 800)
+        // New Chat resets the chat's runner while the request uses the other.
+        try await client.resetConversation(epoch: UUID())
+        let (status, body) = try await running
+        #expect(status == 200)
+        #expect(try content(body) == content(request.1))
+        #expect(try await waiting.0 == 200)
+        #expect(!seen.withLock { $0.contains { $0.blocksChat } })
+
+        // Off during both: the request ends, the chat does not.
+        let (again, againContinuation) = AsyncStream.makeStream(of: Void.self)
+        let cut = Task { try await ask("Count from 1 to 500.", maxNew: 800) }
+        try await waitFor("generating") { $0.isGenerating }
+        async let kept = chat(client, count, maxNew: 150) { againContinuation.finish() }
+        for await _ in again {}
+        try await client.stopServer()
+        #expect((try? await cut.value)?.0 != 200)
+        #expect(try await kept.end?.generatedTokenIDs == alone.end?.generatedTokenIDs)
+        await client.unload()
+    }
+
     enum Family: String, CaseIterable {
         case gemma4, qwen36, qwen4, inkling2
         var model: URL { URL(fileURLWithPath: "scratch/\(rawValue).gturbo", isDirectory: true) }
+        /// `TURBO_FIELDFARE_LOCAL_SERVER_FAMILY=qwen4` runs one family alone.
+        var isSelected: Bool {
+            let only = ProcessInfo.processInfo.environment["TURBO_FIELDFARE_LOCAL_SERVER_FAMILY"]
+            return isInstalled && (only == nil || only == rawValue)
+        }
         var isInstalled: Bool {
             [model.path, "scratch/\(rawValue).vision.gturbo"].allSatisfy {
                 FileManager.default.fileExists(atPath: $0 + "/manifest.json")
@@ -327,14 +439,16 @@ struct LocalServerRealModelTests {
 
     /// What the families do differently, one model after the other: replaying
     /// a chat after a request, a restore, an image, and a stop.
-    @Test(.timeLimit(.minutes(10)), arguments: Family.allCases.filter(\.isInstalled))
-    func everyInstalledModelSharesItselfWithTheServer(family: Family) async throws {
+    @Test(.timeLimit(.minutes(10)), arguments: Family.allCases.filter(\.isSelected),
+          [true, false])
+    func everyInstalledModelSharesItselfWithTheServer(family: Family, ownRunner: Bool) async throws {
         let data = FileManager.default.temporaryDirectory
             .appendingPathComponent("local-server-smoke-\(UUID())", isDirectory: true)
         try FileManager.default.createDirectory(at: data, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: data) }
         let client = DecodeServiceInferenceClient(
-            serviceURL: LocalServerSmoke.service.standardizedFileURL, appDataDirectory: data)
+            serviceURL: try LocalServerSmoke.service(ownRunner: ownRunner, in: data),
+            appDataDirectory: data)
         defer { client.shutdownForTermination() }
         try await client.ensureLoaded(
             modelDirectory: family.model.standardizedFileURL, maxContextTokens: 4_096,
@@ -370,7 +484,7 @@ struct LocalServerRealModelTests {
                     turn: 1, maxNew: 400, model: family.model, effort: effort)
                 show("effort \(effort ?? "-") disturbed \(disturbed) cached \(reply.end?.cachedPromptTokens ?? -1)", reply.text)
                 #expect(reply.text.contains("Zanzibar"))
-                #expect((reply.end?.cachedPromptTokens == 0) == disturbed)
+                #expect((reply.end?.cachedPromptTokens == 0) == (disturbed && !ownRunner))
             }
             // The same chat from its record, as from the sidebar.
             let end = try #require(record)
@@ -411,10 +525,36 @@ struct LocalServerRealModelTests {
             let reply = try await chat(
                 client, "Which kind of animal is it? Reply with just one word.", epoch: epoch,
                 turn: 1, maxNew: 400, model: family.model, effort: plain)
-            #expect((reply.end?.cachedPromptTokens == 0) == disturbed)
+            #expect((reply.end?.cachedPromptTokens == 0) == (disturbed && !ownRunner))
             show("image disturbed \(disturbed)", reply.text)
             #expect(["bird", "robin", "fieldfare"].contains { reply.text.lowercased().contains($0) },
                     "the chat's image is gone")
+        }
+
+        if ownRunner {
+            // Both at once give the answers each gives alone: a request with a
+            // long prompt, then one with an image, while the chat has its own
+            // image and its own answer to write.
+            let filler = String(repeating: "The crew logged wind, tide and cargo. ", count: 60)
+            func essay() async throws -> Turn {
+                try await chat(client, "Describe this picture in detail.", maxNew: 120,
+                               images: [image], model: family.model, effort: plain)
+            }
+            func content(_ prompt: String, _ url: URL?) async throws -> String {
+                let body = try await request(prompt, maxNew: 60, imageAt: url)
+                return try self.content(body)
+            }
+            let chatAlone = try await essay()
+            for (prompt, url) in [(filler + "Write a poem about it.", nil),
+                                  ("Describe this image in detail.", Optional(other))] {
+                let alone = try await content(prompt, url)
+                // Its prompt must not be answered from the prefix cache.
+                _ = try await request("Say hello.", maxNew: 4)
+                async let together = content(prompt, url)
+                let chatTogether = try await essay()
+                #expect(chatTogether.end?.generatedTokenIDs == chatAlone.end?.generatedTokenIDs)
+                #expect(try await together == alone)
+            }
         }
 
         // Stopping a chat leaves the server working.
@@ -520,17 +660,19 @@ struct LocalServerRealModelTests {
     }
 
     /// A replay without the image's features would answer as though the image
-    /// had never been sent. The request in between uses the same tower.
+    /// had never been sent. The request in between uses the same tower,
+    /// and only takes the chat's KV if it runs on the same runner.
     @Test(.enabled(if: FileManager.default.fileExists(
             atPath: "scratch/gemma4.vision.gturbo/manifest.json")),
-          .timeLimit(.minutes(5)))
-    func anImageInTheChatSurvivesARequestWithAnother() async throws {
+          .timeLimit(.minutes(5)), arguments: [true, false])
+    func anImageInTheChatSurvivesARequestWithAnother(ownRunner: Bool) async throws {
         let data = FileManager.default.temporaryDirectory
             .appendingPathComponent("local-server-smoke-\(UUID())", isDirectory: true)
         try FileManager.default.createDirectory(at: data, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: data) }
         let client = DecodeServiceInferenceClient(
-            serviceURL: LocalServerSmoke.service.standardizedFileURL, appDataDirectory: data)
+            serviceURL: try LocalServerSmoke.service(ownRunner: ownRunner, in: data),
+            appDataDirectory: data)
         defer { client.shutdownForTermination() }
         try await client.ensureLoaded(
             modelDirectory: LocalServerSmoke.model.standardizedFileURL, maxContextTokens: 4_096,
@@ -559,7 +701,7 @@ struct LocalServerRealModelTests {
             }
             let reply = try await chat(client, "Describe the image in one sentence.",
                                        epoch: epoch, turn: 1, maxNew: 60)
-            #expect((reply.end?.cachedPromptTokens == 0) == (between != .nothing))
+            #expect((reply.end?.cachedPromptTokens == 0) == (between != .nothing && !ownRunner))
             print("disturbed by \(between): \(reply.text)")
             #expect(reply.text.contains("abstract"), "the chat's image is gone")
             answers.append(reply.text)

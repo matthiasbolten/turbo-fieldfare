@@ -76,10 +76,10 @@ import TurboFieldfareDecodeProtocol
         try socket.send(DecodeServiceEvent(
             kind: .serverStatus, generationID: request.requestID,
             currentMemoryBytes: 123, visionTowerMappedBytes: 45,
-            serverIsGenerating: true, serverQueued: 1))
+            serverIsGenerating: true, serverQueued: 1, serverBlocksChat: true))
         var notifications = seen.makeAsyncIterator()
         #expect(await notifications.next()
-            == .activity(AppServerActivity(isGenerating: true, queued: 1)))
+            == .activity(AppServerActivity(isGenerating: true, queued: 1, blocksChat: true)))
         #expect(client.currentInferenceMemoryBytes == 123)
         #expect(client.currentInferenceTowerBytes == 45)
         client.setServerPrefill(true)

@@ -62,20 +62,31 @@ section then shows the URL and the model name clients must send. The server is
 off by default; the choice is saved, and the server starts again after each
 model load.
 
-- **Turns.** Chat and HTTP requests run one after another. A chat message is
-  always accepted and runs next, but it does not interrupt a request that is
-  running; the status bar then shows **Waiting for server request**. Reopening a
-  saved chat and the message sent to it count as one turn. The queue
+- **Chat and requests at the same time.** On a Mac with at least 16 GB, the
+  server gets a KV cache of its own. One HTTP request and one chat turn can then
+  run together. They take turns on the model every eight tokens and after every
+  prefill chunk, so each runs at about half speed, and neither has to read its
+  context again because of the other. Reading an image is not interrupted: the
+  other side waits for that long. A streaming client gets heartbeats meanwhile.
+- **Memory.** The second KV cache is as large as the chat's: about 430 MB more
+  for Gemma 4 with 8K context, 910 MB with 32K. It is there only while the
+  server is on.
+- **Queue.** Further HTTP requests wait for the one that runs. The queue
   size counts HTTP requests only. The next one gets status 429 and
   `queue_full`, as with the separate server.
-- **Stop.** The stop button ends the chat turn, never an HTTP request. While a
-  message waits for a request, it takes the message back, also one to a saved
-  chat that still has to be read in again. A client
+- **Stop.** The stop button ends the chat turn, never an HTTP request. A client
   that disconnects ends only its own request.
-- **Context is read again.** The model keeps one KV cache. An HTTP request
-  after a chat turn starts without a reusable prefix, and the next chat turn
-  prefills the whole conversation again, images included. Switching often
-  between a long chat and the API therefore costs time.
+- **Macs with less memory take turns.** Below 16 GB, or if two KV caches of the
+  chosen context length do not fit, chat and server share one. Requests and chat
+  turns then run one after another:
+  - A chat message is always accepted and runs next, but it does not interrupt
+    a request that is running; the status bar then shows **Waiting for server
+    request**. The stop button takes a waiting message back, also one to a saved
+    chat that still has to be read in again. Reopening a saved chat and the
+    message sent to it count as one turn.
+  - An HTTP request after a chat turn starts without a reusable prefix, and the
+    next chat turn prefills the whole conversation again, images included.
+    Switching often between a long chat and the API therefore costs time.
 - **Reload.** Loading, reloading or unloading a model ends the server and its
   open requests. The server needs a model loaded with sampling available. If
   the model was loaded for temperature 0 before you turned the server on, the

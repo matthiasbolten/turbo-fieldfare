@@ -2,8 +2,9 @@
 
 Stand: 2026-12-07 · Basis: Branch `inkling2-support`, Commit `7abf89b`.
 Status: Stufe 1 ist umgesetzt (2026-12-23, Branch `app-server`); Abweichungen
-stehen in 3.6. Stufe 2 ist nicht begonnen, auch die Machbarkeitsprüfung (4.0)
-nicht. Die Abschnitte 1 bis 3.5 geben den Stand vor der Umsetzung wieder.
+stehen in 3.6. Stufe 2 ist umgesetzt (2026-12-24); die Machbarkeitsprüfung steht
+in 4.0.1, Abweichungen und Offenes in 4.6. Die Abschnitte 1 bis 3.5 geben den
+Stand vor Stufe 1 wieder, 4.0 bis 4.5 den vor Stufe 2.
 
 ## 1. Ausgangslage
 
@@ -196,6 +197,68 @@ eigenem Präfix.
   Tokens mit Temperatur 0. Die Ausgabe muss Token für Token mit einem
   Einzellauf übereinstimmen. Scheitert diese Probe, endet Stufe 2 hier.
 
+### 4.0.1 Ergebnis der Machbarkeitsprüfung
+
+Gemessen am 2026-12-24 auf Commit `c775aca`: M3 Max, 48 GB, interne SSD,
+macOS 26.7.3, Swift 6.4.4, Release-Build, 16 Slots, LFU, Prefetch aus, Kontext
+4K, Logits-Kopf, Temperatur 0.
+
+**Korrektheit: bestanden.** Zwei Runner auf einem `Model` liefern verzahnt und
+einzeln Bit für Bit dieselben Logits, bei Gemma 4, Qwen 3.6, Inkling 2 und
+Qwen4. Geprüft wurden strikter Wechsel, ein Prompt, der während des Decodes der
+anderen Sitzung ankommt, und (nur im Messprogramm) zufällig lange Turns. Mit
+Experten-Prefetch gilt dasselbe für Gemma 4 und Qwen 3.6. Wiederholen:
+`TURBO_FIELDFARE_TWO_STREAM_PROBE=1 Scripts/test.sh --filter TwoStreamRealModelTests`.
+Bilder sind nicht geprüft.
+
+**Wechselpunkte: bestätigt** (im Code nur für `RealForwardRunner` gelesen, bei
+den anderen durch die Probe). `produceToken` und jeder Prefill-Abschnitt kehren
+erst zurück, wenn ihre Command-Buffer fertig sind. Bricht ein Schritt mit einem
+Fehler ab, kann noch einer laufen; vor der Rückgabe des Turns ist dann zu warten.
+
+**Tempo beim Decode** (Token/s, Mittel aus zwei Runden in umgekehrter
+Reihenfolge; Prompts mit rund 30 und 530 Tokens):
+
+| Modell | Tokens je Sitzung | Einzeln | Zwei Sitzungen gesamt, Wechsel je Token | Wechsel alle 8 Tokens |
+| --- | ---: | ---: | ---: | ---: |
+| Gemma 4 | 160 | 30,1 | 28,9 | 30,0 |
+| Qwen 3.6 | 100 | 30,3 | 29,9 | 31,1 |
+| Inkling 2 | 48 | 21,1 | 20,0 | 20,8 |
+| Qwen4 | 48 | 26,7 | 25,6 | 24,4 |
+
+Bei Qwen 3.6 und Qwen4 schwankten gleiche Läufe um rund 10 %; ihre Unterschiede
+sind kleiner als das. Jede Sitzung bekommt etwa die halbe Rate. Mehr Durchsatz
+gibt es nicht, der Verlust ist mit 4 bis 5 % (Gemma 4, Inkling 2) aber klein.
+
+**Experten-Cache:** Beim Wechsel je Token werden mehr Experten verdrängt: bei
+Gemma 4 131 statt 95 je Token, bei Qwen 3.6 205 statt 151. Alle 8 Tokens sind es
+107 und 166. Hier fängt der Seiten-Cache von macOS die zusätzlichen Lesezugriffe
+ab. Auf Macs mit 8 GB kann der Verlust deutlich größer sein; das ist nicht
+gemessen.
+
+**Speicher für den zweiten Runner** (mit KV-Cache und Prefill-Scratch, ohne die
+1 MB von `RawCompletionScratch`): Gemma 4 353 MB bei 4K, 433 MB bei 8K, 913 MB
+bei 32K. Bei 8K brauchen Qwen 3.6 241 MB, Qwen4 294 MB und Inkling 2 561 MB.
+
+**Prefill:** Ein Abschnitt von 128 Tokens dauert rund 0,6 s (Gemma 4, Qwen 3.6),
+1,1 bis 1,4 s (Qwen4) oder 1,5 s (Inkling 2). So lange steht die andere Sitzung.
+Den ganzen Prefill zu sperren hieße bei 5.000 Tokens hochgerechnet rund 25 s
+Stillstand mit Gemma 4.
+
+**Folgen für 4.1 und 4.2:**
+
+- Weiterbauen ist möglich. Der Gewinn ist, dass der Chat nicht mehr auf eine
+  laufende HTTP-Anfrage wartet und seinen KV-Cache behält, nicht mehr Durchsatz.
+- Den Prefill von Anfang an je Abschnitt freigeben, nicht erst als zweiten
+  Schritt.
+- Die Turn-Länge einstellbar bauen. 8 Tokens schonen den Experten-Cache, halten
+  die andere Sitzung aber je Wechsel rund 0,3 s an.
+- Ein `TurnGatedProducer` um den Runner reicht so nicht: `runRawCompletion`
+  fragt den konkreten Typ `RealForwardRunner` und mehrere Protokolle ab
+  (Prefill, Bilder, Schnappschüsse, Anfrageende). Der Wrapper müsste sie alle
+  weiterreichen; ein optionaler Haken in Decode-Schleife und Prefill ist
+  einfacher.
+
 ### 4.1 Scheduler für den GPU-Zugriff
 
 - **Ein Turn für alle:** Ein Actor `ModelTurnScheduler` vergibt einen einzigen
@@ -245,6 +308,36 @@ wie die Slot-Zahl ändern sich nur auf Grundlage dieser Messungen.
 - **Abbruchkriterium:** Liegt die Gesamtrate mit zwei Strömen deutlich unter dem
   Solo-Betrieb, bringt Stufe 2 nur Bequemlichkeit und keinen Durchsatz. Dann
   reicht Stufe 1.
+
+### 4.6 Umsetzung und Abweichungen
+
+- **Scheduler:** `ModelTurnScheduler` in der Runtime. Statt eines
+  `TurnGatedProducer` rufen die Decode-Schleife und alle Prefill-Schleifen einen
+  Haken auf, der über eine Task-lokale Variable zum Scheduler findet. Ohne
+  zweite Sitzung tut er nichts. Gewechselt wird reihum, ohne Vorrang für den
+  Chat, nach 8 Tokens oder einem Prefill-Abschnitt.
+- **Exklusiv außer an den Haken:** Eine Sitzung hält das Modell vom Beginn bis
+  zum Ende ihres Turns und gibt es nur an den Haken ab, statt es je Schritt zu
+  holen. Bild-Encodes, Schnappschüsse und das Aufräumen nach Fehlern bleiben so
+  ohne eigene Absicherung ungestört. Dafür wartet die andere Sitzung, solange
+  Bilder gelesen werden, bei mehreren Bildern auf alle. Eine
+  HTTP-Anfrage, die so noch vor ihrem Beginn wartet, bekommt Heartbeats und
+  lässt sich abbrechen.
+- **Plätze:** Kein Umbau in `LoadedModel` und `GenerationSlot`.
+  `ServerModelSession.sharing` bekommt einfach einen eigenen Runner und Scratch.
+- **Warteschlange:** Der Coordinator kennt je eine Spur für Chat und HTTP. Ob
+  beide zugleich laufen dürfen, setzt `LocalServerHost` beim Serverstart.
+- **Kleine Macs:** Unter 16 GB, oder wenn zwei KV-Caches nicht passen, bleibt es
+  beim Nacheinander aus Stufe 1. Gerechnet wird mit dem, was der Runner des
+  Chats wirklich belegt; die Geometrie von Gemma 4 passt nicht für alle
+  Familien. Die Grenze von 16 GB ist vorsichtig gewählt, nicht
+  gemessen.
+- **Oberfläche:** „Waiting for server request“ erscheint nur noch, wenn der Chat
+  wirklich wartet. Die I/O-Zähler gehören dem Runner und damit schon der
+  Sitzung.
+- **Offen:** Die Rate der HTTP-Sitzung wird nicht angezeigt; die Rate im HUD ist
+  die des Chats samt Wartezeit. Die Leistungsabnahme nach 4.5 fehlt, ebenso eine
+  Messung mit 8 GB. Zwei HTTP-Anfragen zugleich sind weiterhin nicht möglich.
 
 ## 5. Stufe 3: echtes Batching (nicht geplant)
 

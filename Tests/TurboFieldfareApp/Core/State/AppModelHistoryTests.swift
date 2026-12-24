@@ -2117,7 +2117,7 @@ import TurboFieldfare
         }
         #expect(!model.canCancel, "without a request in the way the replay runs")
         #expect(!model.showsStopControl)
-        model.serverActivity = AppServerActivity(isGenerating: true, queued: 0)
+        model.serverActivity = AppServerActivity(isGenerating: true, blocksChat: true)
         #expect(model.canCancel)
         #expect(model.showsStopControl)
         model.cancel()
@@ -2182,7 +2182,7 @@ import TurboFieldfare
         model.promptText = "never runs"
         model.send()
         try await waitUntil { client.isRestoreWaiting }
-        model.serverActivity = AppServerActivity(isGenerating: true, queued: 0)
+        model.serverActivity = AppServerActivity(isGenerating: true, blocksChat: true)
         model.cancel()
         try await waitUntil { await !model.isTurnInFlight }
         #expect(client.restoredLineages.isEmpty)

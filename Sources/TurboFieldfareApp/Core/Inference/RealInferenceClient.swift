@@ -170,8 +170,8 @@ public final class RealInferenceClient: AppModelLifecycleClient, @unchecked Send
     /// loaded without the logits head HTTP sampling needs.
     ///
     /// Whoever takes this must run nothing on it outside a turn it shares with
-    /// this client, call `lendKV()` before each run, and drop it before the
-    /// model is unloaded or replaced.
+    /// this client, call `lendKV()` before each run on the runner in it, and
+    /// drop it before the model is unloaded or replaced.
     public func sharedRuntime() async throws -> AppSharedRuntime {
         try await session.sharedRuntime()
     }
@@ -807,8 +807,9 @@ actor RealInferenceSession {
         // scratch. What prevents that here is this session's own invariant —
         // one conversation, and one generation at a time behind
         // `GenerationTaskRegistry` and the decode service's serial command loop
-        // — not the type system. Anything that lets two turns run at once has
-        // to make `VisionRuntime` an actor first.
+        // — not the type system. The service's HTTP server may generate at the
+        // same time, on a runner of its own; `ModelTurnScheduler` then hands the
+        // model over between tokens and prefill chunks, never inside an encode.
         nonisolated(unsafe) let sharedModel = model
         nonisolated(unsafe) let sharedVision = UncheckedVisionTower(visionRuntime)
         let created = MultimodalConversation(

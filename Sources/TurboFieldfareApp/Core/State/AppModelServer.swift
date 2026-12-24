@@ -70,9 +70,8 @@ extension AppModel {
         !serverSettings.isEnabled && serverState != .stopping
     }
 
-    /// The user's turn is waiting for an HTTP request to finish. The service
-    /// never runs both, so a busy server during a turn means just that.
-    public var isWaitingForServer: Bool { isTurnInFlight && serverActivity.isGenerating }
+    /// The user's turn is waiting for an HTTP request to finish.
+    public var isWaitingForServer: Bool { isTurnInFlight && serverActivity.blocksChat }
 
     /// Loading or unloading now would end HTTP requests.
     public var serverReloadNote: String? {

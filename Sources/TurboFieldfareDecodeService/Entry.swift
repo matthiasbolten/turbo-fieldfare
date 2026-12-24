@@ -427,9 +427,10 @@ enum DecodeServiceError: Error, CustomStringConvertible {
                             outbox.publish(event)
                         }
                     }
-                    // The turn waits for an HTTP request that is running, ahead
-                    // of those that are queued. In a task of its own, so that a
-                    // stop can end the wait.
+                    // If the server uses the same runner, the turn waits for an
+                    // HTTP request that is running, ahead of those that are
+                    // queued. In a task of its own, so that a stop can end the
+                    // wait.
                     let failure = Mutex<(any Error)?>(nil)
                     let turn = Task {
                         do {

@@ -81,9 +81,10 @@ struct LocalServerSection: View {
                     .accessibilityIdentifier(.inspectorServerRetry)
             }
             Text("Lets programs on this Mac use the loaded model through an "
-                + "OpenAI-compatible API. It has no password. Chat and server take "
-                + "turns: your message goes next, but waits for a request that is "
-                + "already running, and the chat is read again after it.")
+                + "OpenAI-compatible API. It has no password. Chat and requests "
+                + "slow each other down while both run. With too little memory for "
+                + "both at once, your message waits for a request that is already "
+                + "running, and the chat is read again after it.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }

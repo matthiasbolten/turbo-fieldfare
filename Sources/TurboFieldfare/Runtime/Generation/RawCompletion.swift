@@ -227,6 +227,7 @@ private func runRawPrefillBody(
             try await producer.produce(token: t, position: position, into: scratch.logits)
             position += 1
             history.append(t)
+            await ModelTurn.current?.didProduceToken()
             onProgress(.prefill(done: position, total: promptIds.count))
         }
     }
@@ -505,6 +506,7 @@ private func runRawCompletionBody(producer: any LogitProducer,
         try await producer.produce(token: tokenID, position: position, into: scratch.logits)
         position += 1
         uncommittedBoundaryTokenIDs.removeAll(keepingCapacity: true)
+        await ModelTurn.current?.didProduceToken()
     }
 
     return RawDecodeResult(prefillTokens: promptIds.count,
