@@ -110,6 +110,20 @@ import TurboFieldfareDecodeProtocol
         }
     }
 
+    @Test func signsOfLifeAreNotTheAnswer() async throws {
+        let (client, socket) = try await loadedClient()
+        defer { client.shutdownForTermination() }
+        let stopping = Task { try await client.stopServer() }
+        guard case .stopHTTPServer(let id) = try await socket.readCommand() else {
+            Issue.record("expected a stop"); return
+        }
+        for kind in [DecodeServiceEventKind.memory, .memory, .serverStopped] {
+            try socket.send(DecodeServiceEvent(kind: kind, generationID: id))
+        }
+        try await stopping.value
+        #expect(client.isConnectedToService)
+    }
+
     @Test func aStopThatFailedInTheServiceIsNotOff() async throws {
         let (client, socket) = try await loadedClient()
         defer { client.shutdownForTermination() }

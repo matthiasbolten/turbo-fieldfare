@@ -715,10 +715,15 @@ struct HTTPServerTests {
         let channel = try await server.start(port: 0)
         let port = try #require(channel.localAddress?.port)
         let (hold, letGo) = AsyncStream.makeStream(of: Void.self)
+        // Admitted is not enough: the request could still get the model first.
+        let (begun, hasBegun) = AsyncStream.makeStream(of: Void.self)
         let chat = Task {
-            try await coordinator.run(priority: .interactive) { for await _ in hold {} }
+            try await coordinator.run(priority: .interactive) {
+                hasBegun.finish()
+                for await _ in hold {}
+            }
         }
-        while await !coordinator.isActive { await Task.yield() }
+        for await _ in begun {}
 
         let socket = try connectedSocket(port: port)
         try writeAll(socket: socket, text: httpRequest(
@@ -740,6 +745,8 @@ struct HTTPServerTests {
         #expect(await coordinator.isActive)
         #expect(await backend.startedCount == 0)
 
+        // Nothing to release, unless the check before has failed.
+        await backend.releaseFirst()
         letGo.finish()
         try await chat.value
         try await server.shutdown()

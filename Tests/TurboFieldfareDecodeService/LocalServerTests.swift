@@ -154,6 +154,39 @@ import TurboFieldfareDecodeProtocol
         #expect((event.currentMemoryBytes ?? 0) > 0)
     }
 
+    /// A request may need minutes to notice. The app ends a silent service, and
+    /// the chat with it.
+    @Test func aSlowStopShowsSignsOfLifeUntilItsAnswer() async throws {
+        let pipe = Pipe()
+        let host = LocalServerHost(client: RealInferenceClient(),
+                                   writer: DecodeEventWriter(pipe.fileHandleForWriting),
+                                   signOfLifeInterval: .milliseconds(10))
+        let (hold, letGo) = AsyncStream.makeStream(of: Void.self)
+        await host.adopt(LocalServerHost.Running(
+            id: UUID(), modelID: "m", releaseKV: {}, setPrefill: { _ in },
+            shutdown: { for await _ in hold {} }))
+        let id = UUID()
+        host.stop(id)
+        func next() throws -> DecodeServiceEvent {
+            try DecodeFrameCodec.read(DecodeServiceEvent.self, from: pipe.fileHandleForReading)
+        }
+        for _ in 0..<3 {
+            let sign = try next()
+            #expect(sign.kind == .memory)
+            #expect(sign.generationID == id)
+        }
+        letGo.finish()
+        var answer = try next()
+        while answer.kind == .memory { answer = try next() }
+        #expect(answer.kind == .serverStopped)
+        // And none after it.
+        try await Task.sleep(for: .milliseconds(100))
+        host.stop(nil)
+        let last = UUID()
+        host.stop(last)
+        #expect(try next().generationID == last)
+    }
+
     /// A load that finds its model already there keeps the image tower, so the
     /// tower's files stay the ones it is compared with.
     @Test func thePackBelongsToTheLoadThatOpenedIt() async {

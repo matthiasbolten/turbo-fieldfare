@@ -30,9 +30,8 @@ public final class DecodeServiceInferenceClient: AppModelLifecycleClient,
     /// service stops answering.
     public static let conversationRestoreTimeout: Duration = .seconds(1_800)
 
-    /// Binding a port is instant; ending the server waits for a request to
-    /// notice, which takes at most one prefill chunk or image. A chat that is
-    /// running delays both for as long.
+    /// A silence, not the whole command: ending the server waits until a request
+    /// notices, and the service says every 15 seconds that it is still at it.
     public static let serverCommandTimeout: Duration = .seconds(60)
 
     private let connection = Mutex(Connection())
@@ -561,8 +560,7 @@ public final class DecodeServiceInferenceClient: AppModelLifecycleClient,
             port: port, queueLimit: queueLimit, prefillEnabled: prefillEnabled)
         try write(.startHTTPServer(request), to: handles.input, expecting: handles.responses)
         let event = try await transport(expecting: handles.responses) {
-            try await handles.responses.next(
-                matching: request.requestID, timeout: Self.serverCommandTimeout)
+            try await Self.serverAnswer(to: request.requestID, from: handles.responses)
         }
         guard event.kind == .serverStarted, let port = event.serverPort,
               let modelID = event.serverModelID else {
@@ -582,14 +580,24 @@ public final class DecodeServiceInferenceClient: AppModelLifecycleClient,
         // A service that does not answer is ended with its connection: an open
         // port nobody can close is worse than a model that has to load again.
         try await transport(expecting: handles.responses) {
-            let event = try await handles.responses.next(
-                matching: requestID, timeout: Self.serverCommandTimeout)
+            let event = try await Self.serverAnswer(to: requestID, from: handles.responses)
             guard event.kind == .serverStopped else {
                 throw AppInferenceError.connectionLost(
                     event.error
                         ?? "the decode service did not confirm that the local server ended")
             }
             noteMemory(event)
+        }
+    }
+
+    private static func serverAnswer(
+        to requestID: UUID, from responses: DecodeServiceResponseRouter
+    ) async throws -> DecodeServiceEvent {
+        while true {
+            let event = try await responses.next(
+                matching: requestID, timeout: serverCommandTimeout)
+            // Only says that the service is alive.
+            if event.kind != .memory { return event }
         }
     }
 

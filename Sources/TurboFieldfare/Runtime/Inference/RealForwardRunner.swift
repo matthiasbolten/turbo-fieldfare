@@ -749,8 +749,8 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                 config: config,
                 writeFinalHead: spanIndex == spans.count - 1,
                 rope: .sequential(span.startPosition + ropeDelta))
-            onProgress(span.completedCount)
             await ModelTurn.current?.didPrefillChunk()
+            onProgress(span.completedCount)
         }
         if outputMode == .greedyIfAvailable, useFusedGreedyHead {
             return PrefillResult(newPosition: startPosition + tokens.count,
@@ -862,8 +862,8 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                     ? (startPosition + item.range.lowerBound)..<(startPosition + item.range.upperBound)
                     : nil)
             completed += item.range.count
-            onProgress(completed)
             await ModelTurn.current?.didPrefillChunk()
+            onProgress(completed)
         }
         if outputMode == .greedyIfAvailable, useFusedGreedyHead {
             return PrefillResult(newPosition: startPosition + tokens.count,
@@ -984,8 +984,8 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                 // The chunk has committed; its Δ goes with it.
                 ropeDelta = positions.deltaAt[end]
                 offset = end
-                onProgress(end)
                 await ModelTurn.current?.didPrefillChunk()
+                onProgress(end)
             }
         } catch {
             // A stop between two chunks of one image leaves the cursor inside

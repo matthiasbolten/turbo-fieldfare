@@ -417,8 +417,8 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
             try await step(tokens: chunk, startPosition: cursor, logits: last ? logits : nil)
             cursor += chunk.count
             done += chunk.count
-            onProgress(done)
             await ModelTurn.current?.didPrefillChunk()
+            onProgress(done)
         }
         return PrefillResult(newPosition: cursor, seed: .logitsWritten)
     }
@@ -467,8 +467,8 @@ public final class InklingForwardRunner: ForwardRunner, ChunkedPrefillRunner,
             try await step(tokens: Array(tokens[chunk]), startPosition: startPosition + done,
                            logits: end == tokens.count ? logits : nil, splices: splices)
             done = end
-            onProgress(done)
             await ModelTurn.current?.didPrefillChunk()
+            onProgress(done)
         }
         return PrefillResult(newPosition: startPosition + tokens.count, seed: .logitsWritten)
     }

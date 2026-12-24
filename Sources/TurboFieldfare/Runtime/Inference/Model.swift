@@ -440,7 +440,7 @@ public struct Model {
             slotCount: slotCount,
             cachePolicy: expertCachePolicy,
             missReadChunkBytes: config.family == .inkling2 ? Self.inklingMissReadChunkBytes : nil,
-            fileDescriptor: layerFile.fileDescriptor)
+            file: layerFile)
         streamersBox.layerFiles[L] = layerFile
     }
 

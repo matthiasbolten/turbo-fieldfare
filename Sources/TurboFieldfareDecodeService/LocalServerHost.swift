@@ -13,8 +13,8 @@ import TurboFieldfareServerCore
 /// two take the chat's runner in turn.
 actor LocalServerHost {
     private enum Command: Sendable {
-        case start(DecodeStartServerRequest)
-        case stop(UUID?)
+        case start(DecodeStartServerRequest, signs: Task<Void, Never>)
+        case stop(UUID?, signs: Task<Void, Never>?)
         case setPrefill(Bool)
     }
 
@@ -57,7 +57,14 @@ actor LocalServerHost {
     /// Reports again while a request runs, for the memory figure.
     private var memoryReports: Task<Void, Never>?
 
-    init(client: RealInferenceClient, writer: DecodeEventWriter) {
+    /// Below the silence after which the app ends this process.
+    private let signOfLifeInterval: Duration
+    /// As long as a load may take. After that the app may give up.
+    private static let signOfLifeLimit: Duration = .seconds(900)
+
+    init(client: RealInferenceClient, writer: DecodeEventWriter,
+         signOfLifeInterval: Duration = .seconds(15)) {
+        self.signOfLifeInterval = signOfLifeInterval
         self.client = client
         self.writer = writer
         // Only the newest state matters, and the coordinator must not wait for
@@ -75,10 +82,34 @@ actor LocalServerHost {
         }
     }
 
-    nonisolated func start(_ request: DecodeStartServerRequest) { commands.yield(.start(request)) }
+    nonisolated func start(_ request: DecodeStartServerRequest) {
+        commands.yield(.start(request, signs: signsOfLife(for: request.requestID)))
+    }
 
     /// `requestID` is nil when the app is gone and nobody waits for the answer.
-    nonisolated func stop(_ requestID: UUID?) { commands.yield(.stop(requestID)) }
+    nonisolated func stop(_ requestID: UUID?) {
+        commands.yield(.stop(requestID, signs: requestID.map { signsOfLife(for: $0) }))
+    }
+
+    /// Until the command is answered. A request only notices a stop between two
+    /// steps, and the first step after a load, its own or the chat's, verifies
+    /// all expert files: minutes on a slow volume.
+    private nonisolated func signsOfLife(for requestID: UUID) -> Task<Void, Never> {
+        let interval = signOfLifeInterval
+        return Task { [weak self] in
+            let end = ContinuousClock.now + Self.signOfLifeLimit
+            while ContinuousClock.now < end {
+                do { try await Task.sleep(for: interval) } catch { return }
+                await self?.sendSignOfLife(for: requestID)
+            }
+        }
+    }
+
+    /// Here, where the answer is sent too, so that none can follow it.
+    private func sendSignOfLife(for requestID: UUID) {
+        guard !Task.isCancelled else { return }
+        try? writer.write(DecodeServiceEvent(kind: .memory, generationID: requestID))
+    }
 
     /// In order with the starts, so it reaches the server it was meant for.
     nonisolated func setPrefill(_ isEnabled: Bool) { commands.yield(.setPrefill(isEnabled)) }
@@ -116,7 +147,7 @@ actor LocalServerHost {
         await beginChange()
         defer { endChange() }
         switch command {
-        case .start(let request):
+        case .start(let request, let signs):
             await stopRunning()
             do {
                 if let shutdownFailure {
@@ -126,20 +157,23 @@ actor LocalServerHost {
                 }
                 let started = try await startServer(request)
                 running = started
+                signs.cancel()
                 try? writer.write(DecodeServiceEvent(
                     kind: .serverStarted, generationID: request.requestID,
                     currentMemoryBytes: AppMemorySampler().sample(),
                     serverPort: request.port,
                     serverModelID: started.modelID))
             } catch {
+                signs.cancel()
                 try? writer.write(DecodeServiceEvent(
                     kind: .serverFailed, generationID: request.requestID,
                     error: Self.message(for: error, port: request.port)))
             }
         case .setPrefill(let isEnabled):
             await running?.setPrefill(isEnabled)
-        case .stop(let requestID):
+        case .stop(let requestID, let signs):
             await stopRunning()
+            signs?.cancel()
             if let requestID {
                 try? writer.write(DecodeServiceEvent(
                     kind: shutdownFailure == nil ? .serverStopped : .serverFailed,
@@ -197,8 +231,7 @@ actor LocalServerHost {
                        shutdown: { try await server.shutdown() })
     }
 
-    /// Well below the 60 seconds after which the app gives the start up and
-    /// ends this process, and the chat with it.
+    /// Nobody expects a switch to take minutes, and the chat's runner is there.
     private static let ownRunnerWait: Duration = .seconds(20)
 
     /// Nil when memory does not allow one, the chat keeps the model too long, or

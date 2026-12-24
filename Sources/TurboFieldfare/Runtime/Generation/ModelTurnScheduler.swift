@@ -166,6 +166,8 @@ package final class ModelTurn: Sendable {
     }
 
     /// As `didProduceToken`; a chunk takes about as long as a turn of tokens.
+    /// Before the chunk is reported as progress: the last report starts the
+    /// clock for the first token, and the wait here belongs to the prefill.
     func didPrefillChunk() async {
         let isOver = state.withLock { state in
             state.tokens = 0

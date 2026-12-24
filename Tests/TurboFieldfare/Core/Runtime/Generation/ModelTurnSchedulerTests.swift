@@ -9,6 +9,7 @@ import TurboFieldfareValidationSupport
     /// Runs `work` holding the model while another session waits for it, and
     /// returns how often that one got it in between.
     static func handovers(tokensPerTurn: Int = 1,
+                          onTurn: @escaping @Sendable () -> Void = {},
                           during work: @Sendable () async throws -> Void) async throws -> Int {
         let scheduler = ModelTurnScheduler(tokensPerTurn: tokensPerTurn)
         let isDone = Mutex(false)
@@ -19,6 +20,7 @@ import TurboFieldfareValidationSupport
                 try? await scheduler.run {
                     while !isDone.withLock({ $0 }) {
                         turns.withLock { $0 += 1 }
+                        onTurn()
                         await ModelTurn.current?.didPrefillChunk()
                     }
                 }
@@ -212,11 +214,18 @@ import TurboFieldfareValidationSupport
         }
         #expect(split == 5)
         f.runner.reset()
-        #expect(try await ModelTurnSchedulerTests.handovers {
+        // The last report starts the clock for the first token, so the other
+        // session's turn must be over by then.
+        let order = Mutex<[String]>([])
+        #expect(try await ModelTurnSchedulerTests.handovers(
+            onTurn: { order.withLock { $0.append("other") } }
+        ) {
             _ = try await f.runner.prefillChunked(
                 tokens: T.tokens[..<40], startPosition: 0, outputMode: .logits,
-                config: .defaultChunked, into: f.logits, onProgress: { _ in })
+                config: .defaultChunked, into: f.logits,
+                onProgress: { _ in order.withLock { $0.append("chunk") } })
         } == 3)
+        #expect(order.withLock { $0 } == ["other", "chunk", "other", "chunk", "other", "chunk"])
     }
 
     @Test func inkling() async throws {

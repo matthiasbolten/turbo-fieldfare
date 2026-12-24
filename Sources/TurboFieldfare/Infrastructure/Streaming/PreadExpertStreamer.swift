@@ -83,7 +83,9 @@ public final class PreadExpertStreamer: @unchecked Sendable {
     /// caller asks for whole-expert reads.
     public let missReadChunkBytes: Int
 
-    private let fd: Int32
+    /// Shared with whoever passed it in; closed by its last owner.
+    private let file: FileHandle
+    private var fd: Int32 { file.fileDescriptor }
     // Mutated only by `adoptStagedExpert`, under `cacheLock`.
     private var slotPointers: [UnsafeMutableRawPointer]
     private var slotBuffers: [MTLBuffer]
@@ -126,7 +128,7 @@ public final class PreadExpertStreamer: @unchecked Sendable {
                       slotCount: slotCount,
                       cachePolicy: cachePolicy,
                       missReadChunkBytes: missReadChunkBytes,
-                      fileDescriptor: nil)
+                      file: nil)
     }
 
     package init(layout: StreamLayout,
@@ -134,7 +136,7 @@ public final class PreadExpertStreamer: @unchecked Sendable {
                  slotCount: Int,
                  cachePolicy: ExpertCachePolicy = .lfu,
                  missReadChunkBytes: Int? = nil,
-                 fileDescriptor: Int32?) throws {
+                 file: FileHandle?) throws {
         precondition(slotCount > 0, "slotCount must be positive")
         precondition((missReadChunkBytes ?? 1) > 0, "missReadChunkBytes must be positive")
         self.layout = layout
@@ -149,14 +151,16 @@ public final class PreadExpertStreamer: @unchecked Sendable {
             self.missReadChunkBytes = stride
         }
 
-        let openedFD = fileDescriptor.map { fcntl($0, F_DUPFD_CLOEXEC, 0) }
-            ?? open(layout.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
-        guard openedFD >= 0 else {
-            throw StreamerError.openFailed(path: layout.path, errno: errno)
+        if let file {
+            self.file = file
+        } else {
+            let openedFD = open(layout.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+            guard openedFD >= 0 else {
+                throw StreamerError.openFailed(path: layout.path, errno: errno)
+            }
+            self.file = FileHandle(fileDescriptor: openedFD, closeOnDealloc: true)
         }
-        self.fd = openedFD
-        var closeFDOnFailure = true
-        defer { if closeFDOnFailure { close(openedFD) } }
+        let openedFD = self.file.fileDescriptor
 
         var fileStats = stat()
         guard fstat(openedFD, &fileStats) == 0,
@@ -211,11 +215,6 @@ public final class PreadExpertStreamer: @unchecked Sendable {
         self.slotExpert = [Int](repeating: -1, count: slotCount)
         self.slotLastUse = [Int](repeating: 0, count: slotCount)
         self.expertUseCount = [Int](repeating: 0, count: max(1, layout.expertsPerLayer))
-        closeFDOnFailure = false
-    }
-
-    deinit {
-        close(fd)
     }
 
     /// The buffer owns `pointer` from here on and frees it when released.

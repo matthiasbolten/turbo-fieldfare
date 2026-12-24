@@ -412,8 +412,8 @@ public final class Qwen4ForwardRunner: ForwardRunner, ChunkedPrefillRunner, Cont
             let last = done + chunk.count == all.count
             try await run(tokens: chunk, startPosition: startPosition + done, logits: last ? logits : nil)
             done += chunk.count
-            onProgress(done)
             await ModelTurn.current?.didPrefillChunk()
+            onProgress(done)
         }
         return PrefillResult(newPosition: position, seed: .logitsWritten)
     }
@@ -1118,8 +1118,8 @@ extension Qwen4ForwardRunner: MultimodalPrefillRunner {
                                 positions: positions.thw[(3 * done)..<(3 * end)], features: features,
                                 deltaAfter: positions.deltaAt[end]))
                 done = end
-                onProgress(done)
                 await ModelTurn.current?.didPrefillChunk()
+                onProgress(done)
             }
         } catch {
             // A stop or failure inside an image: the rest of it needs its
