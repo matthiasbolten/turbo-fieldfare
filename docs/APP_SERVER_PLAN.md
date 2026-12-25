@@ -3,8 +3,9 @@
 Stand: 2026-12-07 · Basis: Branch `inkling2-support`, Commit `7abf89b`.
 Status: Stufe 1 ist umgesetzt (2026-12-23, Branch `app-server`); Abweichungen
 stehen in 3.6. Stufe 2 ist umgesetzt (2026-12-24); die Machbarkeitsprüfung steht
-in 4.0.1, Abweichungen und Offenes in 4.6. Die Abschnitte 1 bis 3.5 geben den
-Stand vor Stufe 1 wieder, 4.0 bis 4.5 den vor Stufe 2.
+in 4.0.1, die Leistungsabnahme in 4.5.1, Abweichungen und Offenes in 4.6. Die
+Abschnitte 1 bis 3.5 geben den Stand vor Stufe 1 wieder, 4.0 bis 4.5 den vor
+Stufe 2.
 
 ## 1. Ausgangslage
 
@@ -309,6 +310,58 @@ wie die Slot-Zahl ändern sich nur auf Grundlage dieser Messungen.
   Solo-Betrieb, bringt Stufe 2 nur Bequemlichkeit und keinen Durchsatz. Dann
   reicht Stufe 1.
 
+### 4.5.1 Ergebnis der Leistungsabnahme
+
+Gemessen am 2026-12-24 auf Commit `8153034` mit Gemma 4: MacBook Pro M3 Max,
+48 GB, interne SSD, Netzstrom, macOS 26.7.3, Swift 6.4.4, Release-Build,
+16 Slots, Prefetch aus, Kontext 4K, Temperatur 0,2, Top-K 64, Top-P 0,95.
+
+**Bestanden:** Zwei Ströme zusammen sind 1 bis 3 % langsamer als einer allein.
+Das Abbruchkriterium greift nicht; mehr Durchsatz gibt es aber auch nicht.
+
+**CLI nach Anleitung** (je ein Lauf nach einem verworfenen Aufwärmlauf, alle
+`endOfTurn`):
+
+| Fall | Prompt / erzeugte Tokens | Prefill | Decode | Token/s |
+| --- | ---: | ---: | ---: | ---: |
+| kurz | 61 / 489 | 6,20 s | 16,42 s | 29,782 |
+| mittel | 430 / 760 | 7,70 s | 26,77 s | 28,394 |
+| lang | 3.015 / 594 | 23,03 s | 21,88 s | 27,150 |
+
+**Ein Strom gegen zwei** (Token/s, Mittel aus zwei Runden in umgekehrter
+Reihenfolge, je Lauf ein frischer Dienst). Der zweite Strom kommt nach etwa 64
+Tokens des ersten dazu. „Einzeln“ ist das Mittel der beiden Fälle allein,
+„Gesamt“ gilt für die Zeit, in der beide schreiben:
+
+| Zuerst + dazu | Einzeln | Gesamt | Je Strom |
+| --- | ---: | ---: | ---: |
+| HTTP mittel + Chat kurz | 30,0 | 29,2 | 14,5 / 14,6 |
+| Chat mittel + HTTP kurz | 29,7 | 29,2 | 14,7 / 14,6 |
+| HTTP mittel + Chat lang | 28,5 | 28,2 | 14,0 / 14,3 |
+| Chat mittel + HTTP lang | 28,6 | 28,0 | 14,0 / 14,0 |
+
+**Zeit bis zum ersten Token** (Prozess schon benutzt, je zwei Läufe; ein
+frischer Prozess braucht beim ersten Prompt rund 5 s mehr):
+
+| Prompt | Allein | Während der andere Strom schreibt |
+| --- | ---: | ---: |
+| kurz, Chat | 0,56 s | 0,86 s |
+| kurz, HTTP | 0,47 s | 0,87 s |
+| lang, Chat | 19,3 s | 25,8 und 29,9 s |
+| lang, HTTP | 19,2 s | 25,6 und 26,9 s |
+
+Liest der andere Strom einen langen Prompt, stockt die laufende Antwort immer
+wieder, höchstens 1,2 s am Stück. Die HTTP-Antworten in voller Länge waren mit
+einem und mit zwei Strömen gleich dem Text der CLI.
+
+**Abweichungen von der Anleitung:** Während eines Teils der Läufe lief ein
+Backup (Stichproben: bis 37 % eines CPU-Kerns, in einem verworfenen
+Aufwärmlauf 90 %); ein klarer Einfluss ist nicht zu sehen, aber nicht
+ausgeschlossen. Die CLI kann keine zwei Ströme; diese Läufe steuerte
+ein befristetes Testprogramm über den Release-Dienst der App. Der Chat nimmt
+keinen Seed an, seine Texte unterscheiden sich daher je Lauf. Qwen 3.6, Qwen4
+und Inkling 2 sind nur in 4.0.1 gemessen.
+
 ### 4.6 Umsetzung und Abweichungen
 
 - **Scheduler:** `ModelTurnScheduler` in der Runtime. Statt eines
@@ -337,8 +390,8 @@ wie die Slot-Zahl ändern sich nur auf Grundlage dieser Messungen.
   wirklich wartet. Die I/O-Zähler gehören dem Runner und damit schon der
   Sitzung.
 - **Offen:** Die Rate der HTTP-Sitzung wird nicht angezeigt; die Rate im HUD ist
-  die des Chats samt Wartezeit. Die Leistungsabnahme nach 4.5 fehlt, ebenso eine
-  Messung mit 8 GB. Zwei HTTP-Anfragen zugleich sind weiterhin nicht möglich.
+  die des Chats samt Wartezeit. Eine Messung mit 8 GB fehlt. Zwei HTTP-Anfragen
+  zugleich sind weiterhin nicht möglich.
 
 ## 5. Stufe 3: echtes Batching (nicht geplant)
 
