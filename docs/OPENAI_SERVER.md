@@ -296,6 +296,8 @@ assistant or tool message is rejected.
 Supported options include `temperature`, `top_p`, `top_k`,
 `repetition_penalty`, `seed`, `stop`, `max_tokens`,
 `max_completion_tokens`, `reasoning_effort`, and function-tool fields.
+Without `max_tokens` or `max_completion_tokens` an answer may use the rest of
+the context; a larger limit is reduced to that.
 
 ## Reasoning (Inkling 2 Mini, Qwen4)
 

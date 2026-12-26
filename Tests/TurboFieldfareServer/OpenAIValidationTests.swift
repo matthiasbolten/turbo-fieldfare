@@ -85,6 +85,18 @@ struct OpenAIValidationTests {
         #expect(validated.maximumCompletionTokens == 4096)
     }
 
+    @Test(arguments: [("", Int.max), (#","max_tokens":20000"#, 20_000),
+                      (#","max_tokens":5,"max_completion_tokens":7"#, 7)])
+    func onlyTheClientLimitsTheAnswer(field: String, expected: Int) throws {
+        // Goose sends no limit; the session clamps to the free context.
+        let request = try JSONDecoder().decode(OpenAIChatRequest.self, from: Data(#"""
+        {"model":"m","messages":[{"role":"user","content":"x"}]\#(field)}
+        """#.utf8))
+        let validated = try OpenAIRequestValidator.validate(request, modelID: "m")
+        #expect(validated.maximumCompletionTokens == expected)
+        #expect(validated.generationConfig.maxNewTokens == expected)
+    }
+
     @Test func capturedOpenCodeToolResultValidates() throws {
         let request = try fixture("opencode-1.15.11-tool-result.json")
         let validated = try OpenAIRequestValidator.validate(
@@ -602,7 +614,7 @@ struct OpenAIValidationTests {
     @Test func unknownTopLevelFieldIsAServerRequestErrorNotMalformedJSON() {
         // Regression for issue 168: the synthesized decoder discarded
         // `max_token`, so this body decoded cleanly and the request generated
-        // with the default 4096-token maximum under a 200. The error class is
+        // with the default maximum under a 200. The error class is
         // half the fix — a plain decoding failure reaches the HTTP layer as
         // "malformed JSON request", which still hides the typo.
         let data = Data(#"""

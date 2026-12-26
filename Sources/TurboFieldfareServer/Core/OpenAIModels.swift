@@ -643,7 +643,10 @@ public enum OpenAIRequestValidator {
             throw invalid("repetition_penalty must be positive",
                           "repetition_penalty", "invalid_value")
         }
-        let maximum = request.maxCompletionTokens ?? request.maxTokens ?? 4096
+        // Without a limit the answer may fill the context, as clients expect of
+        // this API; the session clamps to what the prompt leaves free. A fixed
+        // default cut reasoning models off while they were still thinking.
+        let maximum = request.maxCompletionTokens ?? request.maxTokens ?? .max
         guard maximum > 0 else {
             throw invalid("maximum completion tokens must be positive",
                           request.maxCompletionTokens != nil ? "max_completion_tokens" : "max_tokens",
