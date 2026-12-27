@@ -94,6 +94,24 @@ import TurboFieldfareDecodeProtocol
         #expect(!client.isConnectedToService)
     }
 
+    /// Each read of the observer once wrapped it in another closure, and after
+    /// some 5,500 notifications the reader thread ran out of stack.
+    @Test func notificationsDoNotNestTheObserver() async throws {
+        let (client, socket) = try await loadedClient()
+        defer { client.shutdownForTermination() }
+        let (depths, continuation) = AsyncStream.makeStream(of: Int.self)
+        client.observeServer { _ in
+            continuation.yield(Thread.callStackReturnAddresses.count)
+        }
+        var seen: [Int] = []
+        var iterator = depths.makeAsyncIterator()
+        for _ in 0..<50 {
+            try socket.send(DecodeServiceEvent(kind: .serverStatus, generationID: UUID()))
+            seen.append(try #require(await iterator.next()))
+        }
+        #expect(seen.last == seen.first)
+    }
+
     /// Whatever ends a start that is not an answer is a lost service, so that
     /// the app does not offer to retry a server in a process that is gone.
     @Test func aServiceThatDiesWhileStartingIsALostConnection() async throws {

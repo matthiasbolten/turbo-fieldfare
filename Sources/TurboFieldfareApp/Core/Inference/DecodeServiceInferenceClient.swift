@@ -35,7 +35,12 @@ public final class DecodeServiceInferenceClient: AppModelLifecycleClient,
     public static let serverCommandTimeout: Duration = .seconds(60)
 
     private let connection = Mutex(Connection())
-    private let serverObserver = Mutex<(@Sendable (AppServerNotification) -> Void)?>(nil)
+    /// In a struct, because a closure that is itself the `Mutex` value gets
+    /// wrapped in one more closure by every `withLock { $0 }`.
+    private struct ServerObserver {
+        var handler: (@Sendable (AppServerNotification) -> Void)?
+    }
+    private let serverObserver = Mutex(ServerObserver())
     /// The turn `cancel()` stops, or nil when none is running.
     let serviceTurns = ServiceTurnRegistry()
     private let commandWriteLock = NSLock()
@@ -537,7 +542,7 @@ public final class DecodeServiceInferenceClient: AppModelLifecycleClient,
     public func observeServer(
         _ handler: @escaping @Sendable (AppServerNotification) -> Void
     ) {
-        serverObserver.withLock { $0 = handler }
+        serverObserver.withLock { $0.handler = handler }
     }
 
     /// Only looks. `currentHandles` also tears a dead connection down, which
@@ -783,7 +788,7 @@ public final class DecodeServiceInferenceClient: AppModelLifecycleClient,
     }
 
     private func notifyServerObserver(_ notification: AppServerNotification) {
-        serverObserver.withLock { $0 }?(notification)
+        serverObserver.withLock { $0.handler }?(notification)
     }
 
     private static func diagnostics(_ event: DecodeServiceEvent,
