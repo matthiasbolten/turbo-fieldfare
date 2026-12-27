@@ -228,6 +228,30 @@ import Testing
         #expect(!overridden.supportsExpertPrefetch)
     }
 
+    /// Running the tests once switched the user's own app to another model.
+    @MainActor
+    @Test func anotherDataDirectoryLeavesTheStoredChoiceAlone() async throws {
+        let defaults = try #require(UserDefaults(suiteName: AppModelSelectionStore.defaultsSuiteName))
+        let key = AppModelSelectionStore.defaultsKey
+        let before = defaults.string(forKey: key)
+        defer { if defaults.string(forKey: key) != before { defaults.set(before, forKey: key) } }
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("selection-isolated-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let model = AppModel(appDataDirectory: root, client: MockLifecycleInferenceClient(),
+                             settingsPersistenceEnabled: true,
+                             modelDirectoryForDescriptor: {
+                                 root.appendingPathComponent($0.installDirectoryName)
+                             })
+        #expect(model.installDescriptor == .default)
+        let other = try #require(AppModelInstallDescriptor.all.first {
+            $0.id != before && $0 != .default
+        })
+        await model.selectModel(other)
+        #expect(model.installDescriptor == other)
+        #expect(defaults.string(forKey: key) == before)
+    }
+
     @MainActor
     private func makeModel(client: any AppInferenceClient,
                            store: AppModelSelectionStore) -> AppModel {

@@ -322,7 +322,7 @@ public final class AppModel {
                 appDataDirectory: URL? = nil,
                 environment: [String: String] = ProcessInfo.processInfo.environment,
                 client: any AppInferenceClient = RealInferenceClient(),
-                installer: any AppModelInstallerClient = RepackModelInstallerClient(descriptor: .selected),
+                installer: (any AppModelInstallerClient)? = nil,
                 visionInstaller: any AppVisionPackInstallerClient = RepackVisionPackInstallerClient(),
                 memorySampler: AppMemorySampler = AppMemorySampler(),
                 attachmentStore: AppImageAttachmentStore = AppImageAttachmentStore(),
@@ -348,7 +348,14 @@ public final class AppModel {
                     : AppModelLocation.defaultURL(environment: [:], descriptor: descriptor)
             }
         let installerFactory = makeInstaller ?? { RepackModelInstallerClient(descriptor: $0) }
-        let selectionStore = selectionStore ?? (settingsPersistenceEnabled ? .standard : nil)
+        // The stored choice belongs to the app's own data. A model on another
+        // directory, as in the tests, must neither follow nor change it.
+        let usesAppData = dataRoot.resolvingSymlinksInPath()
+            == AppDataLocation.resolve().resolvingSymlinksInPath()
+        let selectionStore = selectionStore
+            ?? (settingsPersistenceEnabled && usesAppData ? .standard : nil)
+        let installer = installer
+            ?? RepackModelInstallerClient(descriptor: selectionStore?.load() ?? .default)
         let defaultModel = isolated || (environment["TURBO_FIELDFARE_MODEL_PATH"] ?? "").isEmpty
             ? directoryResolver(installer.descriptor)
             : AppModelLocation.defaultURL(environment: environment, descriptor: installer.descriptor)
